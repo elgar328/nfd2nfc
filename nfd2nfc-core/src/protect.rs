@@ -1,0 +1,619 @@
+//! Protect patterns: names and paths that must never be renamed.
+//!
+//! A pattern is either a *name pattern* (no `/`, supports `*` and `?`) that matches
+//! any single path component, or a *path pattern* (starts with `/`, `~/`, or is `~`)
+//! that matches an exact path and everything inside it.
+//!
+//! Patterns are only checked below a root (a watch path or a manual conversion
+//! target), so a location that the user explicitly selected is never blocked by
+//! patterns that match its ancestors.
+
+use crate::constants::HOME_DIR;
+use crate::utils::expand_tilde;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
+
+/// Patterns written to new and migrated configs.
+pub const DEFAULT_PROTECT_PATTERNS: [&str; 16] = [
+    "~/Library",
+    "/Applications",
+    "/Library",
+    "/System",
+    "/opt",
+    "/private",
+    "/usr",
+    ".*",
+    "*.app",
+    "*.photoslibrary",
+    "*.musiclibrary",
+    "*.tvlibrary",
+    "*.imovielibrary",
+    "*.fcpbundle",
+    "*.logicx",
+    "*.band",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternKind {
+    Name,
+    Path,
+}
+
+impl PatternKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PatternKind::Name => "name",
+            PatternKind::Path => "path",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternError {
+    Empty,
+    SlashInName,
+    WildcardInPath,
+    DotName,
+    RootPath,
+}
+
+impl fmt::Display for PatternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            PatternError::Empty => "Pattern is empty",
+            PatternError::SlashInName => "Paths must start with / or ~/",
+            PatternError::WildcardInPath => "Wildcards are only allowed in name patterns",
+            PatternError::DotName => "\".\" and \"..\" are not valid names",
+            PatternError::RootPath => "Cannot protect the root folder",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for PatternError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternStatus {
+    Active,
+    NotFound,
+    Duplicate,
+    Invalid(PatternError),
+}
+
+impl PatternStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PatternStatus::Active => "Active",
+            PatternStatus::NotFound => "Not found",
+            PatternStatus::Duplicate => "Duplicate",
+            PatternStatus::Invalid(_) => "Invalid",
+        }
+    }
+
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            PatternStatus::Active => "✓",
+            PatternStatus::NotFound => "!",
+            PatternStatus::Duplicate => "~",
+            PatternStatus::Invalid(_) => "✗",
+        }
+    }
+}
+
+/// Trim whitespace and trailing slashes (except for a lone `/`).
+fn clean_input(raw: &str) -> &str {
+    let mut s = raw.trim();
+    while s.len() > 1 && s.ends_with('/') {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn is_path_form(s: &str) -> bool {
+    s.starts_with('/') || s == "~" || s.starts_with("~/")
+}
+
+/// Validate a pattern typed by the user and return its kind.
+pub fn validate_pattern(raw: &str) -> Result<PatternKind, PatternError> {
+    let s = clean_input(raw);
+    if s.is_empty() {
+        return Err(PatternError::Empty);
+    }
+    if is_path_form(s) {
+        if s == "/" {
+            return Err(PatternError::RootPath);
+        }
+        if s.contains(['*', '?']) {
+            return Err(PatternError::WildcardInPath);
+        }
+        Ok(PatternKind::Path)
+    } else {
+        if s.contains('/') {
+            return Err(PatternError::SlashInName);
+        }
+        if s == "." || s == ".." {
+            return Err(PatternError::DotName);
+        }
+        Ok(PatternKind::Name)
+    }
+}
+
+/// Normalize a name or path component for comparison (NFC + lowercase).
+fn norm(s: &str) -> String {
+    s.nfc().collect::<String>().to_lowercase()
+}
+
+fn expand_pattern_path(s: &str) -> PathBuf {
+    if s == "~" {
+        HOME_DIR.clone()
+    } else {
+        expand_tilde(s)
+    }
+}
+
+/// Canonicalize the longest existing ancestor of `path` and append the remaining
+/// components, so that a pattern for a path that does not exist yet still matches
+/// canonical paths once it is created. Returns (resolved path, whether it exists).
+fn resolve_path(path: &Path) -> (PathBuf, bool) {
+    if let Ok(c) = fs::canonicalize(path) {
+        return (c, true);
+    }
+    let mut rest: Vec<OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
+        rest.push(name);
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(mut resolved) = fs::canonicalize(&cur) {
+            for r in rest.iter().rev() {
+                resolved.push(r);
+            }
+            return (resolved, false);
+        }
+    }
+    (path.to_path_buf(), false)
+}
+
+/// Split a path into normalized components (root and `.` components are dropped).
+fn path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(norm(&s.to_string_lossy())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Match `name` against a pattern supporting `*` (any run) and `?` (one char).
+fn wildcard_match(pat: &[char], name: &[char]) -> bool {
+    let (mut p, mut i) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while i < name.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == name[i]) {
+            p += 1;
+            i += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star = Some(p);
+            mark = i;
+            p += 1;
+        } else if let Some(sp) = star {
+            p = sp + 1;
+            mark += 1;
+            i = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtectPattern {
+    /// Pattern as written by the user (whitespace-trimmed).
+    pub raw: String,
+    /// None if the pattern is invalid.
+    pub kind: Option<PatternKind>,
+    pub status: PatternStatus,
+    /// Normalized comparison key: one element for names, path components for paths.
+    key: Vec<String>,
+    /// Stable display order key (independent of filesystem state).
+    sort_key: String,
+}
+
+impl ProtectPattern {
+    /// Build a pattern from user or file input. Never fails: invalid input is kept
+    /// with an `Invalid` status so it can be shown and fixed.
+    pub fn new(raw: &str) -> Self {
+        let raw = raw.trim().to_string();
+        let (kind, status) = match validate_pattern(&raw) {
+            Ok(kind) => (Some(kind), PatternStatus::Active),
+            Err(e) => (None, PatternStatus::Invalid(e)),
+        };
+        let mut pattern = Self {
+            sort_key: norm(&raw),
+            raw,
+            kind,
+            status,
+            key: Vec::new(),
+        };
+        pattern.refresh();
+        pattern
+    }
+
+    /// Recompute the comparison key and existence status from the filesystem.
+    fn refresh(&mut self) {
+        let cleaned = clean_input(&self.raw).to_string();
+        match self.kind {
+            Some(PatternKind::Name) => {
+                self.key = vec![norm(&cleaned)];
+                self.sort_key = norm(&cleaned);
+                self.status = PatternStatus::Active;
+            }
+            Some(PatternKind::Path) => {
+                let expanded = expand_pattern_path(&cleaned);
+                let (resolved, exists) = resolve_path(&expanded);
+                self.key = path_key(&resolved);
+                self.sort_key = norm(&expanded.to_string_lossy());
+                self.status = if exists {
+                    PatternStatus::Active
+                } else {
+                    PatternStatus::NotFound
+                };
+            }
+            None => {}
+        }
+    }
+
+    /// Whether two patterns protect the same thing (falls back to raw text when invalid).
+    pub fn same_as(&self, other: &ProtectPattern) -> bool {
+        match (self.kind, other.kind) {
+            (Some(a), Some(b)) => a == b && self.key == other.key,
+            (None, None) => self.raw == other.raw,
+            _ => false,
+        }
+    }
+
+    fn sort_group(&self) -> u8 {
+        match self.kind {
+            Some(PatternKind::Path) => 0,
+            Some(PatternKind::Name) => 1,
+            None => 2,
+        }
+    }
+}
+
+/// Parse the default pattern list.
+pub fn default_patterns() -> Vec<ProtectPattern> {
+    let mut patterns: Vec<ProtectPattern> = DEFAULT_PROTECT_PATTERNS
+        .iter()
+        .map(|p| ProtectPattern::new(p))
+        .collect();
+    refresh_pattern_statuses(&mut patterns);
+    sort_patterns(&mut patterns);
+    patterns
+}
+
+/// Re-check path existence and mark duplicates (all but the first occurrence).
+pub fn refresh_pattern_statuses(patterns: &mut [ProtectPattern]) {
+    for p in patterns.iter_mut() {
+        p.refresh();
+    }
+    for i in 0..patterns.len() {
+        if patterns[i].kind.is_none() {
+            continue;
+        }
+        let is_dup = (0..i).any(|j| {
+            patterns[j].status != PatternStatus::Duplicate && patterns[j].same_as(&patterns[i])
+        });
+        if is_dup {
+            patterns[i].status = PatternStatus::Duplicate;
+        }
+    }
+}
+
+/// Sort for display and saving: path patterns, then name patterns, then invalid ones.
+pub fn sort_patterns(patterns: &mut [ProtectPattern]) {
+    patterns.sort_by(|a, b| {
+        a.sort_group()
+            .cmp(&b.sort_group())
+            .then_with(|| a.sort_key.cmp(&b.sort_key))
+    });
+}
+
+/// Compiled protect patterns used to decide whether a path may be renamed.
+#[derive(Debug, Clone, Default)]
+pub struct ProtectRules {
+    names: Vec<(String, Vec<char>)>,
+    paths: Vec<(String, Vec<String>)>,
+}
+
+impl ProtectRules {
+    /// Compile active and not-yet-existing patterns (invalid and duplicate ones are skipped).
+    pub fn new(patterns: &[ProtectPattern]) -> Self {
+        let mut rules = Self::default();
+        for p in patterns {
+            if !matches!(p.status, PatternStatus::Active | PatternStatus::NotFound) {
+                continue;
+            }
+            match p.kind {
+                Some(PatternKind::Name) => {
+                    if let Some(k) = p.key.first() {
+                        rules.names.push((p.raw.clone(), k.chars().collect()));
+                    }
+                }
+                Some(PatternKind::Path) => rules.paths.push((p.raw.clone(), p.key.clone())),
+                None => {}
+            }
+        }
+        rules
+    }
+
+    /// Rules that protect nothing (used when protection is turned off).
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.paths.is_empty()
+    }
+
+    /// Return the pattern that protects `path`, judged relative to `root`.
+    ///
+    /// Name patterns are matched against every component of `path` below `root`
+    /// (including the last one). Path patterns apply only when they lie strictly
+    /// inside `root` and `path` is the pattern path or inside it. Both paths are
+    /// expected to be absolute and canonical.
+    pub fn check(&self, root: &Path, path: &Path) -> Option<&str> {
+        if self.is_empty() {
+            return None;
+        }
+        let root_key = path_key(root);
+        let full_key = path_key(path);
+        if !full_key.starts_with(&root_key) {
+            return None;
+        }
+
+        for comp in &full_key[root_key.len()..] {
+            let chars: Vec<char> = comp.chars().collect();
+            if let Some((raw, _)) = self
+                .names
+                .iter()
+                .find(|(_, pat)| wildcard_match(pat, &chars))
+            {
+                return Some(raw);
+            }
+        }
+
+        self.paths
+            .iter()
+            .find(|(_, p)| {
+                p.len() > root_key.len() && p.starts_with(&root_key) && full_key.starts_with(p)
+            })
+            .map(|(raw, _)| raw.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(patterns: &[&str]) -> ProtectRules {
+        let ps: Vec<ProtectPattern> = patterns.iter().map(|p| ProtectPattern::new(p)).collect();
+        ProtectRules::new(&ps)
+    }
+
+    fn nfd(s: &str) -> String {
+        s.nfd().collect()
+    }
+
+    // --- validation ---
+
+    #[test]
+    fn classifies_name_and_path() {
+        assert_eq!(validate_pattern("*.app"), Ok(PatternKind::Name));
+        assert_eq!(validate_pattern(".*"), Ok(PatternKind::Name));
+        assert_eq!(validate_pattern("~foo"), Ok(PatternKind::Name));
+        assert_eq!(validate_pattern("/Applications"), Ok(PatternKind::Path));
+        assert_eq!(validate_pattern("~"), Ok(PatternKind::Path));
+        assert_eq!(validate_pattern("~/Library/"), Ok(PatternKind::Path));
+        assert_eq!(validate_pattern("  node_modules  "), Ok(PatternKind::Name));
+    }
+
+    #[test]
+    fn rejects_invalid_patterns() {
+        assert_eq!(validate_pattern("   "), Err(PatternError::Empty));
+        assert_eq!(validate_pattern("foo/bar"), Err(PatternError::SlashInName));
+        assert_eq!(validate_pattern("/a/*"), Err(PatternError::WildcardInPath));
+        assert_eq!(validate_pattern("~/a?"), Err(PatternError::WildcardInPath));
+        assert_eq!(validate_pattern("."), Err(PatternError::DotName));
+        assert_eq!(validate_pattern(".."), Err(PatternError::DotName));
+        assert_eq!(validate_pattern("/"), Err(PatternError::RootPath));
+    }
+
+    #[test]
+    fn invalid_pattern_is_preserved() {
+        let p = ProtectPattern::new(" foo/bar ");
+        assert_eq!(p.raw, "foo/bar");
+        assert_eq!(p.kind, None);
+        assert_eq!(p.status, PatternStatus::Invalid(PatternError::SlashInName));
+    }
+
+    // --- wildcard ---
+
+    #[test]
+    fn wildcard_matching() {
+        let m = |p: &str, s: &str| {
+            wildcard_match(
+                &p.chars().collect::<Vec<_>>(),
+                &s.chars().collect::<Vec<_>>(),
+            )
+        };
+        assert!(m("*.app", "Foo.app"));
+        assert!(m("*.app", ".app"));
+        assert!(!m("*.app", "Foo.apps"));
+        assert!(m(".*", ".git"));
+        assert!(!m(".*", "git"));
+        assert!(m("a?c", "abc"));
+        assert!(!m("a?c", "ac"));
+        assert!(m("*", ""));
+        assert!(m("a*b*c", "aXXbYYc"));
+        assert!(!m("a*b*c", "aXXbYY"));
+    }
+
+    // --- check ---
+
+    #[test]
+    fn name_pattern_matches_component_below_root() {
+        let r = rules(&["*.app", ".*"]);
+        let root = Path::new("/w");
+        assert_eq!(r.check(root, Path::new("/w/Foo.app")), Some("*.app"));
+        assert_eq!(
+            r.check(root, Path::new("/w/Foo.app/Contents/x")),
+            Some("*.app")
+        );
+        assert_eq!(r.check(root, Path::new("/w/a/.git/HEAD")), Some(".*"));
+        assert_eq!(r.check(root, Path::new("/w/a/b.txt")), None);
+    }
+
+    #[test]
+    fn components_above_root_are_ignored() {
+        let r = rules(&[".*", "*.app"]);
+        assert_eq!(
+            r.check(Path::new("/w/.config"), Path::new("/w/.config/x")),
+            None
+        );
+        assert_eq!(
+            r.check(Path::new("/w/Foo.app"), Path::new("/w/Foo.app/y")),
+            None
+        );
+    }
+
+    #[test]
+    fn nfd_name_matches_nfc_pattern_case_insensitively() {
+        let r = rules(&["보관함.*"]);
+        let path = PathBuf::from(format!("/w/{}", nfd("보관함.PhotosLibrary")));
+        assert_eq!(r.check(Path::new("/w"), &path), Some("보관함.*"));
+        let r = rules(&["*.APP"]);
+        assert_eq!(
+            r.check(Path::new("/w"), Path::new("/w/foo.app")),
+            Some("*.APP")
+        );
+    }
+
+    #[test]
+    fn path_pattern_applies_only_strictly_inside_root() {
+        let r = rules(&["/h/Library"]);
+        // Root above the pattern: protected.
+        assert_eq!(
+            r.check(Path::new("/h"), Path::new("/h/Library")),
+            Some("/h/Library")
+        );
+        assert_eq!(
+            r.check(Path::new("/h"), Path::new("/h/Library/a/b")),
+            Some("/h/Library")
+        );
+        assert_eq!(r.check(Path::new("/h"), Path::new("/h/Docs/a")), None);
+        // Root equal to the pattern: not applied.
+        assert_eq!(
+            r.check(Path::new("/h/Library"), Path::new("/h/Library/a")),
+            None
+        );
+        // Root inside the pattern (e.g. iCloud Drive inside ~/Library): not applied.
+        assert_eq!(
+            r.check(
+                Path::new("/h/Library/Mobile Documents"),
+                Path::new("/h/Library/Mobile Documents/x")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn path_outside_root_is_not_checked() {
+        let r = rules(&["*.app"]);
+        assert_eq!(r.check(Path::new("/w"), Path::new("/other/Foo.app")), None);
+    }
+
+    #[test]
+    fn empty_rules_protect_nothing() {
+        let r = ProtectRules::empty();
+        assert!(r.is_empty());
+        assert_eq!(r.check(Path::new("/"), Path::new("/a/Foo.app")), None);
+    }
+
+    #[test]
+    fn invalid_and_duplicate_patterns_are_not_compiled() {
+        let mut ps = vec![
+            ProtectPattern::new("*.app"),
+            ProtectPattern::new("*.APP"),
+            ProtectPattern::new("bad/name"),
+        ];
+        refresh_pattern_statuses(&mut ps);
+        assert_eq!(ps[1].status, PatternStatus::Duplicate);
+        let r = ProtectRules::new(&ps);
+        assert_eq!(r.names.len(), 1);
+        assert!(r.paths.is_empty());
+    }
+
+    // --- path keys ---
+
+    #[test]
+    fn missing_path_resolves_through_symlinked_ancestor() {
+        let p = ProtectPattern::new("/tmp/nfd2nfc-test-does-not-exist/x");
+        assert_eq!(p.status, PatternStatus::NotFound);
+        let r = ProtectRules::new(&[p]);
+        assert!(
+            r.check(
+                Path::new("/private/tmp"),
+                Path::new("/private/tmp/nfd2nfc-test-does-not-exist/x/y")
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn tilde_expands_to_home() {
+        let p = ProtectPattern::new("~");
+        assert_eq!(p.kind, Some(PatternKind::Path));
+        let home_key = path_key(&fs::canonicalize(&*HOME_DIR).unwrap());
+        assert_eq!(p.key, home_key);
+    }
+
+    // --- sorting and defaults ---
+
+    #[test]
+    fn sorts_paths_then_names_then_invalid() {
+        let mut ps = vec![
+            ProtectPattern::new("*.app"),
+            ProtectPattern::new("bad/x"),
+            ProtectPattern::new("/opt"),
+            ProtectPattern::new(".*"),
+            ProtectPattern::new("/Applications"),
+        ];
+        sort_patterns(&mut ps);
+        let raws: Vec<&str> = ps.iter().map(|p| p.raw.as_str()).collect();
+        assert_eq!(raws, vec!["/Applications", "/opt", "*.app", ".*", "bad/x"]);
+    }
+
+    #[test]
+    fn defaults_are_valid_and_unique() {
+        let ps = default_patterns();
+        assert_eq!(ps.len(), DEFAULT_PROTECT_PATTERNS.len());
+        for p in &ps {
+            assert!(
+                matches!(p.status, PatternStatus::Active | PatternStatus::NotFound),
+                "{} has status {:?}",
+                p.raw,
+                p.status
+            );
+        }
+    }
+}

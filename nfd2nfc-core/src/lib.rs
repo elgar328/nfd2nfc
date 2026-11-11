@@ -2,6 +2,7 @@ pub mod config;
 pub mod constants;
 pub mod logger;
 pub mod normalizer;
+pub mod protect;
 pub mod utils;
 
 // Re-export unicode normalization check functions
