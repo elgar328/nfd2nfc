@@ -13,6 +13,7 @@ use crate::tui::styles::{border_style, dimmed_style, key_style, label_style};
 /// Builder for rendering a block with a bottom shortcut bar.
 pub struct ShortcutBlock<'a> {
     title: Line<'a>,
+    title_items: Option<Vec<(Vec<Span<'a>>, Option<KeyCode>)>>,
     items: Vec<(Vec<Span<'a>>, Option<KeyCode>)>,
 }
 
@@ -20,8 +21,15 @@ impl<'a> ShortcutBlock<'a> {
     pub fn new(title: Line<'a>) -> Self {
         Self {
             title,
+            title_items: None,
             items: Vec::new(),
         }
+    }
+
+    /// Use clickable items as the centered title instead of the plain title line.
+    pub fn title_items(mut self, items: Vec<(Vec<Span<'a>>, Option<KeyCode>)>) -> Self {
+        self.title_items = Some(items);
+        self
     }
 
     pub fn items(mut self, items: Vec<(Vec<Span<'a>>, Option<KeyCode>)>) -> Self {
@@ -37,15 +45,32 @@ impl<'a> ShortcutBlock<'a> {
         let shortcut_spans = mouse.add_shortcuts(self.items, base_x, bottom_y);
         let shortcuts = Line::from(shortcut_spans);
 
-        let block = Block::default()
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style())
-            .title(self.title)
-            .title_alignment(Alignment::Center)
             .title_bottom(shortcuts.left_aligned());
+        if self.title_items.is_none() {
+            block = block.title(self.title).title_alignment(Alignment::Center);
+        }
 
         let inner = block.inner(area);
         f.render_widget(block, area);
+
+        // Draw clickable title items centered on the top border.
+        if let Some(items) = self.title_items {
+            let width: u16 = items
+                .iter()
+                .flat_map(|(spans, _)| spans.iter())
+                .map(|s| s.content.width() as u16)
+                .sum();
+            let available = area.width.saturating_sub(2);
+            let x = area.x + 1 + available.saturating_sub(width) / 2;
+            let spans = mouse.add_shortcuts(items, x, area.y);
+            f.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(x, area.y, width.min(available), 1),
+            );
+        }
         inner
     }
 }

@@ -1,19 +1,38 @@
 use crossterm::event::KeyCode;
 
-use crate::tui::app::render::content_area;
 use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::tabs::config::modal::events as modal_events;
 use crate::tui::tabs::config::modal::events::{
     handle_modal_double_click, handle_modal_mouse_click, handle_modal_scroll,
 };
-use crate::tui::tabs::config::state::ConfigState;
+use crate::tui::tabs::config::pattern_modal::events::{
+    PatternModalResult, handle_pattern_modal_key,
+};
+use crate::tui::tabs::config::state::{ConfigState, ConfigView};
 use crate::tui::text_util;
 
 pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) -> Option<Action> {
+    if state.pattern_modal.show {
+        let (action, result) =
+            handle_pattern_modal_key(&mut state.pattern_modal, &state.config, key);
+        match result {
+            Some(PatternModalResult::Add(raw)) => state.add_pattern(&raw),
+            Some(PatternModalResult::Edit(i, raw)) => state.edit_pattern(i, &raw),
+            None => {}
+        }
+        return action.or(Some(Action::Consumed));
+    }
+
     if state.modal.show {
         let (action, add_result) = modal_events::handle_modal_key(&mut state.modal, key);
-        if let Some(result) = add_result {
-            state.add_path(result.path, result.action, result.mode);
+        if let Some(result) = add_result
+            && let Err(message) = state.add_path(result.path, result.action)
+        {
+            // Replace the modal's success toast with the error.
+            return Some(Action::ShowToast {
+                message,
+                is_error: true,
+            });
         }
         return action.or(Some(Action::Consumed));
     }
@@ -27,37 +46,45 @@ pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) 
             state.select_next();
             None
         }
+        KeyCode::Char('w') => {
+            state.switch_view(ConfigView::Paths);
+            None
+        }
+        KeyCode::Char('p') => {
+            state.switch_view(ConfigView::Protect);
+            None
+        }
         KeyCode::Char('a') => {
-            state.modal.show = true;
-            state.modal.browser.refresh();
+            match state.view {
+                ConfigView::Paths => {
+                    state.modal.show = true;
+                    state.modal.browser.refresh();
+                }
+                ConfigView::Protect => state.pattern_modal.open_add(),
+            }
             None
         }
         KeyCode::Char('d') | KeyCode::Delete => {
             state.delete_selected();
             None
         }
-        KeyCode::Char('t') => {
-            state.toggle_action();
+        KeyCode::Char('t') if state.view == ConfigView::Paths => {
+            state.cycle_action();
             None
         }
-        KeyCode::Char('m') => {
-            state.toggle_mode();
+        KeyCode::Char('e') | KeyCode::Enter if state.view == ConfigView::Protect => {
+            state.edit_selected_pattern();
             None
         }
-        KeyCode::Char('o') => {
-            state.sort_paths();
-            None
-        }
-        KeyCode::Char('+') | KeyCode::Char('=') => {
-            state.move_up();
-            None
-        }
-        KeyCode::Char('-') | KeyCode::Char('_') => {
-            state.move_down();
-            None
+        KeyCode::Char('r') if state.view == ConfigView::Protect => {
+            state.restore_default_patterns();
+            Some(Action::ShowToast {
+                message: "Restored default patterns (unsaved)".to_string(),
+                is_error: false,
+            })
         }
         KeyCode::Char('s') => {
-            if state.has_changes {
+            if state.has_changes() {
                 match state.save() {
                     Ok(_) => Some(Action::ConfigSaved),
                     Err(e) => Some(Action::ShowToast {
@@ -70,7 +97,7 @@ pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) 
             }
         }
         KeyCode::Esc => {
-            if state.has_changes {
+            if state.has_changes() {
                 Some(Action::ReloadConfig)
             } else {
                 None
@@ -81,6 +108,9 @@ pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) 
 }
 
 pub fn handle_scroll(state: &mut ConfigState, direction: ScrollDirection) -> Option<Action> {
+    if state.pattern_modal.show {
+        return None;
+    }
     if state.modal.show {
         return handle_modal_scroll(&mut state.modal, direction);
     }
@@ -91,34 +121,39 @@ pub fn handle_scroll(state: &mut ConfigState, direction: ScrollDirection) -> Opt
     None
 }
 
+/// Resolve a click to a row index in the current view's table.
+fn clicked_row(state: &mut ConfigState, y: u16) -> Option<usize> {
+    let (start_y, end_y) = state.table_rows_y;
+    let len = state.current_len();
+    let offset = state.current_table_state().offset();
+    text_util::clicked_list_index(y, start_y, end_y, offset, len)
+}
+
 pub fn handle_mouse_click(state: &mut ConfigState, x: u16, y: u16) -> Option<Action> {
+    if state.pattern_modal.show {
+        return None;
+    }
     if state.modal.show {
         return handle_modal_mouse_click(&mut state.modal, x, y);
     }
-    handle_table_mouse_click(state, y);
+    if let Some(idx) = clicked_row(state, y) {
+        state.current_table_state().select(Some(idx));
+    }
     None
 }
 
-fn handle_table_mouse_click(state: &mut ConfigState, y: u16) {
-    let ca = content_area();
-    let inner_y = ca.y + 1;
-    let table_data_start_y = inner_y + 2;
-    let table_end_y = ca.y + ca.height - 1;
-
-    if let Some(idx) = text_util::clicked_list_index(
-        y,
-        table_data_start_y,
-        table_end_y,
-        0,
-        state.config.paths.len(),
-    ) {
-        state.table_state.select(Some(idx));
-    }
-}
-
 pub fn handle_double_click(state: &mut ConfigState, x: u16, y: u16) -> Option<Action> {
+    if state.pattern_modal.show {
+        return None;
+    }
     if state.modal.show {
         return handle_modal_double_click(&mut state.modal, x, y);
+    }
+    if state.view == ConfigView::Protect
+        && let Some(idx) = clicked_row(state, y)
+    {
+        state.protect_table_state.select(Some(idx));
+        state.edit_selected_pattern();
     }
     None
 }

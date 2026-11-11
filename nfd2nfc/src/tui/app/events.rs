@@ -159,7 +159,14 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => match app.mouse_state.resolve_click(x, y) {
             ClickResult::DoubleClick => dispatch_double_click(app, x, y),
-            ClickResult::AreaAction(action) => handle_key(app, action),
+            ClickResult::AreaAction(action) => {
+                // While typing in a text field, clicks on shortcut areas must not
+                // become characters in the field (Enter/Esc areas still work).
+                let typing = app.current_tab == Tab::Config && app.config.text_input_active();
+                if !(typing && matches!(action, KeyCode::Char(_))) {
+                    handle_key(app, action);
+                }
+            }
             ClickResult::PassThrough => dispatch_click(app, x, y),
         },
         MouseEventKind::ScrollUp => dispatch_scroll(app, ScrollDirection::Up),

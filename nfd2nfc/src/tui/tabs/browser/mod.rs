@@ -34,7 +34,17 @@ impl TabComponent for BrowserState {
     }
 
     fn tick(&mut self, shared: &SharedState) -> Option<Action> {
-        self.dir_browser.tick(shared.current_tab == Tab::Browser);
+        let active = shared.current_tab == Tab::Browser;
+        if active && !self.was_active {
+            // Pick up protect patterns saved in the Config tab.
+            self.reload_rules();
+        }
+        if !active {
+            // Protect always turns back on when leaving the tab.
+            self.protect = true;
+        }
+        self.was_active = active;
+        self.dir_browser.tick(active);
         self.auto_adjust_mode();
         None
     }

@@ -1,0 +1,170 @@
+//! Single-line text input with a char-based cursor (wide-character aware).
+
+use crossterm::event::KeyCode;
+use unicode_width::UnicodeWidthChar;
+
+#[derive(Debug, Default, Clone)]
+pub struct TextInput {
+    value: String,
+    /// Cursor position in chars (0..=len).
+    cursor: usize,
+}
+
+impl TextInput {
+    pub fn new(value: &str) -> Self {
+        Self {
+            value: value.to_string(),
+            cursor: value.chars().count(),
+        }
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    fn len(&self) -> usize {
+        self.value.chars().count()
+    }
+
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.value
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.value.len())
+    }
+
+    pub fn insert(&mut self, c: char) {
+        let i = self.byte_index(self.cursor);
+        self.value.insert(i, c);
+        self.cursor += 1;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            let i = self.byte_index(self.cursor);
+            self.value.remove(i);
+        }
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor < self.len() {
+            let i = self.byte_index(self.cursor);
+            self.value.remove(i);
+        }
+    }
+
+    pub fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.len());
+    }
+
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn end(&mut self) {
+        self.cursor = self.len();
+    }
+
+    /// Apply an editing key. Returns false if the key is not an editing key.
+    pub fn handle_key(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Char(c) => self.insert(c),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.left(),
+            KeyCode::Right => self.right(),
+            KeyCode::Home => self.home(),
+            KeyCode::End => self.end(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The part of the value that fits in `width` columns with the cursor in view,
+    /// and the cursor column within it.
+    pub fn visible(&self, width: usize) -> (String, usize) {
+        if width == 0 {
+            return (String::new(), 0);
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        let char_w = |c: &char| c.width().unwrap_or(0);
+        let width_between =
+            |from: usize, to: usize| -> usize { chars[from..to].iter().map(char_w).sum() };
+
+        // Scroll so that the text before the cursor plus the cursor cell fits.
+        let mut start = 0;
+        while start < self.cursor && width_between(start, self.cursor) > width - 1 {
+            start += 1;
+        }
+
+        let mut out = String::new();
+        let mut used = 0;
+        for c in &chars[start..] {
+            let w = char_w(c);
+            if used + w > width {
+                break;
+            }
+            out.push(*c);
+            used += w;
+        }
+        (out, width_between(start, self.cursor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_at_cursor() {
+        let mut t = TextInput::new("ac");
+        t.left();
+        t.insert('b');
+        assert_eq!(t.value(), "abc");
+        t.home();
+        t.delete();
+        assert_eq!(t.value(), "bc");
+        t.end();
+        t.backspace();
+        assert_eq!(t.value(), "b");
+    }
+
+    #[test]
+    fn handles_wide_characters() {
+        let mut t = TextInput::new("");
+        for c in "한글.app".chars() {
+            t.handle_key(KeyCode::Char(c));
+        }
+        assert_eq!(t.value(), "한글.app");
+        t.home();
+        t.right();
+        t.backspace();
+        assert_eq!(t.value(), "글.app");
+        let (text, col) = t.visible(20);
+        assert_eq!(text, "글.app");
+        assert_eq!(col, 0);
+    }
+
+    #[test]
+    fn scrolls_to_keep_cursor_visible() {
+        let t = TextInput::new("가나다라마");
+        // 5 wide chars = 10 columns; with 6 columns the cursor (at the end) must stay visible.
+        let (text, col) = t.visible(6);
+        assert_eq!(text, "라마");
+        assert_eq!(col, 4);
+    }
+
+    #[test]
+    fn ignores_non_editing_keys() {
+        let mut t = TextInput::new("x");
+        assert!(!t.handle_key(KeyCode::Enter));
+        assert!(!t.handle_key(KeyCode::Esc));
+        assert_eq!(t.value(), "x");
+    }
+}

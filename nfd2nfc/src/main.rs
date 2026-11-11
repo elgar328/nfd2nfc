@@ -29,7 +29,7 @@ enum Command {
         #[command(subcommand)]
         action: WatcherAction,
     },
-    /// Manage watch/ignore paths
+    /// Manage watch paths and protect patterns
     Config {
         #[command(subcommand)]
         action: ConfigAction,
@@ -38,12 +38,15 @@ enum Command {
     Convert {
         /// Target file or directory path
         path: String,
-        /// Conversion scope: name, children, recursive
+        /// Conversion scope: name, top_level, recursive
         #[arg(long, default_value = "name")]
         mode: String,
         /// Target form: nfc or nfd
         #[arg(long, default_value = "nfc")]
         target: String,
+        /// Also convert items matching protect patterns (same as Protect: Off in the TUI)
+        #[arg(long)]
+        no_protect: bool,
         /// Preview changes without converting
         #[arg(long)]
         dry_run: bool,
@@ -95,16 +98,13 @@ enum ConfigAction {
         #[arg(long)]
         json: bool,
     },
-    /// Add a path to watch or ignore
+    /// Add a path to watch or exclude
     Add {
         /// Target directory path
         path: String,
-        /// watch or ignore
+        /// watch, watch_top_level, or exclude
         #[arg(long, default_value = "watch")]
         action: String,
-        /// recursive or children (ignore only supports recursive)
-        #[arg(long, default_value = "recursive")]
-        mode: String,
         /// Preview the effect without saving
         #[arg(long)]
         dry_run: bool,
@@ -122,16 +122,74 @@ enum ConfigAction {
         #[arg(long)]
         json: bool,
     },
-    /// Sort paths alphabetically
-    Sort,
+    /// Manage protect patterns (items that are never renamed)
+    Protect {
+        #[command(subcommand)]
+        action: ProtectAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProtectAction {
+    /// List protect patterns
+    List {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a pattern: a name (e.g. "*.app", ".*") or a path (e.g. "~/Library")
+    Add {
+        pattern: String,
+        /// Preview the effect without saving
+        #[arg(long)]
+        dry_run: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a pattern
+    Remove {
+        pattern: String,
+        /// Preview the effect without saving
+        #[arg(long)]
+        dry_run: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace all patterns with the defaults
+    Reset {
+        /// Preview the effect without saving
+        #[arg(long)]
+        dry_run: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
+    // Rewrite a pre-3.0 config file once, before any command reads it.
+    let migration_note = match nfd2nfc_core::config::migrate_legacy_config() {
+        Ok(Some(backup)) => Some((
+            format!(
+                "Migrated config to 3.0 format (backup: {})",
+                nfd2nfc_core::utils::abbreviate_home_path(&backup)
+            ),
+            false,
+        )),
+        Ok(None) => None,
+        Err(e) => Some((format!("Failed to migrate config: {}", e), true)),
+    };
+
     match args.command {
-        None => tui::run(),
+        None => tui::run(migration_note),
         Some(cmd) => {
+            if let Some((note, _)) = &migration_note {
+                eprintln!("{}", note);
+            }
             cli::run(cmd)?;
             Ok(())
         }

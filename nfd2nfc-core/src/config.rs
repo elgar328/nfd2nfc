@@ -1,71 +1,110 @@
 use crate::constants::CONFIG_PATH;
+use crate::protect::{self, ProtectPattern, ProtectRules};
 use crate::utils::expand_tilde;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 // === TOML serde types (private) ===
 
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
+    protect_patterns: Option<Vec<String>>,
     #[serde(default)]
     paths: Vec<ConfigFileEntry>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFileEntry {
     path: String,
     action: PathAction,
-    mode: PathMode,
+}
+
+/// Config format used before 3.0 (`action` = watch|ignore plus `mode`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyConfigFile {
+    #[serde(default)]
+    paths: Vec<LegacyEntry>,
+}
+
+/// Unknown keys are allowed here because the 2.x parser allowed them.
+#[derive(Deserialize)]
+struct LegacyEntry {
+    path: String,
+    action: LegacyAction,
+    mode: LegacyMode,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LegacyAction {
+    Watch,
+    Ignore,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LegacyMode {
+    Recursive,
+    Children,
 }
 
 // === Public types ===
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PathAction {
+    /// Watch this directory and everything below it.
     Watch,
-    Ignore,
+    /// Watch only the direct children of this directory.
+    WatchTopLevel,
+    /// Exclude this directory (including its own name) and everything below it.
+    Exclude,
 }
 
 impl PathAction {
+    /// Label for display.
     pub fn as_str(&self) -> &'static str {
         match self {
             PathAction::Watch => "Watch",
-            PathAction::Ignore => "Ignore",
+            PathAction::WatchTopLevel => "Watch (top level)",
+            PathAction::Exclude => "Exclude",
         }
     }
 
-    pub fn toggle(&self) -> Self {
+    /// Value used in config.toml and the CLI.
+    pub fn config_str(&self) -> &'static str {
         match self {
-            PathAction::Watch => PathAction::Ignore,
-            PathAction::Ignore => PathAction::Watch,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PathMode {
-    Recursive,
-    Children,
-}
-
-impl PathMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            PathMode::Recursive => "Recursive",
-            PathMode::Children => "Children",
+            PathAction::Watch => "watch",
+            PathAction::WatchTopLevel => "watch_top_level",
+            PathAction::Exclude => "exclude",
         }
     }
 
-    pub fn toggle(&self) -> Self {
-        match self {
-            PathMode::Recursive => PathMode::Children,
-            PathMode::Children => PathMode::Recursive,
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "watch" => Some(PathAction::Watch),
+            "watch_top_level" => Some(PathAction::WatchTopLevel),
+            "exclude" => Some(PathAction::Exclude),
+            _ => None,
         }
+    }
+
+    pub fn cycle(&self) -> Self {
+        match self {
+            PathAction::Watch => PathAction::WatchTopLevel,
+            PathAction::WatchTopLevel => PathAction::Exclude,
+            PathAction::Exclude => PathAction::Watch,
+        }
+    }
+
+    pub fn is_watch(&self) -> bool {
+        matches!(self, PathAction::Watch | PathAction::WatchTopLevel)
     }
 }
 
@@ -75,8 +114,10 @@ pub enum PathStatus {
     NotFound,
     NotADirectory,
     PermissionDenied,
+    /// Already covered by the entry at this index.
     Redundant(usize),
-    Overridden(usize),
+    /// Same path as the entry at this index.
+    Duplicate(usize),
 }
 
 impl PathStatus {
@@ -87,15 +128,14 @@ impl PathStatus {
             PathStatus::NotADirectory => "Not a Dir",
             PathStatus::PermissionDenied => "No Access",
             PathStatus::Redundant(_) => "Redundant",
-            PathStatus::Overridden(_) => "Overridden",
+            PathStatus::Duplicate(_) => "Duplicate",
         }
     }
 
     pub fn symbol(&self) -> &'static str {
         match self {
             PathStatus::Active => "✓",
-            PathStatus::Redundant(_) => "~",
-            PathStatus::Overridden(_) => "!",
+            PathStatus::Redundant(_) | PathStatus::Duplicate(_) => "~",
             PathStatus::NotFound | PathStatus::NotADirectory | PathStatus::PermissionDenied => "✗",
         }
     }
@@ -105,44 +145,26 @@ impl PathStatus {
 pub struct PathEntry {
     pub raw: String,
     pub action: PathAction,
-    pub mode: PathMode,
     pub canonical: Option<PathBuf>,
     pub status: PathStatus,
+    /// Index of the less specific entry whose rule this entry changes.
     pub overrides: Option<usize>,
 }
 
 impl PathEntry {
     /// Create a new PathEntry from a PathBuf, running validate_path automatically.
-    pub fn new(path: PathBuf, action: PathAction, mode: PathMode) -> Self {
-        let raw = path.to_string_lossy().to_string();
+    pub fn new(path: PathBuf, action: PathAction) -> Self {
+        Self::from_raw(path.to_string_lossy().to_string(), action)
+    }
+
+    fn from_raw(raw: String, action: PathAction) -> Self {
         let (canonical, status) = validate_path(&raw);
         Self {
             raw,
             action,
-            mode,
             canonical,
             status,
             overrides: None,
-        }
-    }
-
-    fn from_config_entry(cfe: ConfigFileEntry) -> Self {
-        let (canonical, status) = validate_path(&cfe.path);
-        Self {
-            raw: cfe.path,
-            action: cfe.action,
-            mode: cfe.mode,
-            canonical,
-            status,
-            overrides: None,
-        }
-    }
-
-    fn to_config_entry(&self) -> ConfigFileEntry {
-        ConfigFileEntry {
-            path: self.raw.clone(),
-            action: self.action,
-            mode: self.mode,
         }
     }
 }
@@ -152,12 +174,21 @@ impl PathEntry {
 pub struct ActiveEntry {
     pub canonical: PathBuf,
     pub action: PathAction,
-    pub mode: PathMode,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Vec<PathEntry>,
+    pub protect: Vec<ProtectPattern>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            protect: protect::default_patterns(),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -167,9 +198,6 @@ pub enum ConfigError {
 
     #[error("Parse error: {0}")]
     Parse(#[from] toml::de::Error),
-
-    #[error("Serialization error: {0}")]
-    Serialize(#[from] toml::ser::Error),
 }
 
 impl ConfigError {
@@ -177,12 +205,11 @@ impl ConfigError {
         match self {
             ConfigError::Io(_) => "Failed to read config file",
             ConfigError::Parse(_) => "Config file format is invalid",
-            ConfigError::Serialize(_) => "Failed to save config file",
         }
     }
 }
 
-// === Functions ===
+// === Path validation and statuses ===
 
 /// Map an IO error to the corresponding PathStatus.
 fn io_error_to_status(e: &std::io::Error) -> PathStatus {
@@ -217,6 +244,11 @@ pub(crate) fn validate_path(path_str: &str) -> (Option<PathBuf>, PathStatus) {
     }
 }
 
+/// Sort entries by their expanded path (stable, so duplicates keep their file order).
+fn sort_paths(entries: &mut [PathEntry]) {
+    entries.sort_by_cached_key(|e| expand_tilde(e.raw.trim()));
+}
+
 /// Build processing order: indices sorted by canonical path length (shortest first),
 /// then by original index for stable ordering.
 fn build_processing_order(entries: &[PathEntry]) -> Vec<usize> {
@@ -232,7 +264,8 @@ fn build_processing_order(entries: &[PathEntry]) -> Vec<usize> {
     order
 }
 
-/// Find the most specific Active Recursive parent entry that covers the given canonical path.
+/// Find the most specific Active watch/exclude entry that is a strict ancestor of `canonical`.
+/// Top-level watch entries never cover subdirectories, so they are not candidates.
 fn find_fallback_parent(
     entries: &[PathEntry],
     statuses: &[PathStatus],
@@ -242,19 +275,17 @@ fn find_fallback_parent(
     let mut best_index: Option<usize> = None;
     let mut best_len: usize = 0;
     for (j, entry_j) in entries.iter().enumerate() {
-        if j == idx || !matches!(statuses[j], PathStatus::Active) {
+        if j == idx
+            || !matches!(statuses[j], PathStatus::Active)
+            || entry_j.action == PathAction::WatchTopLevel
+        {
             continue;
         }
         if let Some(ref jc) = entry_j.canonical {
-            let is_parent = matches!(entry_j.mode, PathMode::Recursive)
-                && *jc != *canonical
-                && canonical.starts_with(jc);
-            if is_parent {
-                let jlen = jc.as_os_str().len();
-                if best_index.is_none() || jlen > best_len {
-                    best_index = Some(j);
-                    best_len = jlen;
-                }
+            let jlen = jc.as_os_str().len();
+            if *jc != *canonical && canonical.starts_with(jc) && jlen > best_len {
+                best_index = Some(j);
+                best_len = jlen;
             }
         }
     }
@@ -263,20 +294,16 @@ fn find_fallback_parent(
 
 /// Compute redundancy statuses for all entries.
 ///
-/// Phase 1 — Resolve exact-path duplicates (same canonical path):
-///   For each group sharing a canonical path, determine a single winner:
-///   - Winning action = action of the first entry (lowest index)
-///   - Among entries with the winning action: prefer Recursive over Children, then lowest index
-///   - Winner = Active; same-action others = Redundant(winner); different-action = Overridden(winner)
+/// Phase 1 — Same canonical path: the first entry stays Active, the rest are Duplicate.
 ///
-/// Phase 2 — Resolve parent-child relationships:
-///   Processing order: by canonical path length (shortest first), same length by index.
-///   For each Active entry E:
-///   - Find fallback F: most specific Active Recursive entry that is a prefix of E
-///   - F.action == E.action → Redundant(F)
-///   - F.action != E.action → Active (override of F)
-///   - No F → Active
-pub(crate) fn compute_statuses(entries: &mut [PathEntry]) {
+/// Phase 2 — Parent-child relationships (shortest path first). For each Active entry E,
+/// find F, the most specific Active watch/exclude ancestor:
+///   - F watch, E watch or top-level watch → Redundant(F), unless a protect pattern
+///     blocks E under F. In that case E stays Active, because it re-includes a protected
+///     location and must act as its own root.
+///   - F exclude, E exclude → Redundant(F)
+///   - otherwise E stays Active and overrides F.
+pub(crate) fn compute_statuses(entries: &mut [PathEntry], rules: &ProtectRules) {
     let mut statuses: Vec<PathStatus> = entries
         .iter()
         .map(|e| {
@@ -289,7 +316,7 @@ pub(crate) fn compute_statuses(entries: &mut [PathEntry]) {
         .collect();
     let mut overrides: Vec<Option<usize>> = vec![None; entries.len()];
 
-    // Phase 1: Resolve exact-path duplicates
+    // Phase 1: exact-path duplicates
     for i in 0..entries.len() {
         if !matches!(statuses[i], PathStatus::Active) {
             continue;
@@ -297,52 +324,16 @@ pub(crate) fn compute_statuses(entries: &mut [PathEntry]) {
         let Some(ref canonical_i) = entries[i].canonical else {
             continue;
         };
-
-        // Collect group: all Active entries with the same canonical path
-        let group: Vec<usize> = (i..entries.len())
-            .filter(|&j| {
-                matches!(statuses[j], PathStatus::Active)
-                    && entries[j]
-                        .canonical
-                        .as_ref()
-                        .is_some_and(|c| c == canonical_i)
-            })
-            .collect();
-
-        if group.len() < 2 {
-            continue;
-        }
-
-        // Winning action = first entry's action (lowest index in group)
-        let winning_action = entries[group[0]].action;
-
-        // Among entries with the winning action: prefer Recursive, then lowest index
-        let winner = *group
-            .iter()
-            .filter(|&&j| entries[j].action == winning_action)
-            .min_by_key(|&&j| {
-                let mode_priority = match entries[j].mode {
-                    PathMode::Recursive => 0u8,
-                    PathMode::Children => 1u8,
-                };
-                (mode_priority, j)
-            })
-            .unwrap(); // at least group[0] has winning_action
-
-        // Classify all non-winners
-        for &j in &group {
-            if j == winner {
-                continue;
-            }
-            if entries[j].action != winning_action {
-                statuses[j] = PathStatus::Overridden(winner);
-            } else {
-                statuses[j] = PathStatus::Redundant(winner);
+        for j in (i + 1)..entries.len() {
+            if matches!(statuses[j], PathStatus::Active)
+                && entries[j].canonical.as_ref() == Some(canonical_i)
+            {
+                statuses[j] = PathStatus::Duplicate(i);
             }
         }
     }
 
-    // Phase 2: Resolve parent-child relationships
+    // Phase 2: parent-child relationships
     let order = build_processing_order(entries);
     for &idx in &order {
         if !matches!(statuses[idx], PathStatus::Active) {
@@ -353,29 +344,132 @@ pub(crate) fn compute_statuses(entries: &mut [PathEntry]) {
         };
 
         if let Some(f_idx) = find_fallback_parent(entries, &statuses, idx, canonical) {
-            if entries[f_idx].action == entries[idx].action {
+            let parent = &entries[f_idx];
+            let redundant = match (parent.action, entries[idx].action) {
+                (PathAction::Watch, PathAction::Watch | PathAction::WatchTopLevel) => parent
+                    .canonical
+                    .as_ref()
+                    .is_some_and(|pc| rules.check(pc, canonical).is_none()),
+                (PathAction::Exclude, PathAction::Exclude) => true,
+                _ => false,
+            };
+            if redundant {
                 statuses[idx] = PathStatus::Redundant(f_idx);
             } else {
-                statuses[idx] = PathStatus::Active;
                 overrides[idx] = Some(f_idx);
             }
         }
     }
 
-    // Apply computed statuses and overrides
     for i in 0..entries.len() {
         entries[i].status = statuses[i];
         entries[i].overrides = overrides[i];
     }
 }
 
+// === Event filtering ===
+
+/// Whether the entry's rule applies to `path`.
+fn covers(entry: &ActiveEntry, path: &Path) -> bool {
+    match entry.action {
+        // Contents only: the watched directory's own name belongs to its parent's rule.
+        PathAction::Watch => path != entry.canonical && path.starts_with(&entry.canonical),
+        PathAction::WatchTopLevel => path.parent() == Some(entry.canonical.as_path()),
+        // The excluded directory's own name is excluded too.
+        PathAction::Exclude => path.starts_with(&entry.canonical),
+    }
+}
+
+/// The most specific active entry whose rule applies to `path`.
+pub fn effective_entry<'a>(path: &Path, entries: &'a [ActiveEntry]) -> Option<&'a ActiveEntry> {
+    entries
+        .iter()
+        .filter(|e| covers(e, path))
+        .max_by_key(|e| e.canonical.as_os_str().len())
+}
+
+/// Whether the watcher should convert `path`: it must be covered by a watch rule and
+/// not protected below that rule's directory.
+pub fn should_convert(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules) -> bool {
+    match effective_entry(path, entries) {
+        Some(e) if e.action.is_watch() => rules.check(&e.canonical, path).is_none(),
+        _ => false,
+    }
+}
+
+// === Loading, migration and saving ===
+
+/// Whether the text looks like a pre-3.0 config (a `[[paths]]` entry with `mode`).
+fn looks_legacy(content: &str) -> bool {
+    toml::from_str::<toml::Table>(content)
+        .ok()
+        .and_then(|t| {
+            t.get("paths").and_then(|p| p.as_array()).map(|arr| {
+                arr.iter()
+                    .any(|e| e.as_table().is_some_and(|t| t.contains_key("mode")))
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Parse config text in the current or legacy format. Returns (config, is_legacy).
+fn parse_config_str(content: &str) -> Result<(Config, bool), ConfigError> {
+    let (paths, protect, legacy) = match toml::from_str::<ConfigFile>(content) {
+        Ok(file) => {
+            let paths: Vec<PathEntry> = file
+                .paths
+                .into_iter()
+                .map(|e| PathEntry::from_raw(e.path, e.action))
+                .collect();
+            let protect = match file.protect_patterns {
+                Some(list) => list.iter().map(|p| ProtectPattern::new(p)).collect(),
+                None => protect::default_patterns(),
+            };
+            (paths, protect, false)
+        }
+        Err(new_err) => match toml::from_str::<LegacyConfigFile>(content) {
+            Ok(file) => {
+                let paths: Vec<PathEntry> = file
+                    .paths
+                    .into_iter()
+                    .map(|e| {
+                        let action = match (e.action, e.mode) {
+                            (LegacyAction::Watch, LegacyMode::Recursive) => PathAction::Watch,
+                            (LegacyAction::Watch, LegacyMode::Children) => {
+                                PathAction::WatchTopLevel
+                            }
+                            (LegacyAction::Ignore, _) => PathAction::Exclude,
+                        };
+                        PathEntry::from_raw(e.path, action)
+                    })
+                    .collect();
+                (paths, protect::default_patterns(), true)
+            }
+            Err(legacy_err) => {
+                let err = if looks_legacy(content) {
+                    legacy_err
+                } else {
+                    new_err
+                };
+                return Err(ConfigError::Parse(err));
+            }
+        },
+    };
+
+    let mut config = Config { paths, protect };
+    config.refresh_statuses();
+    Ok((config, legacy))
+}
+
 /// Load configuration from the default config path.
 /// Returns (Config, Option<ConfigError>).
-/// File not found → empty config, no error (normal for new installs).
-/// Parse error → empty config with error.
+/// File not found → default config (default protect patterns), no error.
+/// Parse error → default config with error.
 pub fn load_config() -> (Config, Option<ConfigError>) {
-    let path = &*CONFIG_PATH;
+    load_config_from(&CONFIG_PATH)
+}
 
+pub fn load_config_from(path: &Path) -> (Config, Option<ConfigError>) {
     if !path.exists() {
         return (Config::default(), None);
     }
@@ -385,32 +479,72 @@ pub fn load_config() -> (Config, Option<ConfigError>) {
         Err(e) => return (Config::default(), Some(ConfigError::Io(e))),
     };
 
-    let config_file: ConfigFile = match toml::from_str(&content) {
-        Ok(c) => c,
-        Err(e) => return (Config::default(), Some(ConfigError::Parse(e))),
+    match parse_config_str(&content) {
+        Ok((config, _)) => (config, None),
+        Err(e) => (Config::default(), Some(e)),
+    }
+}
+
+fn sibling_backup(path: &Path, suffix: &str) -> PathBuf {
+    let mut s: OsString = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Rewrite a pre-3.0 config file in the current format.
+/// Returns the backup path if a migration happened. On error the original file is untouched.
+pub fn migrate_legacy_config() -> Result<Option<PathBuf>, ConfigError> {
+    migrate_legacy_config_at(&CONFIG_PATH)
+}
+
+pub fn migrate_legacy_config_at(path: &Path) -> Result<Option<PathBuf>, ConfigError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)?;
+    let config = match parse_config_str(&content) {
+        Ok((config, true)) => config,
+        _ => return Ok(None),
     };
+    let backup = sibling_backup(path, ".bak");
+    fs::copy(path, &backup)?;
+    fs::write(path, config.to_toml_string())?;
+    Ok(Some(backup))
+}
 
-    let mut entries: Vec<PathEntry> = config_file
-        .paths
-        .into_iter()
-        .map(PathEntry::from_config_entry)
-        .collect();
-
-    compute_statuses(&mut entries);
-
-    (Config { paths: entries }, None)
+/// Quote a string as a TOML basic string.
+fn toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl Config {
-    /// Re-validate all paths and recompute redundancy statuses.
+    /// Re-validate all paths and patterns, sort both lists, and recompute statuses.
     pub fn refresh_statuses(&mut self) {
+        protect::sort_patterns(&mut self.protect);
+        protect::refresh_pattern_statuses(&mut self.protect);
+        let rules = ProtectRules::new(&self.protect);
+
         for entry in &mut self.paths {
             let (canonical, status) = validate_path(&entry.raw);
             entry.canonical = canonical;
             entry.status = status;
             entry.overrides = None;
         }
-        compute_statuses(&mut self.paths);
+        sort_paths(&mut self.paths);
+        compute_statuses(&mut self.paths, &rules);
     }
 
     /// Extract active entries for watcher event filtering.
@@ -424,23 +558,82 @@ impl Config {
                 e.canonical.as_ref().map(|c| ActiveEntry {
                     canonical: c.clone(),
                     action: e.action,
-                    mode: e.mode,
                 })
             })
             .collect()
     }
 
-    /// Save config to file in [[paths]] TOML format.
-    pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
-        let config_file = ConfigFile {
-            paths: self.paths.iter().map(PathEntry::to_config_entry).collect(),
-        };
+    /// Compiled protect rules for this config.
+    pub fn protect_rules(&self) -> ProtectRules {
+        ProtectRules::new(&self.protect)
+    }
 
-        let toml_content = toml::to_string_pretty(&config_file)?;
+    /// Index of an existing entry for the same directory as `raw`, if any.
+    /// Compares canonical paths, or expanded paths when either does not exist.
+    pub fn find_path(&self, raw: &str) -> Option<usize> {
+        let (canonical, _) = validate_path(raw);
+        let expanded = expand_tilde(raw.trim());
+        self.paths
+            .iter()
+            .position(|e| match (&canonical, &e.canonical) {
+                (Some(a), Some(b)) => a == b,
+                _ => expand_tilde(e.raw.trim()) == expanded,
+            })
+    }
+
+    /// Index of an existing pattern equivalent to `raw`, ignoring the index `skip`.
+    pub fn find_pattern(&self, raw: &str, skip: Option<usize>) -> Option<usize> {
+        let candidate = ProtectPattern::new(raw);
+        self.protect
+            .iter()
+            .enumerate()
+            .find(|(i, p)| Some(*i) != skip && p.same_as(&candidate))
+            .map(|(i, _)| i)
+    }
+
+    /// Replace the protect patterns with the defaults.
+    pub fn reset_protect_patterns(&mut self) {
+        self.protect = protect::default_patterns();
+    }
+
+    /// Render the config file text.
+    fn to_toml_string(&self) -> String {
+        let mut sorted = self.clone();
+        protect::sort_patterns(&mut sorted.protect);
+        sort_paths(&mut sorted.paths);
+
+        let mut out = String::new();
+        if sorted.protect.is_empty() {
+            out.push_str("protect_patterns = []\n");
+        } else {
+            out.push_str("protect_patterns = [\n");
+            for p in &sorted.protect {
+                out.push_str("    ");
+                out.push_str(&toml_basic_string(&p.raw));
+                out.push_str(",\n");
+            }
+            out.push_str("]\n");
+        }
+        for e in &sorted.paths {
+            out.push_str("\n[[paths]]\n");
+            out.push_str(&format!("path = {}\n", toml_basic_string(&e.raw)));
+            out.push_str(&format!("action = \"{}\"\n", e.action.config_str()));
+        }
+        out
+    }
+
+    /// Save config to file. If the existing file cannot be parsed, it is first
+    /// copied to `<file>.invalid.bak` so that its contents are not lost.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Ok(existing) = fs::read_to_string(path)
+            && parse_config_str(&existing).is_err()
+        {
+            fs::copy(path, sibling_backup(path, ".invalid.bak"))?;
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, toml_content)?;
+        fs::write(path, self.to_toml_string())?;
         Ok(())
     }
 }
@@ -448,13 +641,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protect::{DEFAULT_PROTECT_PATTERNS, PatternStatus};
+    use tempfile::TempDir;
 
     /// Build a PathEntry with a synthetic canonical path (no filesystem access needed).
-    fn make_entry(canonical: &str, action: PathAction, mode: PathMode) -> PathEntry {
+    fn make_entry(canonical: &str, action: PathAction) -> PathEntry {
         PathEntry {
             raw: canonical.to_string(),
             action,
-            mode,
             canonical: Some(PathBuf::from(canonical)),
             status: PathStatus::Active,
             overrides: None,
@@ -465,192 +659,375 @@ mod tests {
         PathEntry {
             raw: raw.to_string(),
             action: PathAction::Watch,
-            mode: PathMode::Recursive,
             canonical: None,
             status: PathStatus::NotFound,
             overrides: None,
         }
     }
 
-    // --- 2 entries: same path ---
+    fn rules(patterns: &[&str]) -> ProtectRules {
+        let ps: Vec<ProtectPattern> = patterns.iter().map(|p| ProtectPattern::new(p)).collect();
+        ProtectRules::new(&ps)
+    }
+
+    fn statuses(entries: &mut [PathEntry]) {
+        compute_statuses(entries, &ProtectRules::empty());
+    }
+
+    fn active(path: &str, action: PathAction) -> ActiveEntry {
+        ActiveEntry {
+            canonical: PathBuf::from(path),
+            action,
+        }
+    }
+
+    use PathAction::{Exclude, Watch, WatchTopLevel};
+
+    // --- compute_statuses ---
 
     #[test]
-    fn duplicate_same_action_same_mode() {
+    fn duplicate_paths() {
         let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
+            make_entry("/a", Watch),
+            make_entry("/a", Exclude),
+            make_entry("/a", WatchTopLevel),
         ];
-        compute_statuses(&mut entries);
+        statuses(&mut entries);
+        assert_eq!(entries[0].status, PathStatus::Active);
+        assert_eq!(entries[1].status, PathStatus::Duplicate(0));
+        assert_eq!(entries[2].status, PathStatus::Duplicate(0));
+    }
+
+    #[test]
+    fn watch_under_watch_is_redundant() {
+        let mut entries = vec![make_entry("/a", Watch), make_entry("/a/b", Watch)];
+        statuses(&mut entries);
         assert_eq!(entries[0].status, PathStatus::Active);
         assert_eq!(entries[1].status, PathStatus::Redundant(0));
     }
 
     #[test]
-    fn duplicate_same_action_recursive_over_children() {
-        // Children first, Recursive second — Recursive should win
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Children),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Redundant(1));
-        assert_eq!(entries[1].status, PathStatus::Active);
-    }
-
-    #[test]
-    fn duplicate_same_action_children_under_recursive() {
-        // Recursive first, Children second — Recursive keeps Active
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a", PathAction::Watch, PathMode::Children),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
+    fn top_level_under_watch_is_redundant() {
+        let mut entries = vec![make_entry("/a", Watch), make_entry("/a/b", WatchTopLevel)];
+        statuses(&mut entries);
         assert_eq!(entries[1].status, PathStatus::Redundant(0));
     }
 
     #[test]
-    fn duplicate_different_action() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a", PathAction::Ignore, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
-        assert_eq!(entries[1].status, PathStatus::Overridden(0));
-    }
-
-    #[test]
-    fn duplicate_different_action_ignore_first() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Ignore, PathMode::Recursive),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
-        assert_eq!(entries[1].status, PathStatus::Overridden(0));
-    }
-
-    // --- 3+ entries: same path (group processing) ---
-
-    #[test]
-    fn triple_same_action_same_mode() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
-        assert_eq!(entries[1].status, PathStatus::Redundant(0));
-        assert_eq!(entries[2].status, PathStatus::Redundant(0));
-    }
-
-    #[test]
-    fn triple_children_children_recursive() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Children),
-            make_entry("/a", PathAction::Watch, PathMode::Children),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        // Recursive (#2) wins
-        assert_eq!(entries[0].status, PathStatus::Redundant(2));
-        assert_eq!(entries[1].status, PathStatus::Redundant(2));
-        assert_eq!(entries[2].status, PathStatus::Active);
-    }
-
-    #[test]
-    fn triple_watch_ignore_watch() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a", PathAction::Ignore, PathMode::Recursive),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
-        assert_eq!(entries[1].status, PathStatus::Overridden(0));
-        assert_eq!(entries[2].status, PathStatus::Redundant(0));
-    }
-
-    #[test]
-    fn triple_watch_children_ignore_watch_recursive() {
-        // Watch/Children, Ignore/Recursive, Watch/Recursive
-        // Winning action = Watch (first), winner = Watch/Recursive (#2)
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Children),
-            make_entry("/a", PathAction::Ignore, PathMode::Recursive),
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Redundant(2));
-        assert_eq!(entries[1].status, PathStatus::Overridden(2));
-        assert_eq!(entries[2].status, PathStatus::Active);
-    }
-
-    // --- Parent-child relationships (Phase 2 regression) ---
-
-    #[test]
-    fn parent_child_same_action() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a/b", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
-        assert_eq!(entries[1].status, PathStatus::Redundant(0));
-    }
-
-    #[test]
-    fn parent_child_different_action() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_entry("/a/b", PathAction::Ignore, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
+    fn exclude_under_watch_overrides() {
+        let mut entries = vec![make_entry("/a", Watch), make_entry("/a/b", Exclude)];
+        statuses(&mut entries);
         assert_eq!(entries[1].status, PathStatus::Active);
         assert_eq!(entries[1].overrides, Some(0));
     }
 
     #[test]
-    fn children_mode_parent_no_coverage() {
-        // Children mode parent does not cover child subdirectories
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Children),
-            make_entry("/a/b", PathAction::Watch, PathMode::Recursive),
-        ];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
+    fn watch_under_exclude_overrides() {
+        let mut entries = vec![make_entry("/a", Exclude), make_entry("/a/b", Watch)];
+        statuses(&mut entries);
+        assert_eq!(entries[1].status, PathStatus::Active);
+        assert_eq!(entries[1].overrides, Some(0));
+    }
+
+    #[test]
+    fn exclude_under_exclude_is_redundant() {
+        let mut entries = vec![make_entry("/a", Exclude), make_entry("/a/b", Exclude)];
+        statuses(&mut entries);
+        assert_eq!(entries[1].status, PathStatus::Redundant(0));
+    }
+
+    #[test]
+    fn top_level_parent_does_not_cover_children() {
+        let mut entries = vec![make_entry("/a", WatchTopLevel), make_entry("/a/b", Watch)];
+        statuses(&mut entries);
         assert_eq!(entries[1].status, PathStatus::Active);
         assert!(entries[1].overrides.is_none());
     }
 
-    // --- Edge cases ---
-
     #[test]
-    fn empty_entries() {
-        let mut entries: Vec<PathEntry> = vec![];
-        compute_statuses(&mut entries);
-        // No panic
-    }
-
-    #[test]
-    fn single_entry() {
-        let mut entries = vec![make_entry("/a", PathAction::Watch, PathMode::Recursive)];
-        compute_statuses(&mut entries);
-        assert_eq!(entries[0].status, PathStatus::Active);
-        assert!(entries[0].overrides.is_none());
+    fn nearest_parent_is_used() {
+        let mut entries = vec![
+            make_entry("/a", Watch),
+            make_entry("/a/b", Exclude),
+            make_entry("/a/b/c", Watch),
+        ];
+        statuses(&mut entries);
+        assert_eq!(entries[1].overrides, Some(0));
+        assert_eq!(entries[2].status, PathStatus::Active);
+        assert_eq!(entries[2].overrides, Some(1));
     }
 
     #[test]
     fn not_found_entry_keeps_status() {
-        let mut entries = vec![
-            make_entry("/a", PathAction::Watch, PathMode::Recursive),
-            make_not_found("/nonexistent"),
-        ];
-        compute_statuses(&mut entries);
+        let mut entries = vec![make_entry("/a", Watch), make_not_found("/nonexistent")];
+        statuses(&mut entries);
         assert_eq!(entries[0].status, PathStatus::Active);
         assert_eq!(entries[1].status, PathStatus::NotFound);
+    }
+
+    #[test]
+    fn empty_entries() {
+        let mut entries: Vec<PathEntry> = vec![];
+        statuses(&mut entries);
+    }
+
+    #[test]
+    fn protected_nested_watch_stays_active_and_converts() {
+        let r = rules(&["/h/Library"]);
+        let mut entries = vec![make_entry("/h", Watch), make_entry("/h/Library/X", Watch)];
+        compute_statuses(&mut entries, &r);
+        assert_eq!(entries[1].status, PathStatus::Active);
+        assert_eq!(entries[1].overrides, Some(0));
+
+        let active: Vec<ActiveEntry> = entries
+            .iter()
+            .map(|e| active(e.canonical.as_ref().unwrap().to_str().unwrap(), e.action))
+            .collect();
+        assert!(should_convert(Path::new("/h/Library/X/f"), &active, &r));
+        assert!(!should_convert(Path::new("/h/Library/Y/f"), &active, &r));
+        assert!(should_convert(Path::new("/h/Docs/f"), &active, &r));
+    }
+
+    // --- effective_entry / should_convert ---
+
+    #[test]
+    fn watch_root_itself_is_not_covered() {
+        let entries = vec![active("/a", Watch)];
+        assert!(effective_entry(Path::new("/a"), &entries).is_none());
+        assert!(effective_entry(Path::new("/a/x"), &entries).is_some());
+    }
+
+    #[test]
+    fn exclude_covers_itself() {
+        let entries = vec![active("/a", Watch), active("/a/b", Exclude)];
+        let e = effective_entry(Path::new("/a/b"), &entries).unwrap();
+        assert_eq!(e.action, Exclude);
+        let r = ProtectRules::empty();
+        assert!(!should_convert(Path::new("/a/b"), &entries, &r));
+        assert!(!should_convert(Path::new("/a/b/c"), &entries, &r));
+        assert!(should_convert(Path::new("/a/c"), &entries, &r));
+    }
+
+    #[test]
+    fn top_level_covers_direct_children_only() {
+        let entries = vec![active("/a", WatchTopLevel)];
+        let r = ProtectRules::empty();
+        assert!(should_convert(Path::new("/a/x"), &entries, &r));
+        assert!(!should_convert(Path::new("/a/x/y"), &entries, &r));
+        assert!(!should_convert(Path::new("/a"), &entries, &r));
+    }
+
+    #[test]
+    fn nearest_entry_wins() {
+        let entries = vec![
+            active("/a", Watch),
+            active("/a/b", Exclude),
+            active("/a/b/c", Watch),
+        ];
+        let r = ProtectRules::empty();
+        assert!(!should_convert(Path::new("/a/b/x"), &entries, &r));
+        assert!(should_convert(Path::new("/a/b/c/x"), &entries, &r));
+        // The re-included directory's own name follows the exclude rule.
+        assert!(!should_convert(Path::new("/a/b/c"), &entries, &r));
+    }
+
+    #[test]
+    fn protect_patterns_block_conversion() {
+        let entries = vec![active("/w", Watch)];
+        let r = rules(&["*.app", ".*"]);
+        assert!(!should_convert(Path::new("/w/Foo.app/x"), &entries, &r));
+        assert!(!should_convert(Path::new("/w/.git/x"), &entries, &r));
+        assert!(should_convert(Path::new("/w/docs/x"), &entries, &r));
+    }
+
+    // --- parsing ---
+
+    #[test]
+    fn parses_new_format() {
+        let (config, legacy) = parse_config_str(
+            r#"
+protect_patterns = ["*.app"]
+
+[[paths]]
+path = "/nonexistent/a"
+action = "watch_top_level"
+"#,
+        )
+        .unwrap();
+        assert!(!legacy);
+        assert_eq!(config.protect.len(), 1);
+        assert_eq!(config.paths[0].action, WatchTopLevel);
+    }
+
+    #[test]
+    fn missing_protect_patterns_uses_defaults() {
+        let (config, _) = parse_config_str("").unwrap();
+        assert_eq!(config.protect.len(), DEFAULT_PROTECT_PATTERNS.len());
+        let (config, _) = parse_config_str("protect_patterns = []").unwrap();
+        assert!(config.protect.is_empty());
+    }
+
+    #[test]
+    fn misplaced_protect_patterns_is_an_error() {
+        let result = parse_config_str(
+            r#"
+[[paths]]
+path = "/a"
+action = "watch"
+protect_patterns = ["*.app"]
+"#,
+        );
+        assert!(matches!(result, Err(ConfigError::Parse(_))));
+    }
+
+    #[test]
+    fn parses_legacy_format() {
+        let (config, legacy) = parse_config_str(
+            r#"
+[[paths]]
+path = "/nonexistent/a"
+action = "watch"
+mode = "recursive"
+
+[[paths]]
+path = "/nonexistent/b"
+action = "watch"
+mode = "children"
+
+[[paths]]
+path = "/nonexistent/c"
+action = "ignore"
+mode = "recursive"
+extra = "allowed in 2.x"
+"#,
+        )
+        .unwrap();
+        assert!(legacy);
+        let actions: Vec<PathAction> = config.paths.iter().map(|p| p.action).collect();
+        assert_eq!(actions, vec![Watch, WatchTopLevel, Exclude]);
+        assert_eq!(config.protect.len(), DEFAULT_PROTECT_PATTERNS.len());
+    }
+
+    #[test]
+    fn legacy_error_is_reported_for_legacy_files() {
+        let err = parse_config_str(
+            r#"
+[[paths]]
+path = "/a"
+action = "watch"
+mode = "bogus"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{}", err);
+    }
+
+    #[test]
+    fn invalid_pattern_is_kept() {
+        let (config, _) = parse_config_str(r#"protect_patterns = ["foo/bar"]"#).unwrap();
+        assert!(matches!(
+            config.protect[0].status,
+            PatternStatus::Invalid(_)
+        ));
+        assert!(config.to_toml_string().contains("\"foo/bar\""));
+    }
+
+    // --- saving ---
+
+    #[test]
+    fn writes_expected_format() {
+        let config = Config {
+            paths: vec![
+                PathEntry::from_raw("/nonexistent/b".into(), Exclude),
+                PathEntry::from_raw("/nonexistent/a".into(), Watch),
+            ],
+            protect: vec![ProtectPattern::new("*.app"), ProtectPattern::new("/opt")],
+        };
+        assert_eq!(
+            config.to_toml_string(),
+            r#"protect_patterns = [
+    "/opt",
+    "*.app",
+]
+
+[[paths]]
+path = "/nonexistent/a"
+action = "watch"
+
+[[paths]]
+path = "/nonexistent/b"
+action = "exclude"
+"#
+        );
+        let empty = Config {
+            paths: vec![],
+            protect: vec![],
+        };
+        assert_eq!(empty.to_toml_string(), "protect_patterns = []\n");
+    }
+
+    #[test]
+    fn round_trips_special_characters() {
+        let tricky = "/nonexistent/한글 \"quoted\" back\\slash\ttab";
+        let config = Config {
+            paths: vec![PathEntry::from_raw(tricky.into(), WatchTopLevel)],
+            protect: vec![
+                ProtectPattern::new("따옴표\"*"),
+                ProtectPattern::new("a\u{7f}b"),
+            ],
+        };
+        let (parsed, legacy) = parse_config_str(&config.to_toml_string()).unwrap();
+        assert!(!legacy);
+        assert_eq!(parsed.paths[0].raw, tricky);
+        assert_eq!(parsed.paths[0].action, WatchTopLevel);
+        let mut raws: Vec<String> = parsed.protect.iter().map(|p| p.raw.clone()).collect();
+        raws.sort();
+        let mut expected = vec!["따옴표\"*".to_string(), "a\u{7f}b".to_string()];
+        expected.sort();
+        assert_eq!(raws, expected);
+    }
+
+    #[test]
+    fn migrates_legacy_file_with_backup() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        let legacy =
+            "[[paths]]\npath = \"/nonexistent/a\"\naction = \"ignore\"\nmode = \"recursive\"\n";
+        fs::write(&path, legacy).unwrap();
+
+        let backup = migrate_legacy_config_at(&path).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), legacy);
+
+        let (config, legacy_flag) = parse_config_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!legacy_flag);
+        assert_eq!(config.paths[0].action, Exclude);
+        assert_eq!(config.protect.len(), DEFAULT_PROTECT_PATTERNS.len());
+
+        // Already migrated: nothing to do.
+        assert!(migrate_legacy_config_at(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn saving_over_invalid_file_keeps_a_backup() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        fs::write(&path, "this is not toml [[").unwrap();
+
+        Config::default().save_to_file(&path).unwrap();
+        let backup = temp.path().join("config.toml.invalid.bak");
+        assert_eq!(fs::read_to_string(backup).unwrap(), "this is not toml [[");
+        assert!(parse_config_str(&fs::read_to_string(&path).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn find_path_and_pattern() {
+        let config = Config {
+            paths: vec![PathEntry::from_raw("/nonexistent/a".into(), Watch)],
+            protect: vec![ProtectPattern::new("*.app")],
+        };
+        assert_eq!(config.find_path("/nonexistent/a"), Some(0));
+        assert_eq!(config.find_path("/nonexistent/b"), None);
+        assert_eq!(config.find_pattern("*.APP", None), Some(0));
+        assert_eq!(config.find_pattern("*.app", Some(0)), None);
     }
 }

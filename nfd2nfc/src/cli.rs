@@ -6,15 +6,16 @@ use std::process::{Command as ProcessCommand, Stdio};
 
 use serde_json::json;
 
-use nfd2nfc_core::config::{self, PathAction, PathEntry, PathMode, PathStatus};
+use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
 use nfd2nfc_core::constants::{CONFIG_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
+use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules, validate_pattern};
 use nfd2nfc_core::utils::{abbreviate_home_path, expand_tilde};
 
 use crate::daemon_controller;
 use crate::log_service;
 use crate::version;
-use crate::{Command, ConfigAction, LogAction, WatcherAction};
+use crate::{Command, ConfigAction, LogAction, ProtectAction, WatcherAction};
 
 pub fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
@@ -25,9 +26,10 @@ pub fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             path,
             mode,
             target,
+            no_protect,
             dry_run,
             json,
-        } => cmd_convert(&path, &mode, &target, dry_run, json),
+        } => cmd_convert(&path, &mode, &target, no_protect, dry_run, json),
         Command::Log { action } => cmd_log(action),
     }
 }
@@ -57,7 +59,7 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (config, _) = config::load_config();
     let mut active = 0u32;
     let mut redundant = 0u32;
-    let mut overridden = 0u32;
+    let mut duplicate = 0u32;
     let mut not_found = 0u32;
     let mut not_a_directory = 0u32;
     let mut permission_denied = 0u32;
@@ -65,13 +67,26 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         match entry.status {
             PathStatus::Active => active += 1,
             PathStatus::Redundant(_) => redundant += 1,
-            PathStatus::Overridden(_) => overridden += 1,
+            PathStatus::Duplicate(_) => duplicate += 1,
             PathStatus::NotFound => not_found += 1,
             PathStatus::NotADirectory => not_a_directory += 1,
             PathStatus::PermissionDenied => permission_denied += 1,
         }
     }
     let total = config.paths.len() as u32;
+
+    // Protect patterns
+    let protect_total = config.protect.len() as u32;
+    let protect_not_found = config
+        .protect
+        .iter()
+        .filter(|p| p.status == PatternStatus::NotFound)
+        .count() as u32;
+    let protect_invalid = config
+        .protect
+        .iter()
+        .filter(|p| matches!(p.status, PatternStatus::Invalid(_)))
+        .count() as u32;
 
     // FDA check (use raw path for spawning)
     let fda = check_fda_via_watcher(&watcher_binary_raw);
@@ -106,10 +121,15 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
                 "total": total,
                 "active": active,
                 "redundant": redundant,
-                "overridden": overridden,
+                "duplicate": duplicate,
                 "not_found": not_found,
                 "not_a_directory": not_a_directory,
                 "permission_denied": permission_denied,
+            },
+            "protect_patterns": {
+                "total": protect_total,
+                "not_found": protect_not_found,
+                "invalid": protect_invalid,
             },
             "full_disk_access": fda,
             "update_status": update_status_str,
@@ -189,8 +209,8 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
             if redundant > 0 {
                 parts.push(format!("{} redundant", redundant));
             }
-            if overridden > 0 {
-                parts.push(format!("{} overridden", overridden));
+            if duplicate > 0 {
+                parts.push(format!("{} duplicate", duplicate));
             }
             if not_found > 0 {
                 parts.push(format!("{} not found", not_found));
@@ -202,6 +222,24 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
                 parts.push(format!("{} permission denied", permission_denied));
             }
             println!("Registered paths: {} total ({})", total, parts.join(", "));
+        }
+
+        // Protect patterns
+        let mut protect_parts = Vec::new();
+        if protect_not_found > 0 {
+            protect_parts.push(format!("{} not found", protect_not_found));
+        }
+        if protect_invalid > 0 {
+            protect_parts.push(format!("{} invalid", protect_invalid));
+        }
+        if protect_parts.is_empty() {
+            println!("Protect patterns: {}", protect_total);
+        } else {
+            println!(
+                "Protect patterns: {} ({})",
+                protect_total,
+                protect_parts.join(", ")
+            );
         }
 
         // FDA
@@ -425,16 +463,39 @@ fn cmd_config(action: ConfigAction) -> Result<(), Box<dyn std::error::Error>> {
         ConfigAction::Add {
             path,
             action,
-            mode,
             dry_run,
             json,
-        } => cmd_config_add(&path, &action, &mode, dry_run, json),
+        } => cmd_config_add(&path, &action, dry_run, json),
         ConfigAction::Remove {
             index,
             dry_run,
             json,
         } => cmd_config_remove(index, dry_run, json),
-        ConfigAction::Sort => cmd_config_sort(),
+        ConfigAction::Protect { action } => cmd_config_protect(action),
+    }
+}
+
+/// Load the config for a command that reads it. A load error is reported as a warning.
+fn load_config_for_read() -> Config {
+    let (config, err) = config::load_config();
+    if let Some(e) = err {
+        eprintln!("Warning: {} ({})", e.user_message(), e);
+    }
+    config
+}
+
+/// Load the config for a command that modifies and saves it.
+/// Refuses on a load error so that a broken file is never overwritten.
+fn load_config_for_edit() -> Result<Config, Box<dyn std::error::Error>> {
+    match config::load_config() {
+        (config, None) => Ok(config),
+        (_, Some(e)) => Err(format!(
+            "{} ({}). Fix {} before changing it.",
+            e.user_message(),
+            e,
+            abbreviate_home_path(&CONFIG_PATH)
+        )
+        .into()),
     }
 }
 
@@ -442,7 +503,7 @@ fn path_status_to_str(status: &PathStatus) -> &'static str {
     match status {
         PathStatus::Active => "active",
         PathStatus::Redundant(_) => "redundant",
-        PathStatus::Overridden(_) => "overridden",
+        PathStatus::Duplicate(_) => "duplicate",
         PathStatus::NotFound => "not_found",
         PathStatus::NotADirectory => "not_a_directory",
         PathStatus::PermissionDenied => "permission_denied",
@@ -452,22 +513,16 @@ fn path_status_to_str(status: &PathStatus) -> &'static str {
 fn path_status_note(status: &PathStatus, paths: &[PathEntry]) -> Option<String> {
     match status {
         PathStatus::Active => None,
-        PathStatus::Redundant(idx) => {
-            let covered_by = &paths[*idx];
-            Some(format!(
-                "covered by #{}: {}",
-                idx + 1,
-                abbreviate_path_str(&covered_by.raw)
-            ))
-        }
-        PathStatus::Overridden(idx) => {
-            let conflicts_with = &paths[*idx];
-            Some(format!(
-                "overridden by #{}: {}",
-                idx + 1,
-                abbreviate_path_str(&conflicts_with.raw)
-            ))
-        }
+        PathStatus::Redundant(idx) => Some(format!(
+            "covered by #{}: {}",
+            idx + 1,
+            abbreviate_path_str(&paths[*idx].raw)
+        )),
+        PathStatus::Duplicate(idx) => Some(format!(
+            "same path as #{}: {}",
+            idx + 1,
+            abbreviate_path_str(&paths[*idx].raw)
+        )),
         PathStatus::NotFound => Some("path does not exist".to_string()),
         PathStatus::NotADirectory => Some("path is not a directory".to_string()),
         PathStatus::PermissionDenied => Some("permission denied".to_string()),
@@ -483,11 +538,58 @@ fn entry_to_json(index: usize, entry: &PathEntry, paths: &[PathEntry]) -> serde_
     json!({
         "index": index + 1,
         "path": abbreviate_path_str(&entry.raw),
-        "action": entry.action.as_str().to_lowercase(),
-        "mode": entry.mode.as_str().to_lowercase(),
+        "action": entry.action.config_str(),
         "status": path_status_to_str(&entry.status),
         "note": note,
     })
+}
+
+/// A status with index references replaced by the referenced entry's path,
+/// so statuses can be compared between lists whose order differs.
+#[derive(PartialEq)]
+enum StatusKey {
+    Plain(PathStatus),
+    Redundant(String),
+    Duplicate(String),
+}
+
+fn status_key(status: &PathStatus, paths: &[PathEntry]) -> StatusKey {
+    match status {
+        PathStatus::Redundant(i) => StatusKey::Redundant(paths[*i].raw.clone()),
+        PathStatus::Duplicate(i) => StatusKey::Duplicate(paths[*i].raw.clone()),
+        s => StatusKey::Plain(*s),
+    }
+}
+
+fn snapshot_statuses(paths: &[PathEntry]) -> Vec<(String, StatusKey)> {
+    paths
+        .iter()
+        .map(|e| (e.raw.clone(), status_key(&e.status, paths)))
+        .collect()
+}
+
+/// Indices (in `after`) of entries whose status changed compared to `before`.
+/// `skip` excludes a newly added entry.
+fn affected_indices(
+    before: &[(String, StatusKey)],
+    after: &[PathEntry],
+    skip: Option<usize>,
+) -> Vec<usize> {
+    let mut used = vec![false; before.len()];
+    let mut affected = Vec::new();
+    for (i, entry) in after.iter().enumerate() {
+        if Some(i) == skip {
+            continue;
+        }
+        let Some(j) = (0..before.len()).find(|&j| !used[j] && before[j].0 == entry.raw) else {
+            continue;
+        };
+        used[j] = true;
+        if before[j].1 != status_key(&entry.status, after) {
+            affected.push(i);
+        }
+    }
+    affected
 }
 
 fn affected_entries_json(affected: &[usize], paths: &[PathEntry]) -> Vec<serde_json::Value> {
@@ -520,7 +622,7 @@ fn print_affected_entries(affected: &[usize], paths: &[PathEntry]) {
 }
 
 fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let (config, _) = config::load_config();
+    let config = load_config_for_read();
 
     if json {
         let entries: Vec<serde_json::Value> = config
@@ -542,11 +644,10 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
                 None => String::new(),
             };
             println!(
-                "#{:<3} {}  {}  {}  {}{}",
+                "#{:<3} {}  {}  {}{}",
                 i + 1,
                 abbreviate_path_str(&entry.raw),
-                entry.action.as_str().to_lowercase(),
-                entry.mode.as_str().to_lowercase(),
+                entry.action.config_str(),
                 path_status_to_str(&entry.status),
                 note_str,
             );
@@ -557,60 +658,48 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn parse_action(s: &str) -> Result<PathAction, String> {
-    match s.to_lowercase().as_str() {
-        "watch" => Ok(PathAction::Watch),
-        "ignore" => Ok(PathAction::Ignore),
-        _ => Err(format!("Invalid action '{}'. Use 'watch' or 'ignore'.", s)),
-    }
-}
-
-fn parse_mode(s: &str) -> Result<PathMode, String> {
-    match s.to_lowercase().as_str() {
-        "recursive" => Ok(PathMode::Recursive),
-        "children" => Ok(PathMode::Children),
-        _ => Err(format!(
-            "Invalid mode '{}'. Use 'recursive' or 'children'.",
+    PathAction::from_config_str(s).ok_or_else(|| {
+        format!(
+            "Invalid action '{}'. Use 'watch', 'watch_top_level', or 'exclude'.",
             s
-        )),
-    }
+        )
+    })
 }
 
 fn cmd_config_add(
     path: &str,
     action: &str,
-    mode: &str,
     dry_run: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let action_val = parse_action(action)?;
-    let mode_val = parse_mode(mode)?;
+    let mut config = load_config_for_edit()?;
 
-    if action_val == PathAction::Ignore && mode_val == PathMode::Children {
-        return Err("ignore action only supports recursive mode.".into());
+    let expanded = expand_tilde(path);
+    let raw = expanded.to_string_lossy().to_string();
+    if let Some(i) = config.find_path(&raw) {
+        return Err(format!(
+            "Path already configured as #{}: {}",
+            i + 1,
+            abbreviate_path_str(&config.paths[i].raw)
+        )
+        .into());
     }
 
-    let (mut config, _) = config::load_config();
-
-    // Save original statuses for affected detection
-    let original_statuses: Vec<PathStatus> = config.paths.iter().map(|p| p.status).collect();
-
-    // Add new entry
-    let expanded = expand_tilde(path);
-    let new_entry = PathEntry::new(expanded, action_val, mode_val);
-    config.paths.push(new_entry);
+    let before = snapshot_statuses(&config.paths);
+    config.paths.push(PathEntry::new(expanded, action_val));
     config.refresh_statuses();
 
-    let new_idx = config.paths.len() - 1;
+    // Paths are kept sorted, so look the new entry up again.
+    let new_idx = config
+        .paths
+        .iter()
+        .position(|e| e.raw == raw)
+        .unwrap_or(config.paths.len() - 1);
     let new_entry = &config.paths[new_idx];
 
     if dry_run {
-        // Find affected entries (status changed)
-        let mut affected = Vec::new();
-        for (i, entry) in config.paths.iter().enumerate() {
-            if i < original_statuses.len() && entry.status != original_statuses[i] {
-                affected.push(i);
-            }
-        }
+        let affected = affected_indices(&before, &config.paths, Some(new_idx));
 
         if json {
             let added_json = entry_to_json(new_idx, new_entry, &config.paths);
@@ -622,10 +711,9 @@ fn cmd_config_add(
         } else {
             let note = path_status_note(&new_entry.status, &config.paths);
             println!(
-                "[dry-run] Would add: {} ({}, {})",
-                abbreviate_path_str(path),
-                action_val.as_str().to_lowercase(),
-                mode_val.as_str().to_lowercase(),
+                "[dry-run] Would add: {} ({})",
+                abbreviate_path_str(&raw),
+                action_val.config_str(),
             );
             println!(
                 "  → Status: {}{}",
@@ -647,10 +735,9 @@ fn cmd_config_add(
             );
         } else {
             println!(
-                "Added: {} ({}, {})",
-                abbreviate_path_str(path),
-                action_val.as_str().to_lowercase(),
-                mode_val.as_str().to_lowercase(),
+                "Added: {} ({})",
+                abbreviate_path_str(&raw),
+                action_val.config_str(),
             );
         }
     }
@@ -667,7 +754,7 @@ fn cmd_config_remove(
         return Err("Index must be 1 or greater.".into());
     }
 
-    let (mut config, _) = config::load_config();
+    let mut config = load_config_for_edit()?;
     let idx = index - 1;
 
     if idx >= config.paths.len() {
@@ -679,24 +766,13 @@ fn cmd_config_remove(
         .into());
     }
 
+    let before = snapshot_statuses(&config.paths);
+    let removed_json = entry_to_json(idx, &config.paths[idx], &config.paths);
+    let removed = config.paths.remove(idx);
+    config.refresh_statuses();
+
     if dry_run {
-        // Save original statuses for affected detection
-        let original_statuses: Vec<PathStatus> = config.paths.iter().map(|p| p.status).collect();
-
-        let removed_entry = config.paths[idx].clone();
-        let removed_json = entry_to_json(idx, &removed_entry, &config.paths);
-
-        config.paths.remove(idx);
-        config.refresh_statuses();
-
-        // Find affected entries (status changed)
-        let mut affected = Vec::new();
-        for (i, entry) in config.paths.iter().enumerate() {
-            let orig_idx = if i < idx { i } else { i + 1 };
-            if orig_idx < original_statuses.len() && entry.status != original_statuses[orig_idx] {
-                affected.push(i);
-            }
-        }
+        let affected = affected_indices(&before, &config.paths, None);
 
         if json {
             let affected_json = affected_entries_json(&affected, &config.paths);
@@ -706,22 +782,18 @@ fn cmd_config_remove(
             );
         } else {
             println!(
-                "[dry-run] Would remove #{}: {} ({}, {})",
+                "[dry-run] Would remove #{}: {} ({})",
                 index,
-                abbreviate_path_str(&removed_entry.raw),
-                removed_entry.action.as_str().to_lowercase(),
-                removed_entry.mode.as_str().to_lowercase(),
+                abbreviate_path_str(&removed.raw),
+                removed.action.config_str(),
             );
             print_affected_entries(&affected, &config.paths);
         }
     } else {
-        let removed_info = entry_to_json(idx, &config.paths[idx], &config.paths);
-        let removed = config.paths.remove(idx);
-        config.refresh_statuses();
         config.save_to_file(&CONFIG_PATH)?;
 
         if json {
-            println!("{}", json!({"removed": removed_info}));
+            println!("{}", json!({"removed": removed_json}));
         } else {
             println!("Removed #{}: {}", index, abbreviate_path_str(&removed.raw));
         }
@@ -730,19 +802,207 @@ fn cmd_config_remove(
     Ok(())
 }
 
-fn cmd_config_sort() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut config, _) = config::load_config();
+// === Protect patterns ===
 
-    if config.paths.len() <= 1 {
-        println!("Paths sorted.");
-        return Ok(());
+fn cmd_config_protect(action: ProtectAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        ProtectAction::List { json } => cmd_protect_list(json),
+        ProtectAction::Add {
+            pattern,
+            dry_run,
+            json,
+        } => cmd_protect_add(&pattern, dry_run, json),
+        ProtectAction::Remove {
+            pattern,
+            dry_run,
+            json,
+        } => cmd_protect_remove(&pattern, dry_run, json),
+        ProtectAction::Reset { dry_run, json } => cmd_protect_reset(dry_run, json),
+    }
+}
+
+fn pattern_status_to_str(status: &PatternStatus) -> &'static str {
+    match status {
+        PatternStatus::Active => "active",
+        PatternStatus::NotFound => "not_found",
+        PatternStatus::Duplicate => "duplicate",
+        PatternStatus::Invalid(_) => "invalid",
+    }
+}
+
+fn pattern_note(p: &ProtectPattern) -> Option<String> {
+    match p.status {
+        PatternStatus::Active => None,
+        PatternStatus::NotFound => {
+            Some("path does not exist; protected if it is created later".to_string())
+        }
+        PatternStatus::Duplicate => Some("same as another pattern".to_string()),
+        PatternStatus::Invalid(e) => Some(e.to_string()),
+    }
+}
+
+fn pattern_kind_str(p: &ProtectPattern) -> &'static str {
+    p.kind.map(|k| k.as_str()).unwrap_or("-")
+}
+
+fn pattern_to_json(p: &ProtectPattern) -> serde_json::Value {
+    json!({
+        "pattern": p.raw,
+        "type": p.kind.map(|k| k.as_str()),
+        "status": pattern_status_to_str(&p.status),
+        "note": pattern_note(p),
+    })
+}
+
+fn print_pattern(p: &ProtectPattern, width: usize) {
+    let note = match pattern_note(p) {
+        Some(n) => format!("  ({})", n),
+        None => String::new(),
+    };
+    println!(
+        "{:<width$}  {:<4}  {}{}",
+        p.raw,
+        pattern_kind_str(p),
+        pattern_status_to_str(&p.status),
+        note,
+        width = width
+    );
+}
+
+fn print_patterns(patterns: &[ProtectPattern]) {
+    let width = patterns
+        .iter()
+        .map(|p| p.raw.chars().count())
+        .max()
+        .unwrap_or(0);
+    for p in patterns {
+        print_pattern(p, width);
+    }
+}
+
+fn cmd_protect_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let config = load_config_for_read();
+    if json {
+        let list: Vec<serde_json::Value> = config.protect.iter().map(pattern_to_json).collect();
+        println!("{}", json!(list));
+    } else if config.protect.is_empty() {
+        println!("No protect patterns configured.");
+    } else {
+        print_patterns(&config.protect);
+    }
+    Ok(())
+}
+
+fn cmd_protect_add(
+    pattern: &str,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_pattern(pattern)
+        .map_err(|e| format!("Invalid pattern '{}': {}", pattern.trim(), e))?;
+    let mut config = load_config_for_edit()?;
+    if let Some(i) = config.find_pattern(pattern, None) {
+        return Err(format!("Pattern already exists: {}", config.protect[i].raw).into());
     }
 
-    config.paths.sort_by(|a, b| a.raw.cmp(&b.raw));
+    config.protect.push(ProtectPattern::new(pattern));
     config.refresh_statuses();
-    config.save_to_file(&CONFIG_PATH)?;
+    let added = config
+        .find_pattern(pattern, None)
+        .map(|i| config.protect[i].clone())
+        .ok_or("Failed to add pattern")?;
 
-    println!("Paths sorted.");
+    if dry_run {
+        if json {
+            println!("{}", json!({"would_add": pattern_to_json(&added)}));
+        } else {
+            println!(
+                "[dry-run] Would add: {} ({})",
+                added.raw,
+                pattern_kind_str(&added)
+            );
+            if let Some(n) = pattern_note(&added) {
+                println!("  Note: {}", n);
+            }
+        }
+    } else {
+        config.save_to_file(&CONFIG_PATH)?;
+        if json {
+            println!("{}", json!({"added": pattern_to_json(&added)}));
+        } else {
+            println!("Added: {} ({})", added.raw, pattern_kind_str(&added));
+            if let Some(n) = pattern_note(&added) {
+                println!("  Note: {}", n);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_protect_remove(
+    pattern: &str,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = load_config_for_edit()?;
+    let target = ProtectPattern::new(pattern);
+    let trimmed = pattern.trim();
+    let (removed, kept): (Vec<ProtectPattern>, Vec<ProtectPattern>) = config
+        .protect
+        .iter()
+        .cloned()
+        .partition(|p| p.same_as(&target) || p.raw == trimmed);
+    if removed.is_empty() {
+        return Err(format!("Pattern not found: {}", trimmed).into());
+    }
+    let removed_json: Vec<serde_json::Value> = removed.iter().map(pattern_to_json).collect();
+    let removed_raws: Vec<&str> = removed.iter().map(|p| p.raw.as_str()).collect();
+
+    if dry_run {
+        if json {
+            println!("{}", json!({"would_remove": removed_json}));
+        } else {
+            println!("[dry-run] Would remove: {}", removed_raws.join(", "));
+        }
+    } else {
+        config.protect = kept;
+        config.refresh_statuses();
+        config.save_to_file(&CONFIG_PATH)?;
+        if json {
+            println!("{}", json!({"removed": removed_json}));
+        } else {
+            println!("Removed: {}", removed_raws.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_protect_reset(dry_run: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = load_config_for_edit()?;
+    config.reset_protect_patterns();
+    let list: Vec<serde_json::Value> = config.protect.iter().map(pattern_to_json).collect();
+
+    if dry_run {
+        if json {
+            println!("{}", json!({"would_set": list}));
+        } else {
+            println!(
+                "[dry-run] Would replace all patterns with the {} defaults:",
+                config.protect.len()
+            );
+            print_patterns(&config.protect);
+        }
+    } else {
+        config.save_to_file(&CONFIG_PATH)?;
+        if json {
+            println!("{}", json!({"patterns": list}));
+        } else {
+            println!(
+                "Protect patterns reset to the {} defaults.",
+                config.protect.len()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -750,17 +1010,17 @@ fn cmd_config_sort() -> Result<(), Box<dyn std::error::Error>> {
 
 enum ConvertMode {
     Name,
-    Children,
+    TopLevel,
     Recursive,
 }
 
 fn parse_convert_mode(s: &str) -> Result<ConvertMode, String> {
     match s.to_lowercase().as_str() {
         "name" => Ok(ConvertMode::Name),
-        "children" => Ok(ConvertMode::Children),
+        "top_level" => Ok(ConvertMode::TopLevel),
         "recursive" => Ok(ConvertMode::Recursive),
         _ => Err(format!(
-            "Invalid mode '{}'. Use 'name', 'children', or 'recursive'.",
+            "Invalid mode '{}'. Use 'name', 'top_level', or 'recursive'.",
             s
         )),
     }
@@ -778,6 +1038,7 @@ fn cmd_convert(
     path: &str,
     mode: &str,
     target: &str,
+    no_protect: bool,
     dry_run: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -789,10 +1050,33 @@ fn cmd_convert(
         return Err(format!("Path does not exist: {}", path).into());
     }
 
+    // Folder conversions apply protect patterns below the (canonical) target folder.
+    let (path_val, rules) = match mode_val {
+        ConvertMode::Name => (expanded, ProtectRules::empty()),
+        ConvertMode::TopLevel | ConvertMode::Recursive => {
+            let rules = if no_protect {
+                ProtectRules::empty()
+            } else {
+                load_config_for_read().protect_rules()
+            };
+            (fs::canonicalize(&expanded)?, rules)
+        }
+    };
+
     if dry_run {
-        cmd_convert_dry_run(&expanded, mode_val, target_val, json)
+        cmd_convert_dry_run(&path_val, mode_val, target_val, &rules, json)
     } else {
-        cmd_convert_execute(&expanded, mode_val, target_val, json)
+        cmd_convert_execute(&path_val, mode_val, target_val, &rules, json)
+    }
+}
+
+fn print_skipped(skipped: &[String]) {
+    if skipped.is_empty() {
+        return;
+    }
+    println!("Skipped {} protected items:", skipped.len());
+    for p in skipped {
+        println!("  {}", p);
     }
 }
 
@@ -800,9 +1084,11 @@ fn cmd_convert_dry_run(
     path: &Path,
     mode: ConvertMode,
     target: NormalizationTarget,
+    rules: &ProtectRules,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut would_convert = Vec::new();
+    let mut skipped = Vec::new();
 
     match mode {
         ConvertMode::Name => {
@@ -812,7 +1098,7 @@ fn cmd_convert_dry_run(
                 would_convert.push(abbreviate_home_path(path));
             }
         }
-        ConvertMode::Children | ConvertMode::Recursive => {
+        ConvertMode::TopLevel | ConvertMode::Recursive => {
             let recursive = matches!(mode, ConvertMode::Recursive);
             let mut queue = VecDeque::new();
             queue.push_back(path.to_path_buf());
@@ -821,8 +1107,13 @@ fn cmd_convert_dry_run(
                 if let Ok(entries) = fs::read_dir(&dir) {
                     for entry in entries.filter_map(|e| e.ok()) {
                         let entry_path = entry.path();
-                        let name = entry.file_name().to_string_lossy().to_string();
 
+                        if rules.check(path, &entry_path).is_some() {
+                            skipped.push(abbreviate_home_path(&entry_path));
+                            continue;
+                        }
+
+                        let name = entry.file_name().to_string_lossy().to_string();
                         if target.needs_conversion(&name) {
                             would_convert.push(abbreviate_home_path(&entry_path));
                         }
@@ -835,6 +1126,7 @@ fn cmd_convert_dry_run(
             }
         }
     }
+    skipped.sort();
 
     if json {
         println!(
@@ -843,19 +1135,23 @@ fn cmd_convert_dry_run(
                 "target": target.to_string().to_lowercase(),
                 "would_convert": would_convert,
                 "count": would_convert.len(),
+                "skipped": skipped,
             })
         );
-    } else if would_convert.is_empty() {
-        println!("No files need conversion.");
     } else {
-        println!(
-            "Would convert to {} ({} files):",
-            target,
-            would_convert.len()
-        );
-        for p in &would_convert {
-            println!("  {}", p);
+        if would_convert.is_empty() {
+            println!("No files need conversion.");
+        } else {
+            println!(
+                "Would convert to {} ({} files):",
+                target,
+                would_convert.len()
+            );
+            for p in &would_convert {
+                println!("  {}", p);
+            }
         }
+        print_skipped(&skipped);
     }
 
     Ok(())
@@ -865,6 +1161,7 @@ fn cmd_convert_execute(
     path: &Path,
     mode: ConvertMode,
     target: NormalizationTarget,
+    rules: &ProtectRules,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match mode {
@@ -880,6 +1177,7 @@ fn cmd_convert_execute(
                         "converted": converted,
                         "errors": [],
                         "count": converted.len(),
+                        "skipped": [],
                     })
                 );
             } else if let Some(r) = &result {
@@ -890,9 +1188,14 @@ fn cmd_convert_execute(
                 println!("No files need conversion.");
             }
         }
-        ConvertMode::Children | ConvertMode::Recursive => {
+        ConvertMode::TopLevel | ConvertMode::Recursive => {
             let recursive = matches!(mode, ConvertMode::Recursive);
-            let result = normalizer::normalize_directory(path, recursive, target)?;
+            let result = normalizer::normalize_directory(path, recursive, target, rules)?;
+            let skipped: Vec<String> = result
+                .skipped
+                .iter()
+                .map(|p| abbreviate_home_path(p))
+                .collect();
 
             if json {
                 let converted: Vec<String> = result
@@ -917,25 +1220,29 @@ fn cmd_convert_execute(
                         "converted": converted,
                         "errors": errors,
                         "count": result.converted.len(),
+                        "skipped": skipped,
                     })
                 );
-            } else if result.converted.is_empty() && result.errors.is_empty() {
-                println!("No files need conversion.");
             } else {
-                if !result.converted.is_empty() {
-                    println!("Converted to {}:", target);
-                    for r in &result.converted {
-                        println!("  {}", abbreviate_home_path(&r.to));
+                if result.converted.is_empty() && result.errors.is_empty() {
+                    println!("No files need conversion.");
+                } else {
+                    if !result.converted.is_empty() {
+                        println!("Converted to {}:", target);
+                        for r in &result.converted {
+                            println!("  {}", abbreviate_home_path(&r.to));
+                        }
+                    }
+                    println!(
+                        "{} converted, {} errors",
+                        result.converted.len(),
+                        result.errors.len()
+                    );
+                    for e in &result.errors {
+                        eprintln!("  Error: {} — {}", abbreviate_home_path(&e.path), e.error);
                     }
                 }
-                println!(
-                    "{} converted, {} errors",
-                    result.converted.len(),
-                    result.errors.len()
-                );
-                for e in &result.errors {
-                    eprintln!("  Error: {} — {}", abbreviate_home_path(&e.path), e.error);
-                }
+                print_skipped(&skipped);
             }
         }
     }

@@ -4,6 +4,7 @@ pub mod dir_browser;
 pub mod shortcuts;
 pub mod styles;
 pub mod tabs;
+pub mod text_input;
 pub mod text_util;
 pub mod tick_timer;
 pub mod toast;
@@ -19,7 +20,8 @@ use ratatui::DefaultTerminal;
 use crate::daemon_controller;
 use app::App;
 
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// Run the TUI. `startup_note` is shown as a toast: (message, is_error).
+pub fn run(startup_note: Option<(String, bool)>) -> Result<(), Box<dyn std::error::Error>> {
     // Ensure launchd plist is installed and up to date before starting TUI
     daemon_controller::ensure_plist_up_to_date()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -29,7 +31,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     execute!(io::stdout(), EnableMouseCapture)?;
 
     // Create app state
-    let mut app = App::new();
+    let mut app = App::new(startup_note);
 
     // Run the main loop
     let result = tokio::runtime::Runtime::new()?.block_on(run_app(&mut terminal, &mut app));

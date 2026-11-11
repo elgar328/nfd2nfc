@@ -1,5 +1,6 @@
 pub mod events;
 pub mod modal;
+pub mod pattern_modal;
 pub mod render;
 pub mod state;
 

@@ -48,8 +48,12 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
                 }
             }
             match state.convert_selected() {
-                Ok(_) => Some(Action::ShowToast {
-                    message: "Conversion completed".to_string(),
+                Ok(skipped) => Some(Action::ShowToast {
+                    message: if skipped > 0 {
+                        format!("Conversion completed ({} protected items skipped)", skipped)
+                    } else {
+                        "Conversion completed".to_string()
+                    },
                     is_error: false,
                 }),
                 Err(e) => Some(Action::ShowToast {
@@ -78,6 +82,10 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
                     state.cycle_mode();
                 }
             }
+            None
+        }
+        KeyCode::Char('p') => {
+            state.toggle_protect();
             None
         }
         KeyCode::Char('.') => {

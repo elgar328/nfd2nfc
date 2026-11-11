@@ -70,13 +70,21 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(startup_note: Option<(String, bool)>) -> Self {
         let watcher_running = daemon_controller::check_watcher_status();
         let (loaded_config, load_err) = load_config();
         let mut config = ConfigState::from_config(loaded_config);
         let mut toast = ToastState::new();
+        if let Some((message, is_error)) = startup_note {
+            let level = if is_error {
+                ToastLevel::Error
+            } else {
+                ToastLevel::Success
+            };
+            toast.push(message, level);
+        }
         if let Some(e) = load_err {
-            config.has_changes = true;
+            config.mark_load_error();
             toast.push(e.user_message().to_string(), ToastLevel::Error);
         }
 

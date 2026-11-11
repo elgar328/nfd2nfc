@@ -30,6 +30,7 @@ async fn main() {
         warn!("Config load issue: {}", e);
     }
     let active = config.active_entries();
+    let rules = config.protect_rules();
 
     // Initialize heartbeat: create directory and initial file
     if let Some(parent) = HEARTBEAT_PATH.parent()
@@ -43,7 +44,7 @@ async fn main() {
     debug!("Heartbeat file initialized: {}", HEARTBEAT_PATH.display());
 
     let rt_handle = tokio::runtime::Handle::current();
-    watcher::start_watcher(rt_handle, active).await;
+    watcher::start_watcher(rt_handle, active, rules).await;
 }
 
 /// Check Full Disk Access by attempting to access FDA-protected paths.

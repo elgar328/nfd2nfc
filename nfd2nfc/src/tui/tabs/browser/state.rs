@@ -1,4 +1,8 @@
+use std::path::Path;
+
+use nfd2nfc_core::config::load_config;
 use nfd2nfc_core::normalizer::{NormalizationTarget, normalize_directory, normalize_single_file};
+use nfd2nfc_core::protect::ProtectRules;
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
 
@@ -27,32 +31,32 @@ impl BrowserAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserMode {
     Recursive,
-    Children,
+    TopLevel,
     NameOnly,
 }
 
 impl BrowserMode {
     pub fn cycle(&self) -> Self {
         match self {
-            BrowserMode::NameOnly => BrowserMode::Children,
-            BrowserMode::Children => BrowserMode::Recursive,
+            BrowserMode::NameOnly => BrowserMode::TopLevel,
+            BrowserMode::TopLevel => BrowserMode::Recursive,
             BrowserMode::Recursive => BrowserMode::NameOnly,
         }
     }
 
-    /// For ASCII folders: skip NameOnly (Children ↔ Recursive)
+    /// For ASCII folders: skip NameOnly (TopLevel ↔ Recursive)
     pub fn cycle_skip_name_only(&self) -> Self {
         match self {
-            BrowserMode::NameOnly => BrowserMode::Children,
-            BrowserMode::Children => BrowserMode::Recursive,
-            BrowserMode::Recursive => BrowserMode::Children,
+            BrowserMode::NameOnly => BrowserMode::TopLevel,
+            BrowserMode::TopLevel => BrowserMode::Recursive,
+            BrowserMode::Recursive => BrowserMode::TopLevel,
         }
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
             BrowserMode::Recursive => "Recursive",
-            BrowserMode::Children => "Children only",
+            BrowserMode::TopLevel => "Top level only",
             BrowserMode::NameOnly => "Name only",
         }
     }
@@ -63,6 +67,23 @@ pub struct BrowserState {
     pub action: BrowserAction,
     pub mode: BrowserMode,
     pub path_height: u16,
+    /// Skip items matching protect patterns in folder conversions. Not persisted.
+    pub protect: bool,
+    pub rules: ProtectRules,
+    /// Whether the Browser tab was active on the previous tick.
+    pub was_active: bool,
+}
+
+/// Maximum characters of a pattern shown in a notice line.
+const NOTICE_PATTERN_MAX: usize = 24;
+
+fn shorten(s: &str) -> String {
+    if s.chars().count() <= NOTICE_PATTERN_MAX {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(NOTICE_PATTERN_MAX - 1).collect();
+        format!("{}…", head)
+    }
 }
 
 impl std::fmt::Debug for BrowserState {
@@ -71,6 +92,7 @@ impl std::fmt::Debug for BrowserState {
             .field("dir_browser", &self.dir_browser)
             .field("action", &self.action)
             .field("mode", &self.mode)
+            .field("protect", &self.protect)
             .finish()
     }
 }
@@ -82,7 +104,55 @@ impl BrowserState {
             action: BrowserAction::Convert,
             mode: BrowserMode::NameOnly,
             path_height: 3,
+            protect: true,
+            rules: load_config().0.protect_rules(),
+            was_active: false,
         }
+    }
+
+    /// Reload protect patterns from the saved config.
+    pub fn reload_rules(&mut self) {
+        self.rules = load_config().0.protect_rules();
+    }
+
+    /// Protection applies to folder conversions (Top level only / Recursive).
+    pub fn protect_applicable(&self) -> bool {
+        self.dir_browser.selection_kind().is_dir() && self.mode != BrowserMode::NameOnly
+    }
+
+    pub fn toggle_protect(&mut self) {
+        if self.protect_applicable() {
+            self.protect = !self.protect;
+        }
+    }
+
+    /// Warning shown above the options: (message, is_danger).
+    pub fn protect_notice(&self) -> Option<(String, bool)> {
+        if !self.protect && self.protect_applicable() {
+            return Some((
+                "⚠ Protect off: protected items will be renamed. Apps may break.".to_string(),
+                true,
+            ));
+        }
+        let root = Path::new("/");
+        if let Some(pattern) = self.rules.check(root, &self.dir_browser.current_dir) {
+            return Some((
+                format!(
+                    "⚠ Inside protected \"{}\": conversion bypasses it",
+                    shorten(pattern)
+                ),
+                false,
+            ));
+        }
+        let entry = self.dir_browser.selected_entry().filter(|e| !e.is_parent)?;
+        let pattern = self.rules.check(root, &entry.path)?;
+        Some((
+            format!(
+                "⚠ Protected item (\"{}\"): conversion bypasses it",
+                shorten(pattern)
+            ),
+            false,
+        ))
     }
 
     pub fn toggle_action(&mut self) {
@@ -93,18 +163,19 @@ impl BrowserState {
         self.mode = self.mode.cycle();
     }
 
-    /// Auto-switch from NameOnly to Children when an ASCII/Mixed folder is selected.
+    /// Auto-switch from NameOnly to TopLevel when an ASCII/Mixed folder is selected.
     pub fn auto_adjust_mode(&mut self) {
         if let Some(entry) = self.dir_browser.selected_entry()
             && entry.is_dir
             && self.mode == BrowserMode::NameOnly
             && matches!(entry.form, UnicodeForm::ASCII | UnicodeForm::Mixed)
         {
-            self.mode = BrowserMode::Children;
+            self.mode = BrowserMode::TopLevel;
         }
     }
 
-    pub fn convert_selected(&mut self) -> Result<(), String> {
+    /// Convert the selected item. Returns the number of protected items skipped.
+    pub fn convert_selected(&mut self) -> Result<usize, String> {
         let entry = match self.dir_browser.selected_entry().cloned() {
             Some(e) => e,
             None => return Err("No item selected".to_string()),
@@ -120,11 +191,16 @@ impl BrowserState {
             path.clone()
         };
 
+        let mut skipped = 0;
         if self.mode == BrowserMode::NameOnly || !path.is_dir() {
             normalize_single_file(path, target).map_err(|e| e.to_string())?;
         } else {
             let recursive = self.mode == BrowserMode::Recursive;
-            normalize_directory(path, recursive, target).map_err(|e| e.to_string())?;
+            let empty = ProtectRules::empty();
+            let rules = if self.protect { &self.rules } else { &empty };
+            let result =
+                normalize_directory(path, recursive, target, rules).map_err(|e| e.to_string())?;
+            skipped = result.skipped.len();
         }
 
         // Refresh after conversion
@@ -140,6 +216,6 @@ impl BrowserState {
             self.dir_browser.list_state.select(Some(idx));
         }
 
-        Ok(())
+        Ok(skipped)
     }
 }

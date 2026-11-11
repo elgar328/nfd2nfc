@@ -1,8 +1,9 @@
 use crate::handler;
 use log::{debug, error, info};
-use nfd2nfc_core::config::{ActiveEntry, PathAction, PathMode};
+use nfd2nfc_core::config::{self, ActiveEntry, PathAction};
 use nfd2nfc_core::constants::{HEARTBEAT_INTERVAL, HEARTBEAT_PATH, PLIST_PATH};
 use nfd2nfc_core::normalizer::NormalizationTarget;
+use nfd2nfc_core::protect::ProtectRules;
 use notify::{Error as NotifyError, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,73 +18,79 @@ const MAX_CONCURRENT_TASKS: usize = 200;
 /// Debounce window for deduplicating events on the same path.
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(50);
 
-/// Determine the effective action for an event path based on active entries.
-/// Returns the action of the most specific (longest canonical path) matching active entry.
-fn effective_action(event_path: &Path, active_entries: &[ActiveEntry]) -> Option<PathAction> {
-    active_entries
-        .iter()
-        .filter(|e| match e.mode {
-            PathMode::Recursive => event_path.starts_with(&e.canonical),
-            PathMode::Children => event_path.parent() == Some(&*e.canonical),
-        })
-        .max_by_key(|e| e.canonical.as_os_str().len())
-        .map(|e| e.action)
+/// Whether an active recursive watch stream other than `entry` already delivers its events.
+fn covered_by_recursive_stream(entry: &ActiveEntry, entries: &[ActiveEntry]) -> bool {
+    entries.iter().any(|other| {
+        other.action == PathAction::Watch
+            && other.canonical != entry.canonical
+            && entry.canonical.starts_with(&other.canonical)
+    })
 }
 
-/// Register watch paths with the notify watcher. Returns (recursive_count, children_count, ignore_count).
+/// Register watch paths with the notify watcher. Returns (watch_count, top_level_count, exclude_count).
+///
+/// A watch entry nested inside another recursive watch (e.g. one that re-includes a
+/// protected location) gets no stream of its own, because the outer stream already
+/// delivers its events; it still takes part in event filtering.
 fn register_watch_paths(
     watcher: &mut RecommendedWatcher,
     entries: &[ActiveEntry],
 ) -> (usize, usize, usize) {
-    let mut recursive_count = 0usize;
-    let mut children_count = 0usize;
-    let mut ignore_count = 0usize;
+    let mut watch_count = 0usize;
+    let mut top_level_count = 0usize;
+    let mut exclude_count = 0usize;
 
     for entry in entries {
-        match entry.action {
-            PathAction::Watch => {
-                let notify_mode = match entry.mode {
-                    PathMode::Recursive => RecursiveMode::Recursive,
-                    PathMode::Children => RecursiveMode::NonRecursive,
-                };
-                match watcher.watch(&entry.canonical, notify_mode) {
-                    Ok(()) => {
-                        debug!("Watching path: {}", entry.canonical.display());
-                        match entry.mode {
-                            PathMode::Recursive => recursive_count += 1,
-                            PathMode::Children => children_count += 1,
-                        }
-                    }
-                    Err(e) => error!(
-                        "Failed to watch path: {} - {}",
-                        entry.canonical.display(),
-                        e
-                    ),
-                }
+        let notify_mode = match entry.action {
+            PathAction::Watch => RecursiveMode::Recursive,
+            PathAction::WatchTopLevel => RecursiveMode::NonRecursive,
+            PathAction::Exclude => {
+                exclude_count += 1;
+                continue;
             }
-            PathAction::Ignore => {
-                ignore_count += 1;
+        };
+        let counter = match entry.action {
+            PathAction::Watch => &mut watch_count,
+            _ => &mut top_level_count,
+        };
+        if covered_by_recursive_stream(entry, entries) {
+            debug!(
+                "Path covered by an outer watch stream: {}",
+                entry.canonical.display()
+            );
+            *counter += 1;
+            continue;
+        }
+        match watcher.watch(&entry.canonical, notify_mode) {
+            Ok(()) => {
+                debug!("Watching path: {}", entry.canonical.display());
+                *counter += 1;
             }
+            Err(e) => error!(
+                "Failed to watch path: {} - {}",
+                entry.canonical.display(),
+                e
+            ),
         }
     }
 
-    (recursive_count, children_count, ignore_count)
+    (watch_count, top_level_count, exclude_count)
 }
 
 /// Log a summary of the registered watch paths.
-fn log_watch_summary(recursive_count: usize, children_count: usize, ignore_count: usize) {
-    if recursive_count == 0 && children_count == 0 && ignore_count == 0 {
+fn log_watch_summary(watch_count: usize, top_level_count: usize, exclude_count: usize) {
+    if watch_count == 0 && top_level_count == 0 && exclude_count == 0 {
         info!(
             "nfd2nfc-watcher v{} started. No paths configured.",
             env!("CARGO_PKG_VERSION")
         );
     } else {
         info!(
-            "nfd2nfc-watcher v{} started. Paths: {} recursive, {} children, {} ignored.",
+            "nfd2nfc-watcher v{} started. Paths: {} watch, {} top-level, {} excluded.",
             env!("CARGO_PKG_VERSION"),
-            recursive_count,
-            children_count,
-            ignore_count
+            watch_count,
+            top_level_count,
+            exclude_count
         );
     }
 }
@@ -126,7 +133,11 @@ fn spawn_binary_watchdog() {
     });
 }
 
-pub async fn start_watcher(rt_handle: tokio::runtime::Handle, entries: Vec<ActiveEntry>) {
+pub async fn start_watcher(
+    rt_handle: tokio::runtime::Handle,
+    entries: Vec<ActiveEntry>,
+    rules: ProtectRules,
+) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
 
     let mut watcher = match RecommendedWatcher::new(
@@ -154,9 +165,9 @@ pub async fn start_watcher(rt_handle: tokio::runtime::Handle, entries: Vec<Activ
         }
     };
 
-    let (recursive_count, children_count, ignore_count) =
+    let (watch_count, top_level_count, exclude_count) =
         register_watch_paths(&mut watcher, &entries);
-    log_watch_summary(recursive_count, children_count, ignore_count);
+    log_watch_summary(watch_count, top_level_count, exclude_count);
     spawn_heartbeat_task();
     spawn_binary_watchdog();
 
@@ -177,18 +188,17 @@ pub async fn start_watcher(rt_handle: tokio::runtime::Handle, entries: Vec<Activ
                             None => continue,
                         };
 
-                        // Use effective_action to determine if this event should be processed.
-                        match effective_action(event_path, &entries) {
-                            Some(PathAction::Watch) => {}
-                            _ => continue,
-                        }
-
                         let file_name = match event_path.file_name().and_then(|s| s.to_str()) {
                             Some(name) => name,
                             None => continue,
                         };
-                        // Early filter: skip files already in NFC to avoid unnecessary spawn_blocking in handler
+                        // Early filter: skip files already in NFC (cheap, rejects most events)
                         if !NormalizationTarget::NFC.needs_conversion(file_name) {
+                            continue;
+                        }
+
+                        // Path rules and protect patterns. Protected items are skipped silently.
+                        if !config::should_convert(event_path, &entries, &rules) {
                             continue;
                         }
 

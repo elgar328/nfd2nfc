@@ -2,67 +2,180 @@ use crate::tui::text_util;
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
-    layout::{Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Wrap},
 };
 
-const CONFIG_TABLE_WIDTHS: [ratatui::layout::Constraint; 5] = [
-    ratatui::layout::Constraint::Length(3),
-    ratatui::layout::Constraint::Min(20),
-    ratatui::layout::Constraint::Length(8),
-    ratatui::layout::Constraint::Length(11),
-    ratatui::layout::Constraint::Length(13),
+const PATHS_TABLE_WIDTHS: [Constraint; 4] = [
+    Constraint::Length(3),
+    Constraint::Min(20),
+    Constraint::Length(17),
+    Constraint::Length(13),
+];
+
+const PROTECT_TABLE_WIDTHS: [Constraint; 3] = [
+    Constraint::Min(20),
+    Constraint::Length(4),
+    Constraint::Length(13),
 ];
 
 use crate::tui::app::events::MouseState;
 use crate::tui::component::SharedState;
 use crate::tui::shortcuts::{ShortcutBlock, gap, space};
-use crate::tui::styles::{key_style, label_style};
+use crate::tui::styles::{bold_fg, inactive_style, key_style, label_style};
 use crate::tui::tabs::config::modal::render::render_add_modal;
-use crate::tui::tabs::config::state::ConfigState;
+use crate::tui::tabs::config::pattern_modal::render::render_pattern_modal;
+use crate::tui::tabs::config::state::{ConfigState, ConfigView};
+
+use nfd2nfc_core::config::{PathAction, PathEntry, PathStatus};
+use nfd2nfc_core::protect::{PatternKind, PatternStatus, ProtectPattern};
+use nfd2nfc_core::utils::abbreviate_home_path;
 use std::path::Path;
 
-use nfd2nfc_core::config::{PathAction, PathEntry, PathMode, PathStatus};
-use nfd2nfc_core::utils::abbreviate_home_path;
+const PROTECT_SUFFIX: &str =
+    "never renamed: by the watcher, and by Browser/CLI conversion while Protect is on.";
 
 fn path_description(idx: usize, entries: &[PathEntry]) -> String {
     let entry = &entries[idx];
     let desc = match &entry.status {
         PathStatus::Active => {
-            let desc = match (entry.action, entry.mode) {
-                (PathAction::Watch, PathMode::Recursive) => {
-                    "Watches for changes and auto-converts NFD names to NFC in this directory and all subdirectories."
+            let desc = match entry.action {
+                PathAction::Watch => {
+                    "Watches this directory and all subdirectories and auto-converts NFD names to NFC. The directory's own name is not changed."
                 }
-                (PathAction::Watch, PathMode::Children) => {
-                    "Watches for changes and auto-converts NFD names to NFC in this directory only, not subdirectories."
+                PathAction::WatchTopLevel => {
+                    "Watches this directory only, not subdirectories, and auto-converts NFD names to NFC. The directory's own name is not changed."
                 }
-                (PathAction::Ignore, _) => {
-                    "Excludes this directory and all subdirectories from watching."
+                PathAction::Exclude => {
+                    "Excludes this directory, including its own name, and everything inside it from watching."
                 }
             };
-            if let Some(p) = entry.overrides {
-                format!("Overrides #{}. {}", p + 1, desc)
-            } else {
-                desc.to_string()
+            match entry.overrides {
+                Some(p) if entry.action.is_watch() && entries[p].action == PathAction::Watch => {
+                    format!(
+                        "Re-includes a protected location under #{}. {}",
+                        p + 1,
+                        desc
+                    )
+                }
+                Some(p) => format!("Overrides #{}. {}", p + 1, desc),
+                None => desc.to_string(),
             }
         }
         PathStatus::Redundant(n) => {
-            if entry.canonical.is_some() && entry.canonical == entries[*n].canonical {
-                format!("Same path as #{}. This rule is not applied.", n + 1)
-            } else {
-                format!("Already covered by #{}. This rule is not applied.", n + 1)
-            }
+            format!("Already covered by #{}. This rule is not applied.", n + 1)
         }
-        PathStatus::Overridden(n) => {
-            format!("Overridden by #{}. This rule is not applied.", n + 1)
+        PathStatus::Duplicate(n) => {
+            format!("Same path as #{}. This rule is not applied.", n + 1)
         }
         PathStatus::NotFound => "Path not found. This rule is not applied.".to_string(),
         PathStatus::NotADirectory => "Not a directory. This rule is not applied.".to_string(),
         PathStatus::PermissionDenied => "Permission denied. This rule is not applied.".to_string(),
     };
     format!("{}\n{}", entry.raw, desc)
+}
+
+fn pattern_description(p: &ProtectPattern) -> String {
+    let desc = match (p.kind, &p.status) {
+        (_, PatternStatus::Invalid(e)) => format!("Invalid pattern: {}. It is not applied.", e),
+        (_, PatternStatus::Duplicate) => {
+            "Same as another pattern. This pattern is not applied.".to_string()
+        }
+        (Some(PatternKind::Path), PatternStatus::NotFound) => format!(
+            "Path does not exist. Protection applies if it is created later. This folder and everything inside it are {}",
+            PROTECT_SUFFIX
+        ),
+        (Some(PatternKind::Path), _) => format!(
+            "Path pattern. This folder and everything inside it are {}",
+            PROTECT_SUFFIX
+        ),
+        _ => format!(
+            "Name pattern. Items with a matching name, and everything inside them, are {}",
+            PROTECT_SUFFIX
+        ),
+    };
+    format!("{}\n{}", p.raw, desc)
+}
+
+fn unsaved_span() -> Span<'static> {
+    Span::styled(
+        " [unsaved]",
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::ITALIC),
+    )
+}
+
+/// Title with the two view names; the selected one is highlighted.
+fn title_items(state: &ConfigState, register: bool) -> Vec<(Vec<Span<'static>>, Option<KeyCode>)> {
+    let view_item = |view: ConfigView, key: &'static str, rest: &'static str, changed: bool| {
+        let style = if state.view == view {
+            bold_fg(Color::LightCyan)
+        } else {
+            inactive_style()
+        };
+        let mut spans = vec![Span::styled(key, key_style()), Span::styled(rest, style)];
+        if changed {
+            spans.push(unsaved_span());
+        }
+        let code = KeyCode::Char(key.to_ascii_lowercase().chars().next().unwrap_or(' '));
+        (spans, if register { Some(code) } else { None })
+    };
+    vec![
+        space(),
+        view_item(ConfigView::Paths, "W", "atch paths", state.paths_changed),
+        (
+            vec![Span::styled(" │ ", Style::default().fg(Color::Gray))],
+            None,
+        ),
+        view_item(
+            ConfigView::Protect,
+            "P",
+            "rotect patterns",
+            state.protect_changed,
+        ),
+        space(),
+    ]
+}
+
+/// Split `inner` into a table area and an optional description box sized to the text.
+fn split_with_description(inner: Rect, description: Option<&str>) -> (Rect, Option<Rect>) {
+    let Some(desc_text) = description else {
+        return (inner, None);
+    };
+    let inner_width = inner.width.saturating_sub(2).max(1) as usize;
+    let line_count = desc_text
+        .lines()
+        .map(|line| text_util::wrapped_line_count(line, inner_width).max(1) as u16)
+        .sum::<u16>()
+        .max(1);
+    let box_height = (line_count + 2).min(inner.height.saturating_sub(3));
+
+    if box_height >= 3 && inner.height > box_height + 2 {
+        let chunks =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(box_height)]).split(inner);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (inner, None)
+    }
+}
+
+fn render_description(f: &mut Frame, area: Rect, text: String) {
+    let desc_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Black));
+    let desc_paragraph = Paragraph::new(text)
+        .style(Style::default().fg(Color::Gray))
+        .wrap(Wrap { trim: false })
+        .block(desc_block);
+    f.render_widget(desc_paragraph, area);
+}
+
+fn header_cell(text: &'static str) -> Cell<'static> {
+    Cell::from(text).style(Style::default().fg(Color::Cyan))
 }
 
 pub fn render(
@@ -72,24 +185,8 @@ pub fn render(
     _shared: &SharedState,
     mouse: &mut MouseState,
 ) {
-    // Build title
-    let title = if state.has_changes {
-        Line::from(vec![
-            Span::raw(" Config "),
-            Span::styled(
-                "[unsaved]",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-            Span::raw(" "),
-        ])
-    } else {
-        Line::from(" Config ")
-    };
-
-    // Build shortcuts (register click areas only when modal is not shown)
-    let register = !state.modal.show;
+    // Register click areas only when no modal is shown
+    let register = !state.any_modal_open();
     let reg = |code: KeyCode| if register { Some(code) } else { None };
 
     let mut items: Vec<(Vec<Span>, Option<KeyCode>)> = vec![
@@ -102,43 +199,37 @@ pub fn render(
             reg(KeyCode::Char('a')),
         ),
         gap(),
-        (
-            vec![
-                Span::styled("D", key_style()),
-                Span::styled("elete", label_style()),
-            ],
-            reg(KeyCode::Char('d')),
-        ),
-        gap(),
-        (
-            vec![
-                Span::styled("S", label_style()),
-                Span::styled("o", key_style()),
-                Span::styled("rt", label_style()),
-            ],
-            reg(KeyCode::Char('o')),
-        ),
-        gap(),
-        (vec![Span::styled("[", label_style())], None),
-        (
-            vec![Span::styled("+", key_style())],
-            reg(KeyCode::Char('+')),
-        ),
-        (
-            vec![Span::styled("-", key_style())],
-            reg(KeyCode::Char('-')),
-        ),
-        (
-            vec![
-                Span::styled("]", label_style()),
-                Span::styled("Move", label_style()),
-            ],
-            None,
-        ),
-        gap(),
     ];
+    if state.view == ConfigView::Protect {
+        items.push((
+            vec![
+                Span::styled("E", key_style()),
+                Span::styled("dit", label_style()),
+            ],
+            reg(KeyCode::Char('e')),
+        ));
+        items.push(gap());
+    }
+    items.push((
+        vec![
+            Span::styled("D", key_style()),
+            Span::styled("elete", label_style()),
+        ],
+        reg(KeyCode::Char('d')),
+    ));
+    items.push(gap());
+    if state.view == ConfigView::Protect {
+        items.push((
+            vec![
+                Span::styled("R", key_style()),
+                Span::styled("estore defaults", label_style()),
+            ],
+            reg(KeyCode::Char('r')),
+        ));
+        items.push(gap());
+    }
 
-    if state.has_changes {
+    if state.has_changes() {
         items.push((
             vec![
                 Span::styled("S", key_style()),
@@ -168,50 +259,44 @@ pub fn render(
     ));
     items.push(space());
 
-    let inner = ShortcutBlock::new(title)
+    let inner = ShortcutBlock::new(Line::default())
+        .title_items(title_items(state, register))
         .items(items)
         .render(f, area, mouse);
 
-    // Determine if we need a description box
-    let selected_idx = state.table_state.selected();
-    let description = selected_idx.and_then(|idx| {
-        if idx < state.config.paths.len() {
-            Some(path_description(idx, &state.config.paths))
-        } else {
-            None
-        }
-    });
+    match state.view {
+        ConfigView::Paths => render_paths(state, f, inner, mouse, register),
+        ConfigView::Protect => render_protect(state, f, inner),
+    }
 
-    let (table_area, desc_area) = if let Some(ref desc_text) = description {
-        // Calculate how many lines the description will take when wrapped
-        let inner_width = (if inner.width > 2 { inner.width - 2 } else { 1 }) as usize;
-        let line_count = if inner_width > 0 {
-            desc_text
-                .lines()
-                .map(|line| text_util::wrapped_line_count(line, inner_width).max(1) as u16)
-                .sum::<u16>()
-                .max(1)
-        } else {
-            1u16
-        };
-        let box_height = line_count + 2; // borders
-        let box_height = box_height.min(inner.height.saturating_sub(3)); // leave room for table
+    if state.modal.show {
+        render_add_modal(&mut state.modal, f, area, mouse);
+    }
+    if state.pattern_modal.show {
+        render_pattern_modal(&state.pattern_modal, &state.config, f, mouse);
+    }
+}
 
-        if box_height >= 3 && inner.height > box_height + 2 {
-            let chunks = Layout::vertical([
-                ratatui::layout::Constraint::Min(0),
-                ratatui::layout::Constraint::Length(box_height),
-            ])
-            .split(inner);
-            (chunks[0], Some(chunks[1]))
-        } else {
-            (inner, None)
-        }
-    } else {
-        (inner, None)
-    };
+/// Remember where table data rows are drawn (header row + 1 line margin).
+fn record_table_rows(state: &mut ConfigState, table_area: Rect) {
+    state.table_rows_y = (table_area.y + 2, table_area.y + table_area.height);
+}
 
-    // Create table rows
+fn render_paths(
+    state: &mut ConfigState,
+    f: &mut Frame,
+    inner: Rect,
+    mouse: &mut MouseState,
+    register: bool,
+) {
+    let description = state
+        .table_state
+        .selected()
+        .filter(|&i| i < state.config.paths.len())
+        .map(|i| path_description(i, &state.config.paths));
+    let (table_area, desc_area) = split_with_description(inner, description.as_deref());
+    record_table_rows(state, table_area);
+
     let rows: Vec<Row> = state
         .config
         .paths
@@ -219,38 +304,27 @@ pub fn render(
         .enumerate()
         .map(|(idx, entry)| {
             let is_active = matches!(entry.status, PathStatus::Active);
-
-            let path_style = if is_active {
-                Style::default()
-            } else {
-                Style::default()
-                    .fg(Color::Gray)
-                    .add_modifier(Modifier::CROSSED_OUT)
-            };
-
-            let (mode_text, mode_style) = if entry.action == PathAction::Ignore {
-                (
-                    "Recursive",
-                    Style::default()
-                        .fg(Color::Gray)
-                        .add_modifier(Modifier::ITALIC),
-                )
-            } else {
-                (entry.mode.as_str(), Style::default())
-            };
-
             let abbreviated = abbreviate_home_path(Path::new(&entry.raw));
             let path_cell = if is_active {
-                Cell::from(abbreviated.as_str().to_owned())
+                Cell::from(abbreviated)
             } else {
-                Cell::from(Line::from(Span::styled(abbreviated, path_style)))
+                Cell::from(Line::from(Span::styled(
+                    abbreviated,
+                    Style::default()
+                        .fg(Color::Gray)
+                        .add_modifier(Modifier::CROSSED_OUT),
+                )))
+            };
+            let action_style = if entry.action == PathAction::Exclude {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default()
             };
 
             Row::new(vec![
                 Cell::from(format!("{}", idx + 1)),
                 path_cell,
-                Cell::from(entry.action.as_str()),
-                Cell::from(mode_text).style(mode_style),
+                Cell::from(entry.action.as_str()).style(action_style),
                 Cell::from(format!(
                     "{} {}",
                     entry.status.symbol(),
@@ -260,63 +334,160 @@ pub fn render(
         })
         .collect();
 
-    let widths = CONFIG_TABLE_WIDTHS;
-
     let header_cells = vec![
-        Cell::from("#").style(Style::default().fg(Color::Cyan)),
-        Cell::from("Path").style(Style::default().fg(Color::Cyan)),
+        header_cell("#"),
+        header_cell("Path"),
         Cell::from(Line::from(vec![
             Span::styled("Ac", Style::default().fg(Color::Cyan)),
-            Span::styled(
-                "t",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled("t", key_style()),
             Span::styled("ion", Style::default().fg(Color::Cyan)),
         ])),
-        Cell::from(Line::from(vec![
-            Span::styled(
-                "M",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("ode", Style::default().fg(Color::Cyan)),
-        ])),
-        Cell::from("Status").style(Style::default().fg(Color::Cyan)),
+        header_cell("Status"),
     ];
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, PATHS_TABLE_WIDTHS)
         .header(Row::new(header_cells).bottom_margin(1))
         .block(Block::default().borders(Borders::NONE))
         .row_highlight_style(Style::default().bg(Color::DarkGray));
 
     f.render_stateful_widget(table, table_area, &mut state.table_state);
 
-    // Register table header click areas for Action and Mode columns
+    // Clicking the Action header cycles the action ('t' key)
     if register {
-        let col_rects = Layout::horizontal(widths).spacing(1).split(table_area);
-        let header_y = table_area.y;
-        // Action column (index 2) → 't' key (text "Action" = 6 chars)
-        let action_rect = Rect::new(col_rects[2].x, header_y, 6, 1);
+        let col_rects = Layout::horizontal(PATHS_TABLE_WIDTHS)
+            .spacing(1)
+            .split(table_area);
+        let action_rect = Rect::new(col_rects[2].x, table_area.y, 6, 1);
         mouse.add(action_rect, KeyCode::Char('t'));
-        // Mode column (index 3) → 'm' key (text "Mode" = 4 chars)
-        let mode_rect = Rect::new(col_rects[3].x, header_y, 4, 1);
-        mouse.add(mode_rect, KeyCode::Char('m'));
     }
 
-    // Render description box if selected
-    if let (Some(desc_text), Some(da)) = (description, desc_area) {
-        let desc_block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Black));
-        let desc_paragraph = Paragraph::new(desc_text)
-            .style(Style::default().fg(Color::Gray))
-            .wrap(Wrap { trim: false })
-            .block(desc_block);
-        f.render_widget(desc_paragraph, da);
+    if let (Some(text), Some(area)) = (description, desc_area) {
+        render_description(f, area, text);
+    }
+}
+
+fn render_protect(state: &mut ConfigState, f: &mut Frame, inner: Rect) {
+    let description = state
+        .protect_table_state
+        .selected()
+        .and_then(|i| state.config.protect.get(i))
+        .map(pattern_description);
+    let (table_area, desc_area) = split_with_description(inner, description.as_deref());
+    record_table_rows(state, table_area);
+
+    let rows: Vec<Row> = state
+        .config
+        .protect
+        .iter()
+        .map(|p| {
+            let (pattern_style, status_style) = match p.status {
+                PatternStatus::Active => (Style::default(), Style::default()),
+                PatternStatus::NotFound => (Style::default(), Style::default().fg(Color::Yellow)),
+                PatternStatus::Duplicate => (
+                    Style::default()
+                        .fg(Color::Gray)
+                        .add_modifier(Modifier::CROSSED_OUT),
+                    Style::default().fg(Color::Gray),
+                ),
+                PatternStatus::Invalid(_) => (
+                    Style::default()
+                        .fg(Color::Gray)
+                        .add_modifier(Modifier::CROSSED_OUT),
+                    Style::default().fg(Color::Red),
+                ),
+            };
+            Row::new(vec![
+                Cell::from(Line::from(Span::styled(p.raw.clone(), pattern_style))),
+                Cell::from(p.kind.map(|k| k.as_str()).unwrap_or("-")),
+                Cell::from(format!("{} {}", p.status.symbol(), p.status.as_str()))
+                    .style(status_style),
+            ])
+        })
+        .collect();
+
+    let header_cells = vec![
+        header_cell("Pattern"),
+        header_cell("Type"),
+        header_cell("Status"),
+    ];
+
+    let table = Table::new(rows, PROTECT_TABLE_WIDTHS)
+        .header(Row::new(header_cells).bottom_margin(1))
+        .block(Block::default().borders(Borders::NONE))
+        .row_highlight_style(Style::default().bg(Color::DarkGray));
+
+    f.render_stateful_widget(table, table_area, &mut state.protect_table_state);
+
+    if let (Some(text), Some(area)) = (description, desc_area) {
+        render_description(f, area, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tabs::Tab;
+    use nfd2nfc_core::config::Config;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn shared() -> SharedState {
+        SharedState {
+            watcher_running: false,
+            async_op_pending: false,
+            pending_operation: None,
+            current_tab: Tab::Config,
+        }
     }
 
-    // Render add modal if active
-    if state.modal.show {
-        render_add_modal(&mut state.modal, f, area, mouse);
+    fn draw(state: &mut ConfigState) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut mouse = MouseState::default();
+        terminal
+            .draw(|f| render(state, f, f.area(), &shared(), &mut mouse))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_both_views_and_pattern_modal() {
+        let mut state = ConfigState::from_config(Config::default());
+
+        let paths = draw(&mut state);
+        assert!(
+            paths.contains("Watch paths │ Protect patterns"),
+            "{}",
+            paths
+        );
+        assert!(paths.contains("Action"));
+
+        state.switch_view(ConfigView::Protect);
+        let protect = draw(&mut state);
+        assert!(protect.contains("*.app"), "{}", protect);
+        assert!(protect.contains("Restore defaults"));
+
+        state.restore_default_patterns();
+        let changed = draw(&mut state);
+        assert!(
+            changed.contains("Protect patterns [unsaved]"),
+            "{}",
+            changed
+        );
+        assert!(!changed.contains("Watch paths [unsaved]"));
+
+        state.pattern_modal.open_add();
+        for c in "foo/bar".chars() {
+            state.pattern_modal.input.handle_key(KeyCode::Char(c));
+        }
+        let modal = draw(&mut state);
+        assert!(modal.contains("Add protect pattern"), "{}", modal);
+        assert!(modal.contains("Paths must start with / or ~/"), "{}", modal);
     }
 }

@@ -16,7 +16,7 @@ use crate::tui::shortcuts::{
     ShortcutBlock, gap, nav_arrows, render_centered_options, shortcut, shortcut_bracketed, space,
 };
 use crate::tui::styles::{
-    active_value_style, inactive_italic_style, inactive_style, key_style, label_style,
+    active_value_style, bold_fg, inactive_italic_style, inactive_style, key_style, label_style,
     reverse_value_style,
 };
 use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState};
@@ -172,7 +172,7 @@ pub fn render(
             Some(UnicodeForm::NFD) => (gray, gray, "Convert (NFD→NFC)", gray_italic),
             _ => (gray, gray, "Reverse (NFC→NFD)", gray_italic),
         },
-        // Directory (Recursive/Children): user-selectable (active)
+        // Directory (Recursive/TopLevel): user-selectable (active)
         _ => match state.action {
             BrowserAction::Convert => (active_key, active_label, "Convert (NFD→NFC)", active_text),
             BrowserAction::Reverse => (active_key, active_label, "Reverse (NFC→NFD)", reverse_text),
@@ -215,6 +215,26 @@ pub fn render(
         Span::styled(mode_text, mode_text_style),
     ];
 
+    // Protect: applies to folder conversions only
+    let protect_clickable = state.protect_applicable();
+    let protect_spans = if protect_clickable {
+        let (value, value_style) = if state.protect {
+            ("On", bold_fg(Color::Green))
+        } else {
+            ("Off", bold_fg(Color::Red))
+        };
+        vec![
+            Span::styled("P", key_style()),
+            Span::styled("rotect: ", label_style()),
+            Span::styled(value, value_style),
+        ]
+    } else {
+        vec![
+            Span::styled("Protect: ", gray),
+            Span::styled("N/A", gray_italic),
+        ]
+    };
+
     let option_items: Vec<(Vec<Span>, Option<KeyCode>)> = vec![
         (
             action_spans,
@@ -224,7 +244,7 @@ pub fn render(
                 None
             },
         ),
-        (separator_spans, None),
+        (separator_spans.clone(), None),
         (
             mode_spans,
             if mode_clickable {
@@ -233,9 +253,37 @@ pub fn render(
                 None
             },
         ),
+        (separator_spans, None),
+        (
+            protect_spans,
+            if protect_clickable {
+                Some(KeyCode::Char('p'))
+            } else {
+                None
+            },
+        ),
     ];
 
-    render_centered_options(option_items, options_area, f, mouse);
+    // Row 1: protect notice (if any); row 2: options. The area height stays 2 lines.
+    if let Some((message, danger)) = state.protect_notice() {
+        let style = if danger {
+            bold_fg(Color::Red)
+        } else {
+            Style::default().fg(Color::Yellow)
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(message, style)))
+                .alignment(ratatui::layout::Alignment::Center),
+            Rect::new(options_area.x, options_area.y, options_area.width, 1),
+        );
+    }
+    let options_row = Rect::new(
+        options_area.x,
+        options_area.y + options_area.height.saturating_sub(1),
+        options_area.width,
+        1,
+    );
+    render_centered_options(option_items, options_row, f, mouse);
 }
 
 // ─────────────────────────────────────────────────────────────

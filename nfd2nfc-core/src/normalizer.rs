@@ -1,3 +1,4 @@
+use crate::protect::ProtectRules;
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::CStr;
@@ -95,6 +96,8 @@ pub struct ConversionError {
 pub struct DirectoryResult {
     pub converted: Vec<ConversionResult>,
     pub errors: Vec<ConversionError>,
+    /// Protected items that were left untouched (not renamed, not descended into).
+    pub skipped: Vec<PathBuf>,
 }
 
 /// Get the actual file name as stored on disk using macOS fcntl F_GETPATH.
@@ -153,25 +156,38 @@ pub fn normalize_single_file(
     }))
 }
 
+/// Outcome of processing a single directory entry.
+enum EntryOutcome {
+    /// Rename result (or nothing to do), plus a subdirectory to recurse into.
+    Processed(
+        Result<Option<ConversionResult>, ConversionError>,
+        Option<PathBuf>,
+    ),
+    /// Skipped because a protect pattern matched (not renamed, not descended).
+    Protected(PathBuf),
+}
+
 /// Process a single directory entry: rename if needed, return subdirectory path for recursion.
 fn process_entry(
     entry: &fs::DirEntry,
     target: NormalizationTarget,
     target_folder: &Path,
     recursive: bool,
-) -> (
-    Result<Option<ConversionResult>, ConversionError>,
-    Option<PathBuf>,
-) {
+    protect: &ProtectRules,
+) -> EntryOutcome {
     let path = entry.path();
 
     let name = match path.file_name() {
         Some(n) => n,
-        None => return (Ok(None), None),
+        None => return EntryOutcome::Processed(Ok(None), None),
     };
 
     if name == "." || name == ".." {
-        return (Ok(None), None);
+        return EntryOutcome::Processed(Ok(None), None);
+    }
+
+    if protect.check(target_folder, &path).is_some() {
+        return EntryOutcome::Protected(path);
     }
 
     let original_name = name.to_string_lossy();
@@ -201,29 +217,40 @@ fn process_entry(
 
     // Check if we should recurse into this directory
     if !(recursive && new_path.is_dir()) {
-        return (result, None);
+        return EntryOutcome::Processed(result, None);
     }
     let metadata = match fs::symlink_metadata(&new_path) {
         Ok(m) => m,
-        Err(_) => return (result, None),
+        Err(_) => return EntryOutcome::Processed(result, None),
     };
     if metadata.file_type().is_symlink() || !is_same_filesystem(target_folder, &new_path) {
-        return (result, None);
+        return EntryOutcome::Processed(result, None);
     }
-    (result, Some(new_path))
+    EntryOutcome::Processed(result, Some(new_path))
 }
 
 /// Normalize filenames in a directory to the target normalization form.
 ///
 /// If `recursive` is true, subdirectories are also processed.
 /// Symlinks and directories on different filesystems are skipped.
+/// Items matching `protect` (judged relative to `target_folder`) are neither renamed
+/// nor descended into; they are reported in `skipped`. Pass `ProtectRules::empty()`
+/// to disable protection.
 pub fn normalize_directory(
     target_folder: &Path,
     recursive: bool,
     target: NormalizationTarget,
+    protect: &ProtectRules,
 ) -> Result<DirectoryResult, NormalizerError> {
     let mut converted = Vec::new();
     let mut errors = Vec::new();
+    let mut skipped = Vec::new();
+
+    // Walk from the canonical path so that path patterns (stored canonically) match
+    // even for relative or symlinked targets.
+    let root = fs::canonicalize(target_folder)
+        .map_err(|e| NormalizerError::ReadDirError(target_folder.display().to_string(), e))?;
+    let target_folder = root.as_path();
 
     let mut queue = VecDeque::new();
     queue.push_back(target_folder.to_path_buf());
@@ -242,10 +269,17 @@ pub fn normalize_directory(
 
         let results: Vec<_> = entries
             .par_iter()
-            .map(|entry| process_entry(entry, target, target_folder, recursive))
+            .map(|entry| process_entry(entry, target, target_folder, recursive, protect))
             .collect();
 
-        for (result, subdir) in results {
+        for outcome in results {
+            let (result, subdir) = match outcome {
+                EntryOutcome::Processed(result, subdir) => (result, subdir),
+                EntryOutcome::Protected(path) => {
+                    skipped.push(path);
+                    continue;
+                }
+            };
             match result {
                 Ok(Some(c)) => converted.push(c),
                 Ok(None) => {}
@@ -257,7 +291,12 @@ pub fn normalize_directory(
         }
     }
 
-    Ok(DirectoryResult { converted, errors })
+    skipped.sort();
+    Ok(DirectoryResult {
+        converted,
+        errors,
+        skipped,
+    })
 }
 
 /// Check if two paths are on the same filesystem.
@@ -319,7 +358,13 @@ mod tests {
         create_nfd_file(temp.path(), "파일1.txt");
         create_nfd_file(&sub, "파일2.txt");
 
-        normalize_directory(temp.path(), true, NormalizationTarget::NFC).unwrap();
+        normalize_directory(
+            temp.path(),
+            true,
+            NormalizationTarget::NFC,
+            &ProtectRules::empty(),
+        )
+        .unwrap();
 
         // Verify all entries are NFC
         fn check_all_nfc(dir: &Path) -> bool {
@@ -350,5 +395,91 @@ mod tests {
 
         // File should still exist with same name
         assert!(path.exists());
+    }
+
+    fn protect_rules(patterns: &[&str]) -> ProtectRules {
+        let ps: Vec<crate::protect::ProtectPattern> = patterns
+            .iter()
+            .map(|p| crate::protect::ProtectPattern::new(p))
+            .collect();
+        ProtectRules::new(&ps)
+    }
+
+    /// Build: root/Foo.app/한글.txt, root/.hidden/한글, root/일반/한글.txt (all NFD).
+    fn build_protect_tree(root: &Path) {
+        let app = root.join("Foo.app");
+        fs::create_dir(&app).unwrap();
+        create_nfd_file(&app, "한글.txt");
+        let hidden = root.join(".hidden");
+        fs::create_dir(&hidden).unwrap();
+        create_nfd_file(&hidden, "한글");
+        let normal = root.join("일반".nfd().collect::<String>());
+        fs::create_dir(&normal).unwrap();
+        create_nfd_file(&normal, "한글.txt");
+    }
+
+    fn nfd_names_under(dir: &Path) -> usize {
+        let mut count = 0;
+        for entry in fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
+            if !is_nfc(&entry.file_name().to_string_lossy()) {
+                count += 1;
+            }
+            if entry.path().is_dir() {
+                count += nfd_names_under(&entry.path());
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn test_normalize_directory_skips_protected() {
+        let temp = TempDir::new().unwrap();
+        build_protect_tree(temp.path());
+
+        let rules = protect_rules(&["*.app", ".*"]);
+        let result =
+            normalize_directory(temp.path(), true, NormalizationTarget::NFC, &rules).unwrap();
+
+        // 일반 folder and its file converted; protected items untouched.
+        assert_eq!(result.converted.len(), 2);
+        assert_eq!(result.skipped.len(), 2);
+        assert_eq!(nfd_names_under(temp.path()), 2);
+        assert!(result.skipped.iter().any(|p| p.ends_with("Foo.app")));
+        assert!(result.skipped.iter().any(|p| p.ends_with(".hidden")));
+    }
+
+    #[test]
+    fn test_normalize_directory_without_protection() {
+        let temp = TempDir::new().unwrap();
+        build_protect_tree(temp.path());
+
+        let result = normalize_directory(
+            temp.path(),
+            true,
+            NormalizationTarget::NFC,
+            &ProtectRules::empty(),
+        )
+        .unwrap();
+        assert!(result.skipped.is_empty());
+        assert_eq!(nfd_names_under(temp.path()), 0);
+    }
+
+    #[test]
+    fn test_path_pattern_applies_to_relative_root() {
+        let temp = TempDir::new().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let keep = canonical.join("keep");
+        fs::create_dir(&keep).unwrap();
+        create_nfd_file(&keep, "한글.txt");
+
+        let pattern = keep.to_string_lossy().to_string();
+        let rules = protect_rules(&[pattern.as_str()]);
+
+        // Walk via a non-canonical path (`<tmp>/keep/..`) to mimic relative/symlinked targets.
+        let indirect = temp.path().join("keep").join("..");
+        let result =
+            normalize_directory(&indirect, true, NormalizationTarget::NFC, &rules).unwrap();
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(nfd_names_under(&keep), 1);
     }
 }
