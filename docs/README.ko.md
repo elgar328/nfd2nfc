@@ -31,7 +31,8 @@ macOS는 파일명을 NFD로 저장하지만, Windows와 Linux는 NFC를 사용�
 ## 주요 기능
 
 - **실시간 감시** — NFD 파일명이 생성되면 즉시 NFC로 변환
-- **감시 경로 설정** — `watch`/`ignore` 액션과 `recursive`/`children` 모드를 조합해 감시 범위를 세밀하게 조절
+- **감시 경로 설정** — 폴더를 하위 폴더까지 또는 바로 아래 항목만 감시하고, 원하지 않는 폴더는 제외
+- **보호 패턴** — 앱, 사진 보관함, 숨김 폴더, 시스템 위치 안의 항목은 이름을 바꾸지 않음
 - **수동 변환** — 파일명을 NFD/NFC 간 변환, 폴더 단위 재귀 변환 지원
 - **로그 뷰어** — 과거 감시 로그 조회 및 실시간 로그 스트리밍
 - **직관적인 TUI** — 화면에 모든 단축키가 표시되며 마우스 조작도 가능
@@ -47,7 +48,44 @@ Home 탭에서 watcher 서비스의 현재 상태를 확인하고, 시작/중지
 
 <img src="https://github.com/elgar328/nfd2nfc/releases/download/assets/config.png" alt="Config" width="750" />
 
-Config 탭에서 감시할 디렉토리를 관리합니다. 각 경로의 액션(`watch` 또는 `ignore`), 모드(`recursive` 또는 `children`), 유효성 상태를 확인할 수 있습니다.
+Config 탭은 **Watch paths**와 **Protect patterns** 두 화면으로 구성됩니다. `w`, `p` 키를 누르거나 제목을 클릭해 전환합니다.
+
+**Watch paths**는 watcher가 감시할 디렉토리입니다. 각 항목에는 액션이 하나 있습니다.
+
+| 액션 | 동작 |
+|---|---|
+| `watch` | 디렉토리 안의 모든 항목을 하위 디렉토리까지 변환 |
+| `watch_top_level` | 디렉토리 바로 아래 항목만 변환 |
+| `exclude` | 디렉토리 자신의 이름과 그 안의 모든 항목을 건드리지 않음 |
+
+항목이 겹치면 더 안쪽(구체적인) 항목의 설정을 따릅니다. 감시 디렉토리 자신의 이름은 그 항목으로는 바뀌지 않습니다.
+
+**Protect patterns**는 watcher와 수동 변환(Protect가 켜져 있을 때) 모두에서 절대 이름을 바꾸지 않는 항목입니다. 패턴은 두 종류입니다.
+
+- **이름**: `*.app`, `.*`처럼 쓰며(`*`, `?` 와일드카드 지원), 모든 파일과 폴더 이름에 대해 비교합니다.
+- **경로**: `~/Library`처럼 `/` 또는 `~/`로 시작하며, 그 폴더와 그 안의 모든 항목을 보호합니다.
+
+비교할 때 대소문자와 유니코드 정규화 형식은 구분하지 않습니다. 패턴은 감시 디렉토리나 변환 대상의 안쪽에만 적용되므로, 보호된 위치 안의 폴더도 직접 감시할 수 있습니다. 예를 들어 `~/Library` 안에 있는 iCloud Drive가 그렇습니다. 기본값은 `~/Library`, macOS 시스템 폴더, 숨김 항목, 앱 번들, 미디어 보관함을 보호하며, `r` 키로 기본값을 복구할 수 있습니다.
+
+`exclude`는 watcher의 감시 범위만 제한하지만, 보호 패턴은 수동 변환에도 적용됩니다.
+
+설정 파일은 `~/.config/nfd2nfc/config.toml`입니다.
+
+```toml
+protect_patterns = [
+    "~/Library",
+    ".*",
+    "*.app",
+]
+
+[[paths]]
+path = "~/Documents"
+action = "watch"
+
+[[paths]]
+path = "~/Documents/Archive"
+action = "exclude"
+```
 
 ## Logs
 
@@ -61,6 +99,8 @@ Logs 탭에서 과거 watcher 로그를 조회하거나 실시간으로 확인�
 
 Browser 탭에서 파일과 디렉토리의 정규화 형식(NFD/NFC)을 확인하고 직접 변환할 수 있습니다. Watcher는 새로 생성/수정된 파일만 감지하므로, 기존 NFD 파일명은 이 탭에서 변환하세요.
 
+**Protect**가 켜져 있으면 폴더 변환 시 보호 패턴에 해당하는 항목을 건너뜁니다. `p` 키로 끄면 보호된 항목까지 변환하며, 탭을 벗어나면 다시 켜집니다.
+
 ## CLI 모드
 
 인수 없이 `nfd2nfc`를 실행하면 TUI가 실행됩니다. 커맨드를 추가하면 CLI 모드로 동작합니다. 각 커맨드의 세부 옵션은 `nfd2nfc <command> --help`로 확인할 수 있습니다.
@@ -69,10 +109,12 @@ Browser 탭에서 파일과 디렉토리의 정규화 형식(NFD/NFC)을 확인�
 nfd2nfc status [--json]
 nfd2nfc watcher start|stop|restart
 nfd2nfc config list [--json]
-nfd2nfc config add <path> [--action watch|ignore] [--mode recursive|children] [--dry-run] [--json]
+nfd2nfc config add <path> [--action watch|watch_top_level|exclude] [--dry-run] [--json]
 nfd2nfc config remove <index> [--dry-run] [--json]
-nfd2nfc config sort
-nfd2nfc convert <path> [--mode name|children|recursive] [--target nfc|nfd] [--dry-run] [--json]
+nfd2nfc config protect list [--json]
+nfd2nfc config protect add|remove <pattern> [--dry-run] [--json]
+nfd2nfc config protect reset [--dry-run] [--json]
+nfd2nfc convert <path> [--mode name|top_level|recursive] [--target nfc|nfd] [--no-protect] [--dry-run] [--json]
 nfd2nfc log show [--last 30m] [--json]
 nfd2nfc log stream [--json]
 ```
@@ -82,12 +124,13 @@ nfd2nfc log stream [--json]
 ```
 $ nfd2nfc status
 Watcher:          running
-Version:          2.1.0
-Binary:           /opt/homebrew/Cellar/nfd2nfc/2.1.0/bin/nfd2nfc
-Watcher binary:   /opt/homebrew/Cellar/nfd2nfc/2.1.0/bin/nfd2nfc-watcher
+Version:          3.0.0
+Binary:           /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc
+Watcher binary:   /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc-watcher
 Config:           ~/.config/nfd2nfc/config.toml
 Plist:            ~/Library/LaunchAgents/io.github.elgar328.nfd2nfc.plist
-Registered paths: 6 total (4 active, 1 overridden, 1 not found)
+Registered paths: 6 total (4 active, 1 redundant, 1 not found)
+Protect patterns: 16
 Full Disk Access: granted
 Update:           up to date
 ```
@@ -143,6 +186,8 @@ brew upgrade nfd2nfc
 ```
 
 전체 디스크 접근 권한을 사용 중이라면, 업그레이드 후 해당 권한을 다시 설정해야 합니다.
+
+**2.x에서 업그레이드하는 경우:** 3.0부터 설정 파일 형식이 바뀌었습니다. 업그레이드 후 `nfd2nfc`를 처음 실행하면 설정이 자동으로 변환되고(`ignore` → `exclude`, `children` → `watch_top_level`) 기본 보호 패턴이 추가됩니다. 이전 파일은 `~/.config/nfd2nfc/config.toml.bak`으로 보관됩니다.
 
 ## 제거 방법
 
