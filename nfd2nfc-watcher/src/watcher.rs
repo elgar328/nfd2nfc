@@ -388,6 +388,8 @@ struct Active {
     last_full_scan: u64,
     /// Something may have been missed this run (see `mark_dirty`).
     dirty: Arc<AtomicBool>,
+    /// The last attempt to point the stream at the watched folders failed.
+    stream_failed: bool,
 }
 
 impl Active {
@@ -528,6 +530,73 @@ fn abort_replay(
     start_full_scan(active, queue);
 }
 
+/// Point the event stream at `roots`. Returns `None` if the new stream could not be
+/// started (the old one keeps running), else whether a history replay was cut short
+/// (the caller then aborts it).
+///
+/// The new stream starts before the old one stops, so nothing falls in between. The
+/// old one is flushed and stopped before this returns: the new stream's resume point
+/// starts from the old one's, which must not move past events the old stream has not
+/// delivered yet. Only during a replay is the old stream abandoned instead, since it
+/// may still hold a long history; the replay is then given up.
+fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<bool> {
+    let latest = active.latest_id();
+    match EventStream::start(&roots, sink.clone(), None, latest) {
+        Ok(stream) => {
+            let old = std::mem::replace(&mut active.stream, stream);
+            let mut replay_cut = false;
+            if active.replay.is_some() {
+                if let Some(old) = old {
+                    old.abandon();
+                }
+                replay_cut = true;
+            } else {
+                drop(old);
+            }
+            active.roots = roots;
+            if std::mem::take(&mut active.stream_failed) {
+                info!("The file system event stream follows the watch paths again.");
+            }
+            Some(replay_cut)
+        }
+        Err(e) => {
+            if !std::mem::replace(&mut active.stream_failed, true) {
+                error!(
+                    "Failed to update the file system event stream: {}. Retrying.",
+                    e
+                );
+            }
+            mark_dirty(&active.dirty, "the event stream could not be updated");
+            None
+        }
+    }
+}
+
+/// After a failed stream update, try again to watch the applied paths. Folders that
+/// get watched only now are rescanned (changes since the config was applied were not
+/// reported).
+fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
+    let roots = watch_roots(&active.entries);
+    if roots == active.roots {
+        return;
+    }
+    let before = active.roots.clone();
+    let Some(replay_cut) = replace_stream(active, roots, sink) else {
+        return;
+    };
+    for root in active.roots.iter().filter(|r| !before.contains(r)) {
+        let job = if root.recursive {
+            ScanJob::Tree(root.path.clone())
+        } else {
+            ScanJob::Children(root.path.clone())
+        };
+        queue.request(job, Kind::Rescan);
+    }
+    if replay_cut {
+        abort_replay(active, queue, sink, "the watched folders changed", false);
+    }
+}
+
 /// Switch to `config`: update the stream if the watched folders changed, install the
 /// new rules, and scan only where the rules changed.
 fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &Sink, event: &str) {
@@ -536,27 +605,7 @@ fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &S
     let roots = watch_roots(&entries);
     let mut replay_cut = false;
     if roots != active.roots {
-        let latest = active.latest_id();
-        match EventStream::start(&roots, sink.clone(), None, latest) {
-            Ok(stream) => {
-                // Start the new stream before stopping the old one to avoid a gap.
-                let old = std::mem::replace(&mut active.stream, stream);
-                if active.replay.is_some() {
-                    // The old stream may still hold a long history: do not wait for it.
-                    if let Some(old) = old {
-                        old.abandon();
-                    }
-                    replay_cut = true;
-                } else {
-                    drop(old);
-                }
-                active.roots = roots;
-            }
-            Err(e) => {
-                error!("Failed to update the file system event stream: {}", e);
-                mark_dirty(&active.dirty, "the event stream could not be updated");
-            }
-        }
+        replay_cut = replace_stream(active, roots, sink).unwrap_or(false);
     }
 
     let old: HashSet<&ActiveEntry> = active.entries.iter().collect();
@@ -670,6 +719,12 @@ fn resume_state(
         && !sink.overflow.load(Ordering::Acquire)
         && active.replay.is_none();
     if !quiet {
+        return None;
+    }
+    // Read again: a rename task marks the run dirty before it stops counting as in
+    // flight, and a scan before its lane goes idle, so a failure that finished
+    // during the checks above is seen here.
+    if active.dirty.load(Ordering::Acquire) || h.queue.dirty() {
         return None;
     }
     let (_, uuid) = resume::data_volume()?;
@@ -814,6 +869,7 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         coverage_ok: false,
         last_full_scan: 0,
         dirty: Arc::new(AtomicBool::new(false)),
+        stream_failed: false,
     };
     match (since, &saved) {
         (Some(_), Some(state)) => {
@@ -894,6 +950,7 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 });
             }
             _ = revalidate_timer.tick() => {
+                retry_stream(&mut active, &queue, &sink);
                 if revalidating.swap(true, Ordering::AcqRel) {
                     revalidate_again = true;
                 } else {
@@ -974,6 +1031,7 @@ mod tests {
             coverage_ok: false,
             last_full_scan: 0,
             dirty: Arc::new(AtomicBool::new(false)),
+            stream_failed: false,
         }
     }
 
