@@ -1124,7 +1124,6 @@ mod tests {
             path: path.to_path_buf(),
             flags,
             id,
-            historical: false,
         }
     }
 

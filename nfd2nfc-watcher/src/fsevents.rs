@@ -47,8 +47,6 @@ pub struct RawEvent {
     pub path: PathBuf,
     pub flags: u32,
     pub id: u64,
-    /// Replayed from the change history (delivered before `HistoryDone`).
-    pub historical: bool,
 }
 
 impl RawEvent {
@@ -147,6 +145,9 @@ extern "C" fn callback(
     event_flags: *const fs::FSEventStreamEventFlags,
     event_ids: *const fs::FSEventStreamEventId,
 ) {
+    if num_events == 0 {
+        return;
+    }
     // SAFETY: FSEvents passes `num_events` C strings, flags and ids, and the context
     // pointer given at creation, which lives until `release_context`.
     let (ctx, paths, flags, ids) = unsafe {
@@ -189,7 +190,6 @@ extern "C" fn callback(
                 path: path.to_path_buf(),
                 flags: flags[i],
                 id: ids[i],
-                historical: progress.history_active.load(Ordering::Acquire),
             });
         }
     }
@@ -271,9 +271,9 @@ pub struct EventStream {
 impl EventStream {
     /// Start watching `roots`. Returns `None` when there is nothing to watch.
     ///
-    /// With `since`, the change history after that id is replayed first (events
-    /// marked `historical`), then live events follow. `prev_latest` carries the
-    /// resume point over from the stream this one replaces.
+    /// With `since`, the change history after that id is replayed first, then live
+    /// events follow. `prev_latest` carries the resume point over from the stream
+    /// this one replaces.
     pub fn start(
         roots: &[Root],
         sink: Sink,
@@ -289,6 +289,11 @@ impl EventStream {
                 progress.history_active.store(true, Ordering::Release);
                 id
             }
+            // A replacement stream starts at the current id: the stream it replaces
+            // is flushed synchronously when dropped right after this, so its events
+            // are delivered and its resume point is carried over (`prev_latest`), and
+            // changes in newly watched folders from before now are covered by the
+            // config scan that comes with them.
             None => current_event_id().max(prev_latest),
         };
         progress.latest_id.store(initial, Ordering::Release);
@@ -605,9 +610,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let e = wait_for(&mut rx, Duration::from_secs(5), |e| e.path == nfd_file)
+        // Created before the stream started: it can only come from the history.
+        wait_for(&mut rx, Duration::from_secs(5), |e| e.path == nfd_file)
             .expect("replayed file event");
-        assert!(e.historical);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !stream.progress().history_done.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
