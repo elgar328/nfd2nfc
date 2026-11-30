@@ -1,0 +1,809 @@
+//! Scan queue and the two scan threads.
+//!
+//! Every scan the watcher needs (startup, folders that arrived, dropped events,
+//! config changes) goes through this queue. Two lanes each run one job at a time on a
+//! dedicated thread, so at most two scans ever run at once:
+//! - the fast lane takes folders that just arrived, at utility QoS;
+//! - the slow lane takes everything else, at background QoS (lowest CPU priority,
+//!   throttled disk I/O), most urgent first, and a long walk gives way to a more
+//!   urgent job and continues afterwards.
+//!
+//! Requests are merged: a job already covered by a waiting one is dropped, and a new
+//! job absorbs the waiting jobs it covers.
+
+use log::{debug, error, info, warn};
+use nfd2nfc_core::config::PathAction;
+use nfd2nfc_core::scan::{
+    self, RulesCell, ScanJob, ScanOptions, ScanRules, ScanStats, WalkControl,
+};
+use nfd2nfc_core::utils::abbreviate_home_path;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub const STARTUP_DELAY: Duration = Duration::from_secs(5);
+const ARRIVAL_SETTLE: Duration = Duration::from_secs(1);
+const RESCAN_SETTLE: Duration = Duration::from_secs(1);
+const CONFIG_SETTLE: Duration = Duration::from_millis(500);
+/// Longest a folder that keeps changing can postpone its scan.
+const MAX_WAIT: Duration = Duration::from_secs(30);
+/// Shortest time between two rescans of the same folder after dropped events.
+const RESCAN_COOLDOWN: Duration = Duration::from_secs(30);
+/// How long a folder that was just scanned ignores repeated "created" reports.
+const RECENT_CREATED_TTL: Duration = Duration::from_secs(10);
+const RECENT_MAX: usize = 10_000;
+/// Waiting jobs per lane before they are merged into coarser ones.
+const LANE_CAP: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A folder that was moved, copied or extracted into a watched folder.
+    Arrival,
+    /// The config changed.
+    #[allow(dead_code)] // Requested once the watcher applies config changes itself.
+    Config,
+    /// FSEvents dropped events.
+    Rescan,
+    /// The watcher started.
+    Startup,
+}
+
+impl Kind {
+    fn lane(self) -> usize {
+        match self {
+            Kind::Arrival => FAST,
+            _ => SLOW,
+        }
+    }
+
+    /// Lower runs first within a lane.
+    fn priority(self) -> u8 {
+        match self {
+            Kind::Arrival | Kind::Config => 0,
+            Kind::Rescan => 1,
+            Kind::Startup => 2,
+        }
+    }
+
+    fn settle(self) -> Duration {
+        match self {
+            Kind::Arrival => ARRIVAL_SETTLE,
+            Kind::Config => CONFIG_SETTLE,
+            Kind::Rescan => RESCAN_SETTLE,
+            Kind::Startup => STARTUP_DELAY,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Arrival => "new folder",
+            Kind::Config => "config change",
+            Kind::Rescan => "dropped events",
+            Kind::Startup => "startup",
+        }
+    }
+}
+
+const FAST: usize = 0;
+const SLOW: usize = 1;
+
+struct Pending {
+    job: ScanJob,
+    kind: Kind,
+    ready_at: Instant,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct Lane {
+    pending: Vec<Pending>,
+    running: Option<(PathBuf, Kind)>,
+}
+
+#[derive(Default)]
+struct State {
+    lanes: [Lane; 2],
+    /// Folders rescanned after dropped events, and when.
+    recent_rescans: HashMap<PathBuf, Instant>,
+    /// Folders scanned as arrivals: (path, inode, rules generation) → when.
+    recent_created: HashMap<(PathBuf, u64, u64), Instant>,
+}
+
+struct Inner {
+    state: Mutex<State>,
+    wake: [Condvar; 2],
+    rules: Arc<RulesCell>,
+    /// Jobs waiting or running in the fast lane, read without the lock.
+    fast_busy: AtomicUsize,
+    on_startup_done: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Handle to the scan queue. Cheap to clone.
+#[derive(Clone)]
+pub struct ScanQueue {
+    inner: Arc<Inner>,
+}
+
+impl ScanQueue {
+    /// Create the queue and start its two threads.
+    pub fn start(rules: Arc<RulesCell>) -> ScanQueue {
+        let queue = Self::new(rules);
+        for lane in [FAST, SLOW] {
+            let q = queue.clone();
+            let name = if lane == FAST {
+                "nfd2nfc-scan-fast"
+            } else {
+                "nfd2nfc-scan-slow"
+            };
+            if let Err(e) = std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || q.worker(lane))
+            {
+                error!("Failed to start scan thread: {}", e);
+            }
+        }
+        queue
+    }
+
+    fn new(rules: Arc<RulesCell>) -> ScanQueue {
+        ScanQueue {
+            inner: Arc::new(Inner {
+                state: Mutex::new(State::default()),
+                wake: [Condvar::new(), Condvar::new()],
+                rules,
+                fast_busy: AtomicUsize::new(0),
+                on_startup_done: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn rules(&self) -> &Arc<RulesCell> {
+        &self.inner.rules
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue a job.
+    pub fn request(&self, job: ScanJob, kind: Kind) {
+        let now = Instant::now();
+        let (_, rules) = self.inner.rules.snapshot();
+        let mut state = self.lock();
+        let mut ready_at = now + kind.settle();
+        if kind == Kind::Rescan
+            && let Some(last) = state.recent_rescans.get(job.dir())
+        {
+            ready_at = ready_at.max(*last + RESCAN_COOLDOWN);
+        }
+        let deadline = if kind == Kind::Arrival {
+            now + MAX_WAIT
+        } else {
+            ready_at
+        };
+        insert(
+            &mut state,
+            &rules,
+            Pending {
+                job,
+                kind,
+                ready_at,
+                deadline,
+            },
+        );
+        self.after_change(&mut state, &rules);
+    }
+
+    /// Queue a scan of a folder that appeared. A folder reported again as created
+    /// right after its scan is not scanned twice.
+    pub fn request_arrival(&self, dir: PathBuf, created_only: bool) {
+        if created_only {
+            let generation = self.inner.rules.generation();
+            let key = std::fs::symlink_metadata(&dir)
+                .ok()
+                .map(|m| (dir.clone(), m.ino(), generation));
+            let state = self.lock();
+            if let Some(key) = key
+                && state
+                    .recent_created
+                    .get(&key)
+                    .is_some_and(|t| t.elapsed() < RECENT_CREATED_TTL)
+            {
+                return;
+            }
+        }
+        self.request(ScanJob::Tree(dir), Kind::Arrival);
+    }
+
+    /// Call `f` once when all startup jobs are done.
+    pub fn on_startup_done(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .inner
+            .on_startup_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
+    fn after_change(&self, state: &mut State, rules: &ScanRules) {
+        for lane in [FAST, SLOW] {
+            if state.lanes[lane].pending.len() > LANE_CAP {
+                compact(state, lane, rules);
+            }
+        }
+        let fast = &state.lanes[FAST];
+        self.inner.fast_busy.store(
+            fast.pending.len() + usize::from(fast.running.is_some()),
+            Ordering::Release,
+        );
+        for w in &self.inner.wake {
+            w.notify_one();
+        }
+    }
+
+    fn worker(&self, lane: usize) {
+        set_thread_policies(lane);
+        loop {
+            let (job, kind) = self.next_job(lane);
+            let dir = job.dir().to_path_buf();
+            let ctl = Control {
+                queue: self,
+                lane,
+                kind,
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan::run(job, &self.inner.rules, ScanOptions::default(), &ctl)
+            }));
+            self.finish(lane, kind, &dir, outcome);
+        }
+    }
+
+    /// Wait for the next ready job in `lane` and mark it running.
+    fn next_job(&self, lane: usize) -> (ScanJob, Kind) {
+        let mut state = self.lock();
+        loop {
+            let now = Instant::now();
+            let lane_state = &mut state.lanes[lane];
+            let pick = lane_state
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.ready_at <= now)
+                .min_by_key(|(_, p)| (p.kind.priority(), p.ready_at))
+                .map(|(i, _)| i);
+            if let Some(i) = pick {
+                let p = lane_state.pending.swap_remove(i);
+                lane_state.running = Some((p.job.dir().to_path_buf(), p.kind));
+                return (p.job, p.kind);
+            }
+            let wait = lane_state
+                .pending
+                .iter()
+                .map(|p| p.ready_at.saturating_duration_since(now))
+                .min()
+                .unwrap_or(Duration::from_secs(3600));
+            state = self.inner.wake[lane]
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn finish(
+        &self,
+        lane: usize,
+        kind: Kind,
+        dir: &Path,
+        outcome: std::thread::Result<scan::RunResult>,
+    ) {
+        let (generation, rules) = self.inner.rules.snapshot();
+        let mut state = self.lock();
+        state.lanes[lane].running = None;
+        let now = Instant::now();
+        let mut startup_done = false;
+        match outcome {
+            Ok(result) => {
+                let finished = result.resume.is_none();
+                if finished {
+                    log_result(kind, dir, &result.stats);
+                }
+                for job in result.follow_ups {
+                    insert(&mut state, &rules, pending_now(job, kind, now));
+                }
+                if let Some(rest) = result.resume {
+                    insert(
+                        &mut state,
+                        &rules,
+                        pending_now(ScanJob::Resume(rest), kind, now),
+                    );
+                }
+                if finished {
+                    match kind {
+                        Kind::Rescan => {
+                            remember(&mut state.recent_rescans, dir.to_path_buf(), now);
+                        }
+                        Kind::Arrival => {
+                            if let Ok(meta) = std::fs::symlink_metadata(dir) {
+                                remember(
+                                    &mut state.recent_created,
+                                    (dir.to_path_buf(), meta.ino(), generation),
+                                    now,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => {
+                error!("Scan of {} failed unexpectedly", abbreviate_home_path(dir));
+                // Folders the slow lane skipped for this job must not be lost.
+                if lane == FAST
+                    && let Some(root) = rules.governing(dir).map(|e| e.canonical.clone())
+                {
+                    insert(
+                        &mut state,
+                        &rules,
+                        pending_now(ScanJob::Tree(root), Kind::Rescan, now),
+                    );
+                }
+            }
+        }
+        if kind == Kind::Startup {
+            let slow = &state.lanes[SLOW];
+            startup_done =
+                slow.running.is_none() && !slow.pending.iter().any(|p| p.kind == Kind::Startup);
+        }
+        self.after_change(&mut state, &rules);
+        drop(state);
+        if startup_done {
+            let f = self
+                .inner
+                .on_startup_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(f) = f {
+                f();
+            }
+        }
+    }
+
+    /// Whether a fast-lane job (waiting or running) covers `dir`.
+    fn claimed_by_fast_lane(&self, dir: &Path) -> bool {
+        if self.inner.fast_busy.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let (_, rules) = self.inner.rules.snapshot();
+        let state = self.lock();
+        let fast = &state.lanes[FAST];
+        let dirs: HashSet<&Path> = fast
+            .pending
+            .iter()
+            .filter(|p| p.job.is_tree())
+            .map(|p| p.job.dir())
+            .chain(fast.running.iter().map(|(d, _)| d.as_path()))
+            .collect();
+        dir.ancestors()
+            .any(|a| dirs.contains(a) && same_governing(&rules, a, dir))
+    }
+
+    /// Whether the slow lane has more urgent work ready than `kind`.
+    fn urgent_waiting(&self, kind: Kind) -> bool {
+        let now = Instant::now();
+        let state = self.lock();
+        state.lanes[SLOW]
+            .pending
+            .iter()
+            .any(|p| p.kind.priority() < kind.priority() && p.ready_at <= now)
+    }
+}
+
+fn pending_now(job: ScanJob, kind: Kind, now: Instant) -> Pending {
+    Pending {
+        job,
+        kind,
+        ready_at: now,
+        deadline: now,
+    }
+}
+
+fn remember<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Instant>, key: K, now: Instant) {
+    if map.len() >= RECENT_MAX {
+        let keep = RESCAN_COOLDOWN.max(RECENT_CREATED_TTL);
+        map.retain(|_, t| now.duration_since(*t) < keep);
+        if map.len() >= RECENT_MAX {
+            map.clear();
+        }
+    }
+    map.insert(key, now);
+}
+
+struct Control<'a> {
+    queue: &'a ScanQueue,
+    lane: usize,
+    kind: Kind,
+}
+
+impl WalkControl for Control<'_> {
+    fn claimed(&self, dir: &Path) -> bool {
+        self.lane == SLOW && self.queue.claimed_by_fast_lane(dir)
+    }
+
+    fn should_yield(&self) -> bool {
+        self.lane == SLOW && self.queue.urgent_waiting(self.kind)
+    }
+}
+
+fn same_governing(rules: &ScanRules, a: &Path, b: &Path) -> bool {
+    let ga = rules.governing(a).map(|e| &e.canonical);
+    let gb = rules.governing(b).map(|e| &e.canonical);
+    ga.is_some() && ga == gb
+}
+
+/// Folder whose items a job deals with.
+fn scope(job: &ScanJob) -> Option<&Path> {
+    match job {
+        ScanJob::Name(p) => p.parent(),
+        other => Some(other.dir()),
+    }
+}
+
+/// Whether running `a` also does everything `b` would do.
+fn covers(a: &ScanJob, b: &ScanJob, rules: &ScanRules) -> bool {
+    match (a, b) {
+        // A partly done walk is never merged.
+        (ScanJob::Resume(_), _) | (_, ScanJob::Resume(_)) => false,
+        (ScanJob::Name(p), ScanJob::Name(q)) => p == q,
+        (ScanJob::Name(_), _) => false,
+        (ScanJob::Children(d), ScanJob::Children(e)) => d == e,
+        (ScanJob::Children(d), ScanJob::Name(q)) => q.parent() == Some(d.as_path()),
+        (ScanJob::Children(_), ScanJob::Tree(_)) => false,
+        (ScanJob::Tree(d), _) => {
+            let Some(s) = scope(b) else { return false };
+            s.starts_with(d) && same_governing(rules, d, s)
+        }
+    }
+}
+
+/// Add a job to its lane, merging it with the waiting ones.
+fn insert(state: &mut State, rules: &ScanRules, new: Pending) {
+    let lane = &mut state.lanes[new.kind.lane()];
+    if let Some(p) = lane
+        .pending
+        .iter_mut()
+        .find(|p| covers(&p.job, &new.job, rules))
+    {
+        p.ready_at = p.ready_at.max(new.ready_at).min(p.deadline.max(p.ready_at));
+        if new.kind.priority() < p.kind.priority() {
+            p.kind = new.kind;
+        }
+        return;
+    }
+    let mut merged = new;
+    lane.pending.retain(|p| {
+        if covers(&merged.job, &p.job, rules) {
+            merged.deadline = merged.deadline.min(p.deadline);
+            false
+        } else {
+            true
+        }
+    });
+    lane.pending.push(merged);
+}
+
+/// Too many waiting jobs: merge them into their parent folders under the same rule,
+/// or, when that is not possible, into their watch folders in the slow lane.
+fn compact(state: &mut State, lane: usize, rules: &ScanRules) {
+    let jobs = std::mem::take(&mut state.lanes[lane].pending);
+    let before = jobs.len();
+    let mut to_root = Vec::new();
+    for p in jobs {
+        // A parent under the same rule, but never the watch folder itself: whole
+        // watch folders are scanned in the slow lane.
+        let coarser = scope(&p.job).and_then(|s| {
+            let parent = s.parent()?;
+            let root = &rules.governing(s)?.canonical;
+            (parent != root.as_path() && same_governing(rules, parent, s))
+                .then(|| ScanJob::Tree(parent.to_path_buf()))
+        });
+        match coarser {
+            Some(job) if state.lanes[lane].pending.len() < LANE_CAP / 2 => {
+                insert(state, rules, Pending { job, ..p });
+            }
+            _ => to_root.push(p),
+        }
+    }
+    for p in to_root {
+        let root = scope(&p.job)
+            .and_then(|s| rules.governing(s))
+            .map(|e| e.canonical.clone());
+        if let Some(root) = root {
+            insert(
+                state,
+                rules,
+                Pending {
+                    job: ScanJob::Tree(root),
+                    kind: Kind::Rescan,
+                    ..p
+                },
+            );
+        }
+    }
+    warn!(
+        "Too many folders to scan at once ({}); merged them into larger scans.",
+        before
+    );
+}
+
+fn log_result(kind: Kind, dir: &Path, stats: &ScanStats) {
+    let where_ = abbreviate_home_path(dir);
+    let summary = format!(
+        "{} folders, {} items, {} converted in {:.1}s",
+        stats.dirs,
+        stats.entries,
+        stats.converted,
+        stats.elapsed.as_secs_f64()
+    );
+    if kind == Kind::Startup && stats.dirs > 0 {
+        info!("Startup scan of {}: {}", where_, summary);
+    } else if stats.converted > 0 {
+        info!("Scanned {} ({}): {}", where_, kind.label(), summary);
+    } else {
+        debug!("Scanned {} ({}): {}", where_, kind.label(), summary);
+    }
+    if stats.skipped_dataless > 0 {
+        debug!(
+            "Skipped {} folders in {} that are not downloaded yet",
+            stats.skipped_dataless, where_
+        );
+    }
+    if let Some((path, err)) = &stats.first_error {
+        let hint = if stats.permission_errors > 0 {
+            " Grant Full Disk Access to nfd2nfc-watcher if folders are not readable."
+        } else {
+            ""
+        };
+        warn!(
+            "Scan of {}: {} error(s), first: {} — {}.{}",
+            where_,
+            stats.errors,
+            abbreviate_home_path(path),
+            err,
+            hint
+        );
+    }
+}
+
+// === Thread and process I/O policies ===
+
+const IOPOL_TYPE_VFS_ATIME_UPDATES: libc::c_int = 2;
+const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
+const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+const IOPOL_SCOPE_THREAD: libc::c_int = 1;
+const IOPOL_ATIME_UPDATES_OFF: libc::c_int = 1;
+const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: libc::c_int = 1;
+
+unsafe extern "C" {
+    fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+}
+
+/// Never download cloud placeholders (iCloud etc.) as a side effect of looking at them.
+pub fn set_process_io_policy() {
+    // SAFETY: plain system call with constant arguments.
+    let ret = unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_PROCESS,
+            IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+        )
+    };
+    if ret != 0 {
+        debug!(
+            "setiopolicy_np (dataless) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Lower the current thread's priority for scanning (`background` for the slow lane).
+pub fn set_scan_thread_policies(background: bool) {
+    let qos = if background {
+        libc::qos_class_t::QOS_CLASS_BACKGROUND
+    } else {
+        libc::qos_class_t::QOS_CLASS_UTILITY
+    };
+    // SAFETY: plain system calls on the current thread with constant arguments.
+    unsafe {
+        if libc::pthread_set_qos_class_self_np(qos, 0) != 0 {
+            debug!("pthread_set_qos_class_self_np failed");
+        }
+        if setiopolicy_np(
+            IOPOL_TYPE_VFS_ATIME_UPDATES,
+            IOPOL_SCOPE_THREAD,
+            IOPOL_ATIME_UPDATES_OFF,
+        ) != 0
+        {
+            debug!(
+                "setiopolicy_np (atime) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+fn set_thread_policies(lane: usize) {
+    set_scan_thread_policies(lane == SLOW);
+}
+
+/// Jobs that rescan after FSEvents reported dropped events at `path`
+/// (`None` when our own channel overflowed and the path is unknown).
+pub fn rescan_jobs(path: Option<&Path>, rules: &ScanRules) -> Vec<ScanJob> {
+    let Some(path) = path else {
+        return rules.startup_jobs();
+    };
+    let dir = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    // Every watched folder at or below the reported one (e.g. `/` or a parent).
+    let mut jobs: Vec<ScanJob> = rules
+        .startup_jobs()
+        .into_iter()
+        .filter(|j| j.dir().starts_with(dir))
+        .collect();
+    match rules.governing(dir) {
+        Some(e) if e.action == PathAction::Watch => jobs.push(ScanJob::Tree(dir.to_path_buf())),
+        Some(e) if e.action == PathAction::WatchTopLevel => {
+            jobs.push(ScanJob::Children(dir.to_path_buf()))
+        }
+        _ => {}
+    }
+    jobs.push(ScanJob::Name(dir.to_path_buf()));
+    jobs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfd2nfc_core::config::ActiveEntry;
+    use nfd2nfc_core::protect::ProtectRules;
+
+    fn rules(entries: &[(&str, PathAction)]) -> ScanRules {
+        ScanRules::from_parts(
+            entries
+                .iter()
+                .map(|(p, a)| ActiveEntry {
+                    canonical: PathBuf::from(p),
+                    action: *a,
+                })
+                .collect(),
+            ProtectRules::empty(),
+        )
+    }
+
+    fn tree(p: &str) -> ScanJob {
+        ScanJob::Tree(PathBuf::from(p))
+    }
+
+    fn queue(r: ScanRules) -> ScanQueue {
+        ScanQueue::new(Arc::new(RulesCell::new(r)))
+    }
+
+    fn pending_dirs(q: &ScanQueue, lane: usize) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = q.lock().lanes[lane]
+            .pending
+            .iter()
+            .map(|p| p.job.dir().to_path_buf())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn covers_needs_the_same_rule() {
+        let r = rules(&[
+            ("/w", PathAction::Watch),
+            ("/w/a/ex", PathAction::Exclude),
+            ("/w/a/ex/w3", PathAction::Watch),
+            ("/w/t", PathAction::WatchTopLevel),
+        ]);
+        assert!(covers(&tree("/w"), &tree("/w/a/b"), &r));
+        assert!(covers(&tree("/w"), &ScanJob::Name("/w/a".into()), &r));
+        // Another entry in between: the outer walk stops there.
+        assert!(!covers(&tree("/w/a"), &tree("/w/a/ex/w3"), &r));
+        assert!(!covers(&tree("/w"), &ScanJob::Children("/w/t".into()), &r));
+        // A tree does not cover its own folder's name.
+        assert!(!covers(&tree("/w/a"), &ScanJob::Name("/w/a".into()), &r));
+    }
+
+    #[test]
+    fn merges_and_absorbs() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request(tree("/w/a/b"), Kind::Arrival);
+        q.request(tree("/w/a/b/c"), Kind::Arrival);
+        assert_eq!(pending_dirs(&q, FAST), vec![PathBuf::from("/w/a/b")]);
+        q.request(tree("/w/a"), Kind::Arrival);
+        assert_eq!(pending_dirs(&q, FAST), vec![PathBuf::from("/w/a")]);
+        // Lanes are separate.
+        q.request(tree("/w/a/x"), Kind::Startup);
+        assert_eq!(pending_dirs(&q, SLOW), vec![PathBuf::from("/w/a/x")]);
+    }
+
+    #[test]
+    fn claimed_matches_covers() {
+        // Scenario from review: a fast job on /w/a must not hide a nested watch entry.
+        let q = queue(rules(&[
+            ("/w", PathAction::Watch),
+            ("/w/a/ex", PathAction::Exclude),
+            ("/w/a/ex/w3", PathAction::Watch),
+        ]));
+        q.request(tree("/w/a"), Kind::Arrival);
+        assert!(q.claimed_by_fast_lane(Path::new("/w/a/b")));
+        assert!(!q.claimed_by_fast_lane(Path::new("/w/a/ex/w3")));
+        assert!(!q.claimed_by_fast_lane(Path::new("/w/other")));
+    }
+
+    #[test]
+    fn overflow_merges_into_parents_then_roots() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        for i in 0..(LANE_CAP + 1) {
+            q.request(tree(&format!("/w/p/{i}")), Kind::Arrival);
+        }
+        // All siblings merge into their parent.
+        assert_eq!(pending_dirs(&q, FAST), vec![PathBuf::from("/w/p")]);
+
+        // Direct children of the root cannot merge into a parent under the same rule
+        // except the root itself.
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        for i in 0..(LANE_CAP + 1) {
+            q.request(tree(&format!("/w/{i}")), Kind::Arrival);
+        }
+        assert!(pending_dirs(&q, FAST).is_empty());
+        assert_eq!(pending_dirs(&q, SLOW), vec![PathBuf::from("/w")]);
+    }
+
+    #[test]
+    fn more_urgent_work_makes_startup_yield() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        assert!(!q.urgent_waiting(Kind::Startup));
+        {
+            let mut s = q.lock();
+            let now = Instant::now();
+            s.lanes[SLOW]
+                .pending
+                .push(pending_now(tree("/w/x"), Kind::Config, now));
+        }
+        assert!(q.urgent_waiting(Kind::Startup));
+        assert!(!q.urgent_waiting(Kind::Config));
+    }
+
+    #[test]
+    fn rescan_targets() {
+        let r = rules(&[
+            ("/w", PathAction::Watch),
+            ("/w/d", PathAction::Watch),
+            ("/t", PathAction::WatchTopLevel),
+        ]);
+        let dirs = |p: Option<&str>| {
+            let mut v: Vec<String> = rescan_jobs(p.map(Path::new), &r)
+                .iter()
+                .map(|j| format!("{:?}", j))
+                .collect();
+            v.sort();
+            v
+        };
+        // `/` covers every watched folder.
+        let root = dirs(Some("/"));
+        assert!(root.iter().any(|j| j.contains("\"/w\"")));
+        assert!(root.iter().any(|j| j.contains("\"/t\"")));
+        // A missing path is replaced by its folder: here the top-level entry itself.
+        let t = dirs(Some("/t/x"));
+        assert!(t.iter().any(|j| j == "Children(\"/t\")"), "{t:?}");
+        // Overflow: everything.
+        assert_eq!(dirs(None).len(), 3);
+    }
+}

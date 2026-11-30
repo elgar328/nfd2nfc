@@ -218,7 +218,8 @@ pub struct RunResult {
     /// stops at their folders), and folders inside a top-level entry where an outer
     /// watch applies again.
     pub follow_ups: Vec<ScanJob>,
-    /// Set when the walk stopped early to make way for other work.
+    /// Set when the walk stopped early to make way for other work. Its stats are
+    /// reported by the run that finishes the walk.
     pub resume: Option<Box<WalkState>>,
 }
 
@@ -345,12 +346,12 @@ fn walk(
 
     while let Some(mut frame) = state.stack.pop() {
         if ctl.should_yield() {
+            // Stats stay in the state and are reported when the walk finishes.
             state.stack.push(frame);
             state.stats.elapsed += started.elapsed();
             let follow_ups = std::mem::take(&mut state.follow_ups);
-            let stats = std::mem::take(&mut state.stats);
             return RunResult {
-                stats,
+                stats: ScanStats::default(),
                 follow_ups,
                 resume: Some(Box::new(state)),
             };
