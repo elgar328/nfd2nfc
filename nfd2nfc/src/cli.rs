@@ -10,7 +10,9 @@ use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
 use nfd2nfc_core::constants::{CONFIG_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules, validate_pattern};
-use nfd2nfc_core::utils::{abbreviate_home_path, current_config_hash, expand_tilde};
+use nfd2nfc_core::utils::{
+    CONFIG_HASH_INVALID, abbreviate_home_path, current_config_hash, expand_tilde,
+};
 
 use crate::daemon_controller;
 use crate::log_service;
@@ -268,6 +270,8 @@ fn config_applied_status(watcher_running: bool) -> &'static str {
         return "unknown";
     }
     match daemon_controller::read_heartbeat_info() {
+        // An unreadable file hashes like an invalid one, but the watcher did not apply it.
+        Some(info) if info.config_hash == CONFIG_HASH_INVALID => "no",
         Some(info) if info.config_hash == current_config_hash(&CONFIG_PATH) => "yes",
         Some(_) => "no",
         None => "unknown",
@@ -508,7 +512,19 @@ fn entry_label(config: &Config, index: usize) -> String {
 fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::error::Error>> {
     use nfd2nfc_core::config::{Decision, explain, resolve_check_path};
 
-    let config = load_config_for_read();
+    // With a broken file the watcher keeps an earlier config, which is not known here.
+    let config = match config::load_config() {
+        (config, None) => config,
+        (_, Some(e)) => {
+            return Err(format!(
+                "{} ({}). Fix {} first.",
+                e.user_message(),
+                e,
+                abbreviate_home_path(&CONFIG_PATH)
+            )
+            .into());
+        }
+    };
     let mut results = Vec::new();
     for raw in paths {
         let path = resolve_check_path(raw);
@@ -588,6 +604,12 @@ fn load_config_for_read() -> Config {
 fn load_config_for_edit() -> Result<Config, Box<dyn std::error::Error>> {
     match config::load_config() {
         (config, None) => Ok(config),
+        (_, Some(e @ config::ConfigError::TooNew(_))) => Err(format!(
+            "{} ({}). Upgrade nfd2nfc to change it.",
+            e.user_message(),
+            e
+        )
+        .into()),
         (_, Some(e)) => Err(format!(
             "{} ({}). Fix {} before changing it.",
             e.user_message(),

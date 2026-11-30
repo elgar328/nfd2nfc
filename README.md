@@ -71,7 +71,7 @@ Matching ignores letter case and Unicode normalization. Patterns only apply insi
 
 `exclude` only limits what the watcher monitors, while protect patterns also apply to manual conversion. An exclude path keeps applying while its folder does not exist, so a folder created there later is left alone too.
 
-Changes apply right away, whether they are made in the TUI, with the CLI, or by editing the config file. When a change starts covering new places, those are scanned. If the file cannot be read, the watcher keeps the previous config. Run `nfd2nfc config check <path>` to see what the watcher does with a path and which rule decides it.
+Changes apply right away, whether they are made in the TUI, with the CLI, or by editing the config file. When a change starts covering new places, those are scanned. If the file cannot be read, the watcher keeps the previous config. Run `nfd2nfc config check <path>` to see what the watcher does with a path and which rule decides it (it fails while the config file cannot be read).
 
 The config file is `~/.config/nfd2nfc/config.toml`:
 

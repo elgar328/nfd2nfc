@@ -513,7 +513,8 @@ pub fn resolve_check_path(raw: &str) -> PathBuf {
     };
     match (absolute.parent(), absolute.file_name()) {
         (Some(parent), Some(name)) => protect::resolve_path(parent).0.join(name),
-        _ => absolute,
+        // Ends in `..` (or is `/`): the folder it leads to.
+        _ => protect::resolve_path(&absolute).0,
     }
 }
 
@@ -577,24 +578,54 @@ fn sibling_backup(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// `<file><suffix>`, or `<file><suffix>.1`, `.2`, … if that name is taken.
-fn free_backup_path(path: &Path, suffix: &str) -> PathBuf {
-    let taken = |p: &Path| fs::symlink_metadata(p).is_ok();
-    let first = sibling_backup(path, suffix);
-    if !taken(&first) {
-        return first;
+/// Write `bytes` to a new `<file><suffix>`, or `<file><suffix>.1`, `.2`, … if that
+/// name is taken. Names are claimed with `create_new`, so nothing is overwritten.
+fn create_backup(
+    path: &Path,
+    suffix: &str,
+    bytes: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> std::io::Result<PathBuf> {
+    for i in 0u32.. {
+        let backup = if i == 0 {
+            sibling_backup(path, suffix)
+        } else {
+            sibling_backup(path, &format!("{suffix}.{i}"))
+        };
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            file.write_all(bytes)?;
+            if let Some(p) = &permissions {
+                file.set_permissions(p.clone())?;
+            }
+            file.sync_all()
+        })();
+        return match result {
+            Ok(()) => Ok(backup),
+            Err(e) => {
+                let _ = fs::remove_file(&backup);
+                Err(e)
+            }
+        };
     }
-    (1u32..)
-        .map(|i| sibling_backup(path, &format!("{suffix}.{i}")))
-        .find(|p| !taken(p))
-        .expect("an unused backup name exists")
+    unreachable!("an unused backup name exists")
 }
 
-/// Copy `path` aside as `<file>.v<version>.bak` before it is rewritten.
-fn backup_version(path: &Path, version: u32) -> Result<PathBuf, ConfigError> {
-    let backup = free_backup_path(path, &format!(".v{version}.bak"));
-    fs::copy(path, &backup)?;
-    Ok(backup)
+/// Read the file at `path`, or `None` if there is none.
+fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Create a new, uniquely named temporary file in `dir`.
@@ -616,17 +647,29 @@ fn create_temp_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, fs::Fil
 }
 
 /// Replace the file at `path` with `text` so that readers never see a partial file.
+/// With `backup` (`(suffix, old contents)`), the old contents are saved next to
+/// `path` once the new file is ready, right before it replaces the old one; returns
+/// the backup's path. Nothing is left behind when it fails.
 ///
 /// A symlink is kept: its target is replaced instead. The target's permissions are
-/// kept. Hard links to the file are not (the file gets a new inode).
-fn write_atomic(path: &Path, text: &str) -> Result<(), ConfigError> {
+/// kept, and a read-only file is refused. Hard links to the file are not kept (the
+/// file gets a new inode).
+fn write_atomic(
+    path: &Path,
+    text: &str,
+    backup: Option<(&str, &[u8])>,
+) -> Result<Option<PathBuf>, ConfigError> {
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
             Ok(target) => target,
             // Dangling link: let the plain write create the target through it.
             Err(_) => {
+                let saved = match backup {
+                    Some((suffix, bytes)) => Some(create_backup(path, suffix, bytes, None)?),
+                    None => None,
+                };
                 fs::write(path, text)?;
-                return Ok(());
+                return Ok(saved);
             }
         },
         _ => path.to_path_buf(),
@@ -641,20 +684,34 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), ConfigError> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".to_string());
     let permissions = fs::metadata(&target).ok().map(|m| m.permissions());
+    if permissions.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is read-only", target.display()),
+        )));
+    }
 
     let (tmp, mut file) = create_temp_file(&dir, &name)?;
+    let mut saved = None;
     let result = (|| {
         file.write_all(text.as_bytes())?;
-        if let Some(p) = permissions {
-            file.set_permissions(p)?;
+        if let Some(p) = &permissions {
+            file.set_permissions(p.clone())?;
         }
         file.sync_all()?;
+        if let Some((suffix, bytes)) = backup {
+            saved = Some(create_backup(path, suffix, bytes, permissions.clone())?);
+        }
         fs::rename(&tmp, &target)
     })();
-    if result.is_err() {
+    if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
+        if let Some(b) = &saved {
+            let _ = fs::remove_file(b);
+        }
+        return Err(ConfigError::Io(e));
     }
-    result.map_err(ConfigError::Io)
+    Ok(saved)
 }
 
 /// A config file rewritten from an older version.
@@ -684,9 +741,13 @@ pub fn migrate_config_at(path: &Path) -> Result<Option<Migration>, ConfigError> 
         return Ok(None);
     }
     let config = config_from_file(file);
-    let backup = backup_version(path, from)?;
-    write_atomic(path, &config.to_toml_string())?;
-    Ok(Some(Migration { from, backup }))
+    let suffix = format!(".v{from}.bak");
+    let backup = write_atomic(
+        path,
+        &config.to_toml_string(),
+        Some((&suffix, content.as_bytes())),
+    )?;
+    Ok(backup.map(|backup| Migration { from, backup }))
 }
 
 /// Quote a string as a TOML basic string.
@@ -844,19 +905,22 @@ impl Config {
     /// overwritten, one from an older version is backed up as `<file>.v<N>.bak`, and
     /// one that cannot be parsed is backed up as `<file>.invalid.bak`.
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Ok(existing) = fs::read_to_string(path) {
-            match versions::parse(&existing) {
+        const INVALID: &str = ".invalid.bak";
+        // A file that cannot be read is never replaced: its contents are unknown.
+        let existing = read_existing(path)?;
+        let suffix = match existing.as_deref().map(std::str::from_utf8) {
+            None => None,
+            Some(Ok(text)) => match versions::parse(text) {
                 Err(ConfigError::TooNew(v)) => return Err(ConfigError::TooNew(v)),
-                Ok((_, from)) if from < CURRENT_VERSION => {
-                    backup_version(path, from)?;
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    fs::copy(path, free_backup_path(path, ".invalid.bak"))?;
-                }
-            }
-        }
-        write_atomic(path, &self.to_toml_string())
+                Ok((_, from)) if from < CURRENT_VERSION => Some(format!(".v{from}.bak")),
+                Ok(_) => None,
+                Err(_) => Some(INVALID.to_string()),
+            },
+            Some(Err(_)) => Some(INVALID.to_string()),
+        };
+        let backup = suffix.as_deref().zip(existing.as_deref());
+        write_atomic(path, &self.to_toml_string(), backup)?;
+        Ok(())
     }
 }
 
@@ -1237,6 +1301,11 @@ mod tests {
             resolve_check_path(&temp.path().join("missing/x").to_string_lossy()),
             root.join("missing/x")
         );
+        // `..` at the end means the folder it leads to.
+        assert_eq!(
+            resolve_check_path(&temp.path().join("target/..").to_string_lossy()),
+            root
+        );
     }
 
     #[test]
@@ -1513,6 +1582,95 @@ action = "exclude"
         let backup = temp.path().join("config.toml.invalid.bak");
         assert_eq!(fs::read_to_string(backup).unwrap(), "this is not toml [[");
         assert!(parse_config_text(&fs::read_to_string(&path).unwrap()).is_ok());
+    }
+
+    fn is_root() -> bool {
+        // SAFETY: plain system call.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn save_refuses_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        fs::write(&path, "config_version = 99\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(
+            Config::default().save_to_file(&path),
+            Err(ConfigError::Io(_))
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "config_version = 99\n");
+        assert_eq!(file_names(temp.path()), vec!["config.toml"]);
+    }
+
+    #[test]
+    fn save_backs_up_non_utf8_file_as_invalid() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        let junk = b"config_version = 3\n\xff\xfe".to_vec();
+        fs::write(&path, &junk).unwrap();
+        Config::default().save_to_file(&path).unwrap();
+        assert_eq!(
+            fs::read(temp.path().join("config.toml.invalid.bak")).unwrap(),
+            junk
+        );
+        assert!(parse_config_text(&fs::read_to_string(&path).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn save_refuses_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        let legacy =
+            "[[paths]]\npath = \"/nonexistent/a\"\naction = \"watch\"\nmode = \"recursive\"\n";
+        fs::write(&path, legacy).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(Config::default().save_to_file(&path).is_err());
+        assert!(migrate_config_at(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        // Neither left a backup behind.
+        assert_eq!(file_names(temp.path()), vec!["config.toml"]);
+    }
+
+    #[test]
+    fn migrate_write_failure_leaves_no_backup() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        if is_root() {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let locked = temp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let real = locked.join("config.toml");
+        let legacy =
+            "[[paths]]\npath = \"/nonexistent/a\"\naction = \"watch\"\nmode = \"recursive\"\n";
+        fs::write(&real, legacy).unwrap();
+        // The file can be written, but no new file can be made next to it.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let link = temp.path().join("config.toml");
+        symlink(&real, &link).unwrap();
+
+        let result = migrate_config_at(&link);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), legacy);
+        assert_eq!(file_names(temp.path()), vec!["config.toml", "locked"]);
+        assert_eq!(file_names(&locked), vec!["config.toml"]);
     }
 
     #[test]
