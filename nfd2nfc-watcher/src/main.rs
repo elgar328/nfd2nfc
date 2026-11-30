@@ -26,11 +26,14 @@ async fn main() {
         std::process::exit(scan_benchmark(args.get(i + 1), background));
     }
 
-    // Looking at a cloud placeholder must never download it.
-    scanner::set_process_io_policy();
+    // Identify this build before anything else (the binary may be replaced later).
+    resume::init_build_id();
 
     let verbose = 3;
     init_logger(LogBackend::OSLog, verbose);
+
+    // Looking at a cloud placeholder must never download it.
+    scanner::set_process_io_policy();
 
     // Force HOME_DIR initialization via lazy singleton.
     // If HOME is not set, exit normally (code 0) to prevent auto-restart.

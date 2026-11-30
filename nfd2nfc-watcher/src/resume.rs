@@ -7,7 +7,7 @@
 //!
 //! - Saved only when the stop was clean, everything was handled, and nothing went
 //!   wrong during the run (see `watcher.rs`).
-//! - Used only when the version, the config text, the applied rules and the volume
+//! - Used only when the build, the config text, the applied rules and the volume
 //!   are all unchanged, the last full scan is recent, and every watched folder is on
 //!   the internal data volume (changes made to other volumes on other computers are
 //!   not in this Mac's history).
@@ -18,6 +18,7 @@ use nfd2nfc_core::constants::HEARTBEAT_PATH;
 use nfd2nfc_core::utils::{CONFIG_HASH_INVALID, CONFIG_HASH_NONE};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// A full startup scan is done at least this often, whatever the history says.
@@ -32,8 +33,36 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Volume holding the user's data on macOS 10.15 and later.
 const DATA_VOLUME: &str = "/System/Volumes/Data";
 
+/// This build of the watcher: the version, and the size and modification time of
+/// the executable (a development build keeps its version across rebuilds, and a
+/// rebuilt watcher may convert differently). Taken once when the process starts, so
+/// a stopping old process never records the id of a binary rebuilt meanwhile.
+static BUILD_ID: OnceLock<Option<String>> = OnceLock::new();
+
+/// Determine the build id. Call when the process starts.
+pub fn init_build_id() {
+    BUILD_ID.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let meta = std::fs::metadata(exe).ok()?;
+        Some(format!(
+            "{}+{}.{:09}.{}",
+            env!("CARGO_PKG_VERSION"),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.len()
+        ))
+    });
+}
+
+/// The build id, or `None` if it could not be determined (then no state is saved
+/// or used).
+pub fn build_id() -> Option<&'static str> {
+    BUILD_ID.get().and_then(|id| id.as_deref())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeState {
+    /// Build id of the watcher that saved it (see `BUILD_ID`).
     pub version: String,
     pub config_hash: String,
     pub rules_fingerprint: String,
@@ -107,6 +136,13 @@ pub fn take() -> Option<ResumeState> {
     let path = state_path();
     let text = std::fs::read_to_string(&path).ok()?;
     std::fs::remove_file(&path).ok()?;
+    // Make the removal durable, so a crash cannot bring the state back for a second
+    // use (best effort).
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
     ResumeState::parse(&text)
 }
 
@@ -137,7 +173,8 @@ pub fn unix_now() -> u64 {
 
 /// What the watcher sees at startup, to compare with the saved state.
 pub struct Now<'a> {
-    pub version: &'a str,
+    /// Build id of this process (see `BUILD_ID`).
+    pub version: Option<&'a str>,
     pub config_hash: &'a str,
     pub fingerprint: &'a str,
     pub unix_time: u64,
@@ -151,8 +188,11 @@ pub struct Now<'a> {
 /// replay from, or why not.
 pub fn plan_resume(state: Option<&ResumeState>, now: &Now) -> Result<u64, &'static str> {
     let s = state.ok_or("no state saved by a clean stop")?;
-    if s.version != now.version {
-        return Err("the watcher version changed");
+    let build = now
+        .version
+        .ok_or("the watcher build cannot be identified")?;
+    if s.version != build {
+        return Err("the watcher build changed");
     }
     if now.config_hash == CONFIG_HASH_INVALID || now.config_hash == CONFIG_HASH_NONE {
         return Err("there is no valid config");
@@ -205,7 +245,7 @@ mod tests {
 
     fn now() -> Now<'static> {
         Now {
-            version: "3.0.0",
+            version: Some("3.0.0"),
             config_hash: "abc",
             fingerprint: "fp",
             unix_time: 1_000_100,
@@ -242,6 +282,8 @@ mod tests {
             plan_resume(Some(&s), &n).is_err()
         };
         assert!(fails(&|s, _| s.version = "2.9".into()));
+        assert!(fails(&|s, _| s.version = "3.0.0+1.000000002.3".into()));
+        assert!(fails(&|_, n| n.version = None));
         assert!(fails(&|_, n| n.config_hash = CONFIG_HASH_INVALID));
         assert!(fails(&|_, n| n.config_hash = CONFIG_HASH_NONE));
         assert!(fails(&|s, _| s.config_hash = "other".into()));

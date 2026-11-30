@@ -843,7 +843,7 @@ fn resume_state(
     }
     let (_, uuid) = resume::data_volume()?;
     Some(ResumeState {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: resume::build_id()?.to_string(),
         config_hash: active.applied_hash.clone(),
         rules_fingerprint: rules_fingerprint(&active.root_inodes, &active.protect),
         uuid,
@@ -866,6 +866,8 @@ async fn save_on_stop(
         || !active.coverage_ok
         || active.dirty.load(Ordering::Acquire)
         || h.queue.dirty()
+        || resume::build_id().is_none()
+        || resume::data_volume().is_none()
     {
         resume::discard();
         return;
@@ -934,7 +936,7 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         })
         .collect();
     let now = resume::Now {
-        version: env!("CARGO_PKG_VERSION"),
+        version: resume::build_id(),
         config_hash: &loaded.hash,
         fingerprint: &fingerprint,
         unix_time: resume::unix_now(),

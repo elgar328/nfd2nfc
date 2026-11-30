@@ -602,10 +602,11 @@ fn create_backup(
             Err(e) => return Err(e),
         };
         let result = (|| {
-            file.write_all(bytes)?;
+            // Permissions first, so the contents are never readable more widely.
             if let Some(p) = &permissions {
                 file.set_permissions(p.clone())?;
             }
+            file.write_all(bytes)?;
             file.sync_all()
         })();
         return match result {
@@ -651,9 +652,9 @@ fn create_temp_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, fs::Fil
 /// `path` once the new file is ready, right before it replaces the old one; returns
 /// the backup's path. Nothing is left behind when it fails.
 ///
-/// A symlink is kept: its target is replaced instead. The target's permissions are
-/// kept, and a read-only file is refused. Hard links to the file are not kept (the
-/// file gets a new inode).
+/// A symlink is kept: its target is replaced (or created) instead. The target's
+/// permissions are kept, and a read-only file is refused. Hard links to the file are
+/// not kept (the file gets a new inode).
 fn write_atomic(
     path: &Path,
     text: &str,
@@ -662,15 +663,8 @@ fn write_atomic(
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
             Ok(target) => target,
-            // Dangling link: let the plain write create the target through it.
-            Err(_) => {
-                let saved = match backup {
-                    Some((suffix, bytes)) => Some(create_backup(path, suffix, bytes, None)?),
-                    None => None,
-                };
-                fs::write(path, text)?;
-                return Ok(saved);
-            }
+            // Dangling link: create the file it points to.
+            Err(_) => link_destination(path)?,
         },
         _ => path.to_path_buf(),
     };
@@ -694,15 +688,21 @@ fn write_atomic(
     let (tmp, mut file) = create_temp_file(&dir, &name)?;
     let mut saved = None;
     let result = (|| {
-        file.write_all(text.as_bytes())?;
+        // Permissions first, so the contents are never readable more widely.
         if let Some(p) = &permissions {
             file.set_permissions(p.clone())?;
         }
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         if let Some((suffix, bytes)) = backup {
             saved = Some(create_backup(path, suffix, bytes, permissions.clone())?);
         }
-        fs::rename(&tmp, &target)
+        fs::rename(&tmp, &target)?;
+        // Make the rename itself durable (best effort).
+        if let Ok(d) = fs::File::open(&dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
@@ -712,6 +712,26 @@ fn write_atomic(
         return Err(ConfigError::Io(e));
     }
     Ok(saved)
+}
+
+/// Where the symlink chain starting at `path` ends (an item that is not a symlink,
+/// or a name that does not exist). Relative links are taken from their own folder.
+fn link_destination(path: &Path) -> std::io::Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let next = fs::read_link(&cur)?;
+                cur = if next.is_absolute() {
+                    next
+                } else {
+                    cur.parent().unwrap_or(Path::new(".")).join(next)
+                };
+            }
+            _ => return Ok(cur),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ELOOP))
 }
 
 /// A config file rewritten from an older version.
@@ -1578,6 +1598,33 @@ action = "exclude"
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn saving_through_a_dangling_symlink_creates_its_target() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().unwrap();
+        fs::create_dir(temp.path().join("dotfiles")).unwrap();
+        let link = temp.path().join("config.toml");
+        symlink("dotfiles/nfd2nfc.toml", &link).unwrap();
+
+        Config::default().save_to_file(&link).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let real = temp.path().join("dotfiles").join("nfd2nfc.toml");
+        assert!(
+            fs::read_to_string(&real)
+                .unwrap()
+                .starts_with("config_version = 3")
+        );
+        assert_eq!(
+            file_names(&temp.path().join("dotfiles")),
+            vec!["nfd2nfc.toml"]
+        );
     }
 
     #[test]
