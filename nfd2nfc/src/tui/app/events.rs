@@ -253,7 +253,9 @@ pub fn process_action(app: &mut App, action: Action) {
         }
         Action::ConfigSaved(label) => {
             app.show_toast(format!("{label} saved"), false);
-            if app.watcher_running {
+            // The watcher applies config changes by itself. Only a watcher from an
+            // older build (no config hash in its heartbeat) needs a restart.
+            if app.watcher_running && daemon_controller::read_heartbeat_info().is_none() {
                 spawn_watcher_op(
                     app,
                     PendingWatcherOperation::Restarting,

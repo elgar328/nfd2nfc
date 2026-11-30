@@ -43,7 +43,6 @@ pub enum Kind {
     /// A folder that was moved, copied or extracted into a watched folder.
     Arrival,
     /// The config changed.
-    #[allow(dead_code)] // Requested once the watcher applies config changes itself.
     Config,
     /// FSEvents dropped events.
     Rescan,

@@ -4,7 +4,7 @@ mod scanner;
 mod watcher;
 use log::{debug, warn};
 use nfd2nfc_core::config;
-use nfd2nfc_core::constants::{HEARTBEAT_PATH, HOME_DIR};
+use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR};
 use nfd2nfc_core::logger::{LogBackend, init_logger};
 use once_cell::sync::Lazy;
 
@@ -35,9 +35,10 @@ async fn main() {
     // If HOME is not set, exit normally (code 0) to prevent auto-restart.
     Lazy::force(&HOME_DIR);
 
-    // Load the configuration file. On error, use empty config (no watch paths).
-    let (config, config_error) = config::load_config();
-    if let Some(e) = &config_error {
+    // Load the configuration file. On error, use empty config (no watch paths);
+    // the file is checked again whenever it changes.
+    let loaded = watcher::load_config_file(&CONFIG_PATH);
+    if let Some(e) = &loaded.error {
         warn!("Config load issue: {}", e);
     }
 
@@ -47,12 +48,12 @@ async fn main() {
     {
         warn!("Failed to create heartbeat directory: {}", e);
     }
-    if let Err(e) = std::fs::write(&*HEARTBEAT_PATH, "") {
+    if let Err(e) = watcher::write_heartbeat(&watcher::heartbeat_text(&loaded.hash)) {
         warn!("Failed to write initial heartbeat file: {}", e);
     }
     debug!("Heartbeat file initialized: {}", HEARTBEAT_PATH.display());
 
-    watcher::start_watcher(config).await;
+    watcher::start_watcher(loaded).await;
 }
 
 /// Development aid: walk `dir` like a startup scan without renaming anything and

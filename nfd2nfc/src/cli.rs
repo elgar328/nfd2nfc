@@ -10,7 +10,7 @@ use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
 use nfd2nfc_core::constants::{CONFIG_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules, validate_pattern};
-use nfd2nfc_core::utils::{abbreviate_home_path, expand_tilde};
+use nfd2nfc_core::utils::{abbreviate_home_path, current_config_hash, expand_tilde};
 
 use crate::daemon_controller;
 use crate::log_service;
@@ -91,6 +91,8 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     // FDA check (use raw path for spawning)
     let fda = check_fda_via_watcher(&watcher_binary_raw);
 
+    let config_applied = config_applied_status(watcher_running);
+
     // Update check (with timeout)
     let update_status = check_update_status_with_timeout();
 
@@ -112,6 +114,7 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
             "config": {
                 "path": config_path,
                 "exists": config_exists,
+                "applied": config_applied,
             },
             "plist": {
                 "path": plist_path,
@@ -190,6 +193,7 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             println!("Config:           not created");
         }
+        println!("Config applied:   {}", config_applied);
 
         // Plist
         if plist_exists {
@@ -254,6 +258,20 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Whether the running watcher has applied the config file as it is now:
+/// `yes`, `no` (not read yet, or kept the previous config because the file is
+/// invalid), or `unknown` (watcher stopped, or a build that does not report it).
+fn config_applied_status(watcher_running: bool) -> &'static str {
+    if !watcher_running {
+        return "unknown";
+    }
+    match daemon_controller::read_heartbeat_info() {
+        Some(info) if info.config_hash == current_config_hash(&CONFIG_PATH) => "yes",
+        Some(_) => "no",
+        None => "unknown",
+    }
 }
 
 enum UpdateStatus {

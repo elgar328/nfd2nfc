@@ -3,16 +3,19 @@ use crate::handler::{self, Handled};
 use crate::scanner::{Kind, ScanQueue, rescan_jobs};
 use log::{debug, error, info, warn};
 use nfd2nfc_core::config::{self, ActiveEntry, Config, PathAction};
-use nfd2nfc_core::constants::{HEARTBEAT_INTERVAL, HEARTBEAT_PATH, PLIST_PATH};
-use nfd2nfc_core::scan::{RulesCell, ScanRules};
-use std::collections::HashMap;
+use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH, PLIST_PATH};
+use nfd2nfc_core::protect::ProtectRules;
+use nfd2nfc_core::scan::{RulesCell, ScanJob, ScanRules};
+use nfd2nfc_core::utils::{CONFIG_HASH_INVALID, CONFIG_HASH_NONE, HeartbeatInfo, config_hash};
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::spawn;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 /// Maximum number of concurrent file event handler tasks.
 const MAX_CONCURRENT_TASKS: usize = 200;
@@ -66,18 +69,40 @@ fn log_watch_summary(event: &str, entries: &[ActiveEntry]) {
     }
 }
 
-/// Spawn a background task that writes to the heartbeat file at a regular interval.
-fn spawn_heartbeat_task() {
+/// Write the heartbeat file without readers ever seeing it empty.
+pub(crate) fn write_heartbeat(text: &str) -> std::io::Result<()> {
+    let tmp = HEARTBEAT_PATH.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &*HEARTBEAT_PATH)
+}
+
+/// File identity used to notice config changes cheaply: (mtime, length, inode).
+fn config_stamp() -> Option<(std::time::SystemTime, u64, u64)> {
+    // Follows symlinks, so a linked config is watched through its target.
+    let meta = std::fs::metadata(&*CONFIG_PATH).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
+/// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval and
+/// notify `config_changed` when the config file looks different.
+fn spawn_heartbeat_task(heartbeat: Arc<Mutex<String>>, config_changed: Arc<Notify>) {
     let heartbeat_dir = HEARTBEAT_PATH.parent().map(Path::to_path_buf);
     spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+        let mut stamp = config_stamp();
         loop {
             interval.tick().await;
-            if let Err(e) = std::fs::write(&*HEARTBEAT_PATH, "")
+            let text = heartbeat.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Err(e) = write_heartbeat(&text)
                 && e.kind() == std::io::ErrorKind::NotFound
                 && let Some(dir) = &heartbeat_dir
             {
                 let _ = std::fs::create_dir_all(dir);
+            }
+            let now = config_stamp();
+            if now != stamp {
+                stamp = now;
+                config_changed.notify_one();
             }
         }
     });
@@ -248,16 +273,156 @@ fn end_startup_scan() {
     write_unfinished_starts(0);
 }
 
-pub async fn start_watcher(config: Config) {
+/// A config read from disk.
+pub(crate) struct Loaded {
+    pub config: Config,
+    /// The file text (`None` when there is no file).
+    pub text: Option<String>,
+    /// Hash published in the heartbeat when this config is applied.
+    pub hash: String,
+    pub error: Option<String>,
+}
+
+pub(crate) fn load_config_file(path: &Path) -> Loaded {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded {
+            config: Config::default(),
+            text: None,
+            hash: CONFIG_HASH_NONE.to_string(),
+            error: None,
+        },
+        Err(e) => Loaded {
+            config: Config::default(),
+            text: None,
+            hash: CONFIG_HASH_INVALID.to_string(),
+            error: Some(e.to_string()),
+        },
+        Ok(text) => match config::parse_config_text(&text) {
+            Ok((config, _)) => Loaded {
+                config,
+                hash: config_hash(&text),
+                text: Some(text),
+                error: None,
+            },
+            Err(e) => Loaded {
+                config: Config::default(),
+                hash: CONFIG_HASH_INVALID.to_string(),
+                text: Some(text),
+                error: Some(e.to_string()),
+            },
+        },
+    }
+}
+
+pub(crate) fn heartbeat_text(hash: &str) -> String {
+    HeartbeatInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        config_hash: hash.to_string(),
+    }
+    .to_text()
+}
+
+/// The config the watcher works with, and the event stream for its paths.
+struct Active {
+    config: Config,
+    entries: Vec<ActiveEntry>,
+    protect: ProtectRules,
+    roots: Vec<Root>,
+    stream: Option<EventStream>,
+    /// Text of the config file last read, applied or not.
+    seen_text: Option<String>,
+}
+
+/// Results of work done off the event loop.
+enum Background {
+    /// The config file was read again.
+    Reloaded(Loaded),
+    /// The applied config with its paths checked again on disk.
+    Revalidated(Config),
+}
+
+/// How often the applied entries are checked against the disk (renamed or removed
+/// folders, a watch path that appeared).
+const REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Folders between `dir` and the watch folder governing it (exclusive), nearest first.
+fn ancestors_below_root(dir: &Path, rules: &ScanRules) -> Vec<PathBuf> {
+    let Some(parent) = dir.parent() else {
+        return Vec::new();
+    };
+    let Some(root) = rules.governing(parent).map(|e| e.canonical.clone()) else {
+        return Vec::new();
+    };
+    dir.ancestors()
+        .skip(1)
+        .take_while(|a| *a != root && a.starts_with(&root))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Switch to `config`: update the stream if the watched folders changed, install the
+/// new rules, and scan only where the rules changed.
+fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &Sink, event: &str) {
+    let entries = config.active_entries();
+    let protect = config.protect_rules();
+    let roots = watch_roots(&entries);
+    if roots != active.roots {
+        match EventStream::start(&roots, sink.clone()) {
+            Ok(stream) => {
+                // Start the new stream before stopping the old one to avoid a gap.
+                let old = std::mem::replace(&mut active.stream, stream);
+                drop(old);
+                active.roots = roots;
+            }
+            Err(e) => error!("Failed to update the file system event stream: {}", e),
+        }
+    }
+
+    let old: HashSet<&ActiveEntry> = active.entries.iter().collect();
+    let new: HashSet<&ActiveEntry> = entries.iter().collect();
+    let mut changed: Vec<PathBuf> = old
+        .symmetric_difference(&new)
+        .map(|e| e.canonical.clone())
+        .collect();
+    changed.sort();
+    changed.dedup();
+    let unprotected = active.protect.loses_any(&protect);
+
+    queue
+        .rules()
+        .replace(ScanRules::from_parts(entries.clone(), protect.clone()));
+    let (_, rules) = queue.rules().snapshot();
+    for dir in &changed {
+        queue.request(ScanJob::Tree(dir.clone()), Kind::Config);
+        queue.request(ScanJob::Name(dir.clone()), Kind::Config);
+        // Folders on the way were kept as they were while they held an entry.
+        for a in ancestors_below_root(dir, &rules) {
+            queue.request(ScanJob::Name(a), Kind::Config);
+        }
+    }
+    if unprotected {
+        for job in rules.startup_jobs() {
+            queue.request(job, Kind::Config);
+        }
+    }
+
+    log_watch_summary(event, &entries);
+    active.config = config;
+    active.entries = entries;
+    active.protect = protect;
+}
+
+pub async fn start_watcher(loaded: Loaded) {
     let (tx, mut rx) = mpsc::channel(fsevents::CHANNEL_CAPACITY);
     let sink = Sink {
         tx,
         overflow: Arc::new(AtomicBool::new(false)),
     };
 
+    let config = loaded.config;
     let entries = config.active_entries();
     let roots = watch_roots(&entries);
-    let _stream = match EventStream::start(&roots, sink.clone()) {
+    let stream = match EventStream::start(&roots, sink.clone()) {
         Ok(stream) => {
             debug!("File system event stream started.");
             stream
@@ -271,7 +436,10 @@ pub async fn start_watcher(config: Config) {
         }
     };
     log_watch_summary("started", &entries);
-    spawn_heartbeat_task();
+
+    let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
+    let config_changed = Arc::new(Notify::new());
+    spawn_heartbeat_task(heartbeat.clone(), config_changed.clone());
     spawn_binary_watchdog();
 
     let queue = ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config))));
@@ -284,6 +452,15 @@ pub async fn start_watcher(config: Config) {
         }
     }
 
+    let mut active = Active {
+        protect: config.protect_rules(),
+        config,
+        entries,
+        roots,
+        stream,
+        seen_text: loaded.text,
+    };
+
     let mut sigterm = match signal(SignalKind::terminate()) {
         Ok(s) => Some(s),
         Err(e) => {
@@ -291,6 +468,13 @@ pub async fn start_watcher(config: Config) {
             None
         }
     };
+
+    // Config reads and path checks run off the event loop (canonicalize can stall on
+    // network volumes); their results come back here.
+    let (bg_tx, mut bg_rx) = mpsc::channel::<Background>(4);
+    let mut revalidate_timer = tokio::time::interval(REVALIDATE_INTERVAL);
+    revalidate_timer.tick().await;
+    let mut revalidate_now = false;
 
     // Limit the number of concurrently executing tasks using a semaphore.
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS));
@@ -303,6 +487,7 @@ pub async fn start_watcher(config: Config) {
         tokio::select! {
             Some(batch) = rx.recv() => {
                 let (_, rules) = queue.rules().snapshot();
+                revalidate_now |= batch.iter().any(|e| e.has(fsevents::ROOT_CHANGED));
                 for path in merge_batch(&mut pending, batch, &rules) {
                     for job in rescan_jobs(Some(&path), &rules) {
                         queue.request(job, Kind::Rescan);
@@ -320,7 +505,50 @@ pub async fn start_watcher(config: Config) {
                 for (path, seen) in pending.drain() {
                     process_path(path, seen, &rules, &queue, &semaphore);
                 }
+                if std::mem::take(&mut revalidate_now) {
+                    revalidate_timer.reset_immediately();
+                }
             }
+            _ = config_changed.notified() => {
+                let tx = bg_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.blocking_send(Background::Reloaded(load_config_file(&CONFIG_PATH)));
+                });
+            }
+            _ = revalidate_timer.tick() => {
+                let tx = bg_tx.clone();
+                let mut config = active.config.clone();
+                tokio::task::spawn_blocking(move || {
+                    config.refresh_statuses();
+                    let _ = tx.blocking_send(Background::Revalidated(config));
+                });
+            }
+            Some(result) = bg_rx.recv() => match result {
+                Background::Reloaded(loaded) => {
+                    if loaded.text == active.seen_text {
+                        continue;
+                    }
+                    active.seen_text = loaded.text;
+                    match loaded.error {
+                        Some(e) => warn!("Config not reloaded, keeping the current one: {}", e),
+                        None => {
+                            apply_config(&mut active, loaded.config, &queue, &sink, "reloaded config");
+                            *heartbeat.lock().unwrap_or_else(|e| e.into_inner()) =
+                                heartbeat_text(&loaded.hash);
+                        }
+                    }
+                }
+                Background::Revalidated(config) => {
+                    let entries: HashSet<ActiveEntry> = config.active_entries().into_iter().collect();
+                    let current: HashSet<ActiveEntry> = active.entries.iter().cloned().collect();
+                    let protect = config.protect_rules();
+                    let protect_changed =
+                        active.protect.loses_any(&protect) || protect.loses_any(&active.protect);
+                    if entries != current || protect_changed {
+                        apply_config(&mut active, config, &queue, &sink, "updated watch paths");
+                    }
+                }
+            },
             _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
                 info!("Stopping.");
                 end_startup_scan();
@@ -342,6 +570,22 @@ mod tests {
             flags,
             id,
         }
+    }
+
+    #[test]
+    fn ancestors_up_to_the_governing_watch_folder() {
+        let rules = ScanRules::from_parts(
+            vec![ActiveEntry {
+                canonical: PathBuf::from("/w"),
+                action: PathAction::Watch,
+            }],
+            ProtectRules::empty(),
+        );
+        assert_eq!(
+            ancestors_below_root(Path::new("/w/a/b/removed"), &rules),
+            vec![PathBuf::from("/w/a/b"), PathBuf::from("/w/a")]
+        );
+        assert!(ancestors_below_root(Path::new("/elsewhere/x"), &rules).is_empty());
     }
 
     #[test]

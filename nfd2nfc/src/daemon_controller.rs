@@ -1,6 +1,7 @@
 use nfd2nfc_core::constants::{
     HEARTBEAT_MAX_AGE, HEARTBEAT_PATH, LEGACY_PLIST_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH,
 };
+use nfd2nfc_core::utils::HeartbeatInfo;
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -66,6 +67,22 @@ fn unload_watcher_service() -> Result<(), String> {
     bootout_service(NFD2NFC_SERVICE_LABEL);
     set_service_enabled(false);
     Ok(())
+}
+
+/// Read what the running watcher reports in its heartbeat file. `None` for watchers
+/// that write an empty heartbeat (before automatic config reload existed).
+pub fn read_heartbeat_info() -> Option<HeartbeatInfo> {
+    let read = || std::fs::read_to_string(&*HEARTBEAT_PATH).ok();
+    // The watcher replaces the file atomically; retry once in case it was mid-write
+    // by an older build that truncated it first.
+    let text = match read() {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            std::thread::sleep(Duration::from_millis(20));
+            read()?
+        }
+    };
+    HeartbeatInfo::parse(&text)
 }
 
 /// Check if heartbeat file exists and was modified within max_age.

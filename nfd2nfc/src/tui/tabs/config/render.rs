@@ -58,10 +58,10 @@ fn path_description(idx: usize, entries: &[PathEntry]) -> String {
         PathStatus::Active => {
             let desc = match entry.action {
                 PathAction::Watch => {
-                    "Watches this directory and all subdirectories and auto-converts NFD names to NFC. The directory's own name is not changed."
+                    "Watches this directory and all subdirectories and auto-converts NFD names to NFC, including existing ones when the watcher starts. The directory's own name and the folders containing it are not changed."
                 }
                 PathAction::WatchTopLevel => {
-                    "Watches this directory only, not subdirectories, and auto-converts NFD names to NFC. The directory's own name is not changed."
+                    "Watches this directory only, not subdirectories, and auto-converts NFD names to NFC, including existing ones when the watcher starts. The directory's own name and the folders containing it are not changed."
                 }
                 PathAction::Exclude => {
                     "Excludes this directory, including its own name, and everything inside it from watching."
