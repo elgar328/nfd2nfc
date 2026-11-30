@@ -260,11 +260,13 @@ impl ScanQueue {
             f();
             return;
         }
+        // Stored while the state is locked, so `finish` sees it or the lane is busy.
         *self
             .inner
             .on_startup_done
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+        drop(state);
     }
 
     fn after_change(&self, state: &mut State, rules: &ScanRules) {
@@ -340,7 +342,6 @@ impl ScanQueue {
         let mut state = self.lock();
         state.lanes[lane].running = None;
         let now = Instant::now();
-        let mut startup_done = false;
         match outcome {
             Ok(result) => {
                 if result.stats.errors > 0 {
@@ -394,22 +395,24 @@ impl ScanQueue {
                 }
             }
         }
+        // Taken while the state is locked: a callback registered after this point
+        // belongs to jobs requested after it.
+        let mut startup_done = None;
         if lane == SLOW {
             let slow = &state.lanes[SLOW];
-            startup_done = slow.running.is_none() && slow.pending.is_empty();
+            if slow.running.is_none() && slow.pending.is_empty() {
+                startup_done = self
+                    .inner
+                    .on_startup_done
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
         }
         self.after_change(&mut state, &rules);
         drop(state);
-        if startup_done {
-            let f = self
-                .inner
-                .on_startup_done
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(f) = f {
-                f();
-            }
+        if let Some(f) = startup_done {
+            f();
         }
     }
 

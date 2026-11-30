@@ -236,11 +236,6 @@ struct Volume {
 }
 
 fn volume_of(dev: u64, dir: &Path) -> Option<Volume> {
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
     let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: statfs is a plain C struct filled by the call.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -352,6 +347,12 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
         return RenameOutcome::Gone;
     };
     let new_path = dir.join(new_name);
+    // A bare name lives in the current folder.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     let source = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RenameOutcome::Gone,
@@ -612,8 +613,6 @@ mod tests {
         assert_eq!(volume.key.fstype, "apfs");
         assert!(volume.local);
         assert_eq!(volume_kind(&volume, &dir), VolumeKind::Normal);
-        // A relative path with no folder part is the current folder.
-        assert!(volume_of(dev, Path::new("")).is_some());
     }
 
     #[test]
