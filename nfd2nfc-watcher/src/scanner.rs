@@ -44,7 +44,7 @@ pub enum Kind {
     Arrival,
     /// The config changed.
     Config,
-    /// FSEvents dropped events.
+    /// FSEvents dropped events, or a watch folder was moved or replaced.
     Rescan,
     /// The watcher started.
     Startup,
@@ -80,7 +80,7 @@ impl Kind {
         match self {
             Kind::Arrival => "new folder",
             Kind::Config => "config change",
-            Kind::Rescan => "dropped events",
+            Kind::Rescan => "missed events",
             Kind::Startup => "startup",
         }
     }
@@ -683,8 +683,9 @@ fn set_thread_policies(lane: usize) {
     set_scan_thread_policies(lane == SLOW);
 }
 
-/// Jobs that rescan after FSEvents reported dropped events at `path`
-/// (`None` when our own channel overflowed and the path is unknown).
+/// Jobs that rescan after FSEvents reported dropped events at `path`, or a change of
+/// the watch root `path` (`None` when our own channel overflowed and the path is
+/// unknown).
 pub fn rescan_jobs(path: Option<&Path>, rules: &ScanRules) -> Vec<ScanJob> {
     let Some(path) = path else {
         return rules.startup_jobs();
