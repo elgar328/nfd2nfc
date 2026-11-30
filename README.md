@@ -107,6 +107,8 @@ The Browser tab lets you inspect files and directories for their Unicode normali
 
 Folder conversions skip items that match protect patterns while **Protect** is on. Press `p` to turn it off and convert protected items as well. It turns back on when you leave the tab.
 
+Folder conversions (here and in the CLI) also skip iCloud folders whose contents are not downloaded, so they are not downloaded just to be converted, and report how many were skipped.
+
 ## CLI Mode
 
 Running `nfd2nfc` without arguments launches the TUI. Add a command to use CLI mode. Run `nfd2nfc <command> --help` for detailed options.
