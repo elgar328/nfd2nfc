@@ -86,6 +86,10 @@ fn config_stamp() -> Option<(std::time::SystemTime, u64, u64)> {
 
 /// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval and
 /// notify `config_changed` when the config file looks different.
+/// Set when the watcher starts stopping: the heartbeat stops at once, so a restart
+/// never mistakes the stopping process for the new one.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
 fn spawn_heartbeat_task(heartbeat: Arc<Mutex<String>>, config_changed: Arc<Notify>) {
     let heartbeat_dir = HEARTBEAT_PATH.parent().map(Path::to_path_buf);
     spawn(async move {
@@ -93,6 +97,9 @@ fn spawn_heartbeat_task(heartbeat: Arc<Mutex<String>>, config_changed: Arc<Notif
         let mut stamp = config_stamp();
         loop {
             interval.tick().await;
+            if STOPPING.load(Ordering::Acquire) {
+                return;
+            }
             let text = heartbeat.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Err(e) = write_heartbeat(&text)
                 && e.kind() == std::io::ErrorKind::NotFound
@@ -688,7 +695,12 @@ async fn save_on_stop(
     pending: &mut HashMap<PathBuf, Seen>,
     sink: &Sink,
 ) {
-    if active.replay.is_some() {
+    // Nothing to wait for when saving is already ruled out.
+    if active.replay.is_some()
+        || !active.coverage_ok
+        || active.dirty.load(Ordering::Acquire)
+        || h.queue.dirty()
+    {
         resume::discard();
         return;
     }
@@ -900,6 +912,8 @@ pub async fn start_watcher(loaded: Loaded) {
             }
             _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
                 info!("Stopping.");
+                STOPPING.store(true, Ordering::Release);
+                let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
                 save_on_stop(&active, &handling, &mut rx, &mut pending, &sink).await;
                 end_startup_scan();
                 std::process::exit(0);
