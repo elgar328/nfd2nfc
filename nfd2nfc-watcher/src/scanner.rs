@@ -147,7 +147,8 @@ impl ScanQueue {
         queue
     }
 
-    fn new(rules: Arc<RulesCell>) -> ScanQueue {
+    /// Create the queue without starting its threads.
+    pub(crate) fn new(rules: Arc<RulesCell>) -> ScanQueue {
         ScanQueue {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::default()),

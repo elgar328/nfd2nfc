@@ -381,6 +381,33 @@ pub fn contains_entry(path: &Path, entries: &[ActiveEntry]) -> bool {
     entries.iter().any(|e| e.canonical.starts_with(path))
 }
 
+/// Whether `path` would be converted if it did not contain an entry's folder.
+/// Used to tell the user why such a folder keeps its NFD name.
+pub fn kept_for_entry(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules) -> bool {
+    match effective_entry(path, entries) {
+        Some(e) if e.action.is_watch() => {
+            rules.check(&e.canonical, path).is_none() && contains_entry(path, entries)
+        }
+        _ => false,
+    }
+}
+
+/// Folders already reported by [`note_kept_folder`].
+static KEPT_REPORTED: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+/// Log once per folder that an NFD name is kept because the folder holds a
+/// configured path.
+pub fn note_kept_folder(path: &Path) {
+    let mut reported = KEPT_REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if reported.len() < 10_000 && reported.insert(path.to_path_buf()) {
+        log::info!(
+            "Kept the name of {}: it contains a watch or exclude path. Rename it yourself and update the path if you want it converted.",
+            crate::utils::abbreviate_home_path(path)
+        );
+    }
+}
+
 /// Whether the watcher should convert `path`: it must be covered by a watch rule,
 /// not protected below that rule's directory, and not contain any entry's directory.
 pub fn should_convert(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules) -> bool {

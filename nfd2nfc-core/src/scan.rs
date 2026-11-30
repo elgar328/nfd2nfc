@@ -395,7 +395,11 @@ fn walk(
             };
 
             let mut path = child;
-            if c.needs && !(c.is_dir && contains_entry(&path, &rules.entries)) {
+            let kept = c.needs && c.is_dir && contains_entry(&path, &rules.entries);
+            if kept && !opts.dry_run {
+                crate::config::note_kept_folder(&path);
+            }
+            if c.needs && !kept {
                 // Rules may have changed while this folder was read.
                 if cell.generation() != frame.generation {
                     (generation, rules) = cell.snapshot();

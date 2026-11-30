@@ -213,9 +213,11 @@ fn process_path(
             .governing(&path)
             .is_some_and(|e| e.action == PathAction::Watch);
 
-    if name_needs_conversion(&path)
-        && config::should_convert(&path, rules.entries(), rules.protect())
-    {
+    let needs = name_needs_conversion(&path);
+    if needs && config::kept_for_entry(&path, rules.entries(), rules.protect()) {
+        config::note_kept_folder(&path);
+    }
+    if needs && config::should_convert(&path, rules.entries(), rules.protect()) {
         let sem = semaphore.clone();
         let queue = queue.clone();
         spawn(async move {
@@ -331,14 +333,67 @@ struct Active {
     stream: Option<EventStream>,
     /// Text of the config file last read, applied or not.
     seen_text: Option<String>,
+    /// Bumped whenever a config is applied. Background results carry the epoch they
+    /// started from, so a result computed from an older state is never applied over
+    /// a newer one.
+    epoch: u64,
 }
 
-/// Results of work done off the event loop.
+/// Results of work done off the event loop, with the epoch they started from.
 enum Background {
     /// The config file was read again.
-    Reloaded(Loaded),
+    Reloaded(Loaded, u64),
     /// The applied config with its paths checked again on disk.
-    Revalidated(Config),
+    Revalidated(Config, u64),
+}
+
+/// Shared handles the background results are applied with.
+struct Apply<'a> {
+    queue: &'a ScanQueue,
+    sink: &'a Sink,
+    heartbeat: &'a Mutex<String>,
+    config_changed: &'a Notify,
+}
+
+fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
+    match result {
+        Background::Reloaded(_, epoch) if epoch != active.epoch => {
+            // Read while another config was being applied: read the file again.
+            ctx.config_changed.notify_one();
+        }
+        Background::Reloaded(loaded, _) => {
+            if loaded.text == active.seen_text {
+                return;
+            }
+            active.seen_text = loaded.text;
+            match loaded.error {
+                Some(e) => warn!("Config not reloaded, keeping the current one: {}", e),
+                None => {
+                    apply_config(
+                        active,
+                        loaded.config,
+                        ctx.queue,
+                        ctx.sink,
+                        "reloaded config",
+                    );
+                    *ctx.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) =
+                        heartbeat_text(&loaded.hash);
+                }
+            }
+        }
+        // Checked against a config that has been replaced since: drop it.
+        Background::Revalidated(_, epoch) if epoch != active.epoch => {}
+        Background::Revalidated(config, _) => {
+            let entries: HashSet<ActiveEntry> = config.active_entries().into_iter().collect();
+            let current: HashSet<ActiveEntry> = active.entries.iter().cloned().collect();
+            let protect = config.protect_rules();
+            let protect_changed =
+                active.protect.loses_any(&protect) || protect.loses_any(&active.protect);
+            if entries != current || protect_changed {
+                apply_config(active, config, ctx.queue, ctx.sink, "updated watch paths");
+            }
+        }
+    }
 }
 
 /// How often the applied entries are checked against the disk (renamed or removed
@@ -410,6 +465,7 @@ fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &S
     active.config = config;
     active.entries = entries;
     active.protect = protect;
+    active.epoch += 1;
 }
 
 pub async fn start_watcher(loaded: Loaded) {
@@ -459,6 +515,7 @@ pub async fn start_watcher(loaded: Loaded) {
         roots,
         stream,
         seen_text: loaded.text,
+        epoch: 0,
     };
 
     let mut sigterm = match signal(SignalKind::terminate()) {
@@ -511,44 +568,30 @@ pub async fn start_watcher(loaded: Loaded) {
             }
             _ = config_changed.notified() => {
                 let tx = bg_tx.clone();
+                let epoch = active.epoch;
                 tokio::task::spawn_blocking(move || {
-                    let _ = tx.blocking_send(Background::Reloaded(load_config_file(&CONFIG_PATH)));
+                    let loaded = load_config_file(&CONFIG_PATH);
+                    let _ = tx.blocking_send(Background::Reloaded(loaded, epoch));
                 });
             }
             _ = revalidate_timer.tick() => {
                 let tx = bg_tx.clone();
+                let epoch = active.epoch;
                 let mut config = active.config.clone();
                 tokio::task::spawn_blocking(move || {
                     config.refresh_statuses();
-                    let _ = tx.blocking_send(Background::Revalidated(config));
+                    let _ = tx.blocking_send(Background::Revalidated(config, epoch));
                 });
             }
-            Some(result) = bg_rx.recv() => match result {
-                Background::Reloaded(loaded) => {
-                    if loaded.text == active.seen_text {
-                        continue;
-                    }
-                    active.seen_text = loaded.text;
-                    match loaded.error {
-                        Some(e) => warn!("Config not reloaded, keeping the current one: {}", e),
-                        None => {
-                            apply_config(&mut active, loaded.config, &queue, &sink, "reloaded config");
-                            *heartbeat.lock().unwrap_or_else(|e| e.into_inner()) =
-                                heartbeat_text(&loaded.hash);
-                        }
-                    }
-                }
-                Background::Revalidated(config) => {
-                    let entries: HashSet<ActiveEntry> = config.active_entries().into_iter().collect();
-                    let current: HashSet<ActiveEntry> = active.entries.iter().cloned().collect();
-                    let protect = config.protect_rules();
-                    let protect_changed =
-                        active.protect.loses_any(&protect) || protect.loses_any(&active.protect);
-                    if entries != current || protect_changed {
-                        apply_config(&mut active, config, &queue, &sink, "updated watch paths");
-                    }
-                }
-            },
+            Some(result) = bg_rx.recv() => {
+                let ctx = Apply {
+                    queue: &queue,
+                    sink: &sink,
+                    heartbeat: &heartbeat,
+                    config_changed: &config_changed,
+                };
+                handle_background(&mut active, result, &ctx);
+            }
             _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
                 info!("Stopping.");
                 end_startup_scan();
@@ -570,6 +613,54 @@ mod tests {
             flags,
             id,
         }
+    }
+
+    #[test]
+    fn stale_background_results_are_not_applied() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let sink = Sink {
+            tx,
+            overflow: Arc::new(AtomicBool::new(false)),
+        };
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&Config::default()))));
+        let heartbeat = Mutex::new(String::new());
+        let config_changed = Notify::new();
+        let ctx = Apply {
+            queue: &queue,
+            sink: &sink,
+            heartbeat: &heartbeat,
+            config_changed: &config_changed,
+        };
+        let mut active = Active {
+            config: Config::default(),
+            entries: Vec::new(),
+            protect: ProtectRules::empty(),
+            roots: Vec::new(),
+            stream: None,
+            seen_text: None,
+            epoch: 3,
+        };
+        let mut watching = Config {
+            paths: vec![config::PathEntry::new(dir.clone(), PathAction::Watch)],
+            protect: Vec::new(),
+        };
+        watching.refresh_statuses();
+
+        // Started before the last apply (epoch 2): ignored.
+        handle_background(
+            &mut active,
+            Background::Revalidated(watching.clone(), 2),
+            &ctx,
+        );
+        assert!(active.entries.is_empty());
+        assert_eq!(active.epoch, 3);
+
+        // Current: applied, and the epoch moves on.
+        handle_background(&mut active, Background::Revalidated(watching, 3), &ctx);
+        assert_eq!(active.entries.len(), 1);
+        assert_eq!(active.epoch, 4);
     }
 
     #[test]
