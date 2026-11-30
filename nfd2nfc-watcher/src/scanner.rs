@@ -94,6 +94,28 @@ struct Pending {
     kind: Kind,
     ready_at: Instant,
     deadline: Instant,
+    /// Earliest time a rescan of this folder may run again (see `RESCAN_COOLDOWN`).
+    cooldown: Option<Instant>,
+    /// A rescan (or a job that absorbed one): its folder starts a cooldown when done.
+    rescan: bool,
+}
+
+/// Merge `other` into `into`: the result is as urgent as the more urgent of the
+/// two, still waits for a folder that keeps changing (up to the earlier deadline),
+/// and a rescan keeps its cooldown.
+fn absorb(into: &mut Pending, other: Pending) {
+    if other.kind.priority() < into.kind.priority() {
+        into.kind = other.kind;
+    }
+    into.deadline = into.deadline.min(other.deadline);
+    into.ready_at = into.ready_at.max(other.ready_at).min(into.deadline);
+    into.cooldown = into.cooldown.max(other.cooldown);
+    into.rescan |= other.rescan;
+    if into.kind == Kind::Rescan
+        && let Some(cooldown) = into.cooldown
+    {
+        into.ready_at = into.ready_at.max(cooldown);
+    }
 }
 
 #[derive(Default)]
@@ -176,12 +198,14 @@ impl ScanQueue {
         let now = Instant::now();
         let (_, rules) = self.inner.rules.snapshot();
         let mut state = self.lock();
-        let mut ready_at = now + kind.settle();
-        if kind == Kind::Rescan
-            && let Some(last) = state.recent_rescans.get(job.dir())
-        {
-            ready_at = ready_at.max(*last + RESCAN_COOLDOWN);
-        }
+        let cooldown = match kind {
+            Kind::Rescan => state
+                .recent_rescans
+                .get(job.dir())
+                .map(|last| *last + RESCAN_COOLDOWN),
+            _ => None,
+        };
+        let ready_at = (now + kind.settle()).max(cooldown.unwrap_or(now));
         let deadline = if kind == Kind::Arrival {
             now + MAX_WAIT
         } else {
@@ -195,6 +219,8 @@ impl ScanQueue {
                 kind,
                 ready_at,
                 deadline,
+                cooldown,
+                rescan: kind == Kind::Rescan,
             },
         );
         self.after_change(&mut state, &rules);
@@ -286,7 +312,7 @@ impl ScanQueue {
     fn worker(&self, lane: usize) {
         set_thread_policies(lane);
         loop {
-            let (job, kind) = self.next_job(lane);
+            let (job, kind, rescan) = self.next_job(lane);
             let dir = job.dir().to_path_buf();
             let ctl = Control {
                 queue: self,
@@ -296,12 +322,13 @@ impl ScanQueue {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 scan::run(job, &self.inner.rules, ScanOptions::default(), &ctl)
             }));
-            self.finish(lane, kind, &dir, outcome);
+            self.finish(lane, kind, rescan, &dir, outcome);
         }
     }
 
-    /// Wait for the next ready job in `lane` and mark it running.
-    fn next_job(&self, lane: usize) -> (ScanJob, Kind) {
+    /// Wait for the next ready job in `lane` and mark it running. Returns the job,
+    /// its kind, and whether it does a rescan.
+    fn next_job(&self, lane: usize) -> (ScanJob, Kind, bool) {
         let mut state = self.lock();
         loop {
             let now = Instant::now();
@@ -316,7 +343,7 @@ impl ScanQueue {
             if let Some(i) = pick {
                 let p = lane_state.pending.swap_remove(i);
                 lane_state.running = Some((p.job.dir().to_path_buf(), p.kind));
-                return (p.job, p.kind);
+                return (p.job, p.kind, p.rescan);
             }
             let wait = lane_state
                 .pending
@@ -335,10 +362,26 @@ impl ScanQueue {
         &self,
         lane: usize,
         kind: Kind,
+        rescan: bool,
         dir: &Path,
         outcome: std::thread::Result<scan::RunResult>,
     ) {
         let (generation, rules) = self.inner.rules.snapshot();
+        // Logging and file system calls are done before the state is locked, so
+        // requests from the event loop never wait for them.
+        let mut arrival_key = None;
+        match &outcome {
+            Ok(result) if result.resume.is_none() => {
+                log_result(kind, dir, &result.stats);
+                if kind == Kind::Arrival
+                    && let Ok(meta) = std::fs::symlink_metadata(dir)
+                {
+                    arrival_key = Some((dir.to_path_buf(), meta.ino(), generation));
+                }
+            }
+            Ok(_) => {}
+            Err(_) => error!("Scan of {} failed unexpectedly", abbreviate_home_path(dir)),
+        }
         let mut state = self.lock();
         state.lanes[lane].running = None;
         let now = Instant::now();
@@ -348,40 +391,25 @@ impl ScanQueue {
                     self.inner.dirty.store(true, Ordering::Release);
                 }
                 let finished = result.resume.is_none();
-                if finished {
-                    log_result(kind, dir, &result.stats);
-                }
                 for job in result.follow_ups {
-                    insert(&mut state, &rules, pending_now(job, kind, now));
+                    insert(&mut state, &rules, pending_now(job, kind, rescan, now));
                 }
                 if let Some(rest) = result.resume {
                     insert(
                         &mut state,
                         &rules,
-                        pending_now(ScanJob::Resume(rest), kind, now),
+                        pending_now(ScanJob::Resume(rest), kind, rescan, now),
                     );
                 }
-                if finished {
-                    match kind {
-                        Kind::Rescan => {
-                            remember(&mut state.recent_rescans, dir.to_path_buf(), now);
-                        }
-                        Kind::Arrival => {
-                            if let Ok(meta) = std::fs::symlink_metadata(dir) {
-                                remember(
-                                    &mut state.recent_created,
-                                    (dir.to_path_buf(), meta.ino(), generation),
-                                    now,
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
+                if finished && rescan {
+                    remember(&mut state.recent_rescans, dir.to_path_buf(), now);
+                }
+                if let Some(key) = arrival_key {
+                    remember(&mut state.recent_created, key, now);
                 }
             }
             Err(_) => {
                 self.inner.dirty.store(true, Ordering::Release);
-                error!("Scan of {} failed unexpectedly", abbreviate_home_path(dir));
                 // The slow lane may have skipped folders while this job was waiting
                 // (they were claimed by it), so scan its whole watch folder again.
                 if lane == FAST
@@ -390,7 +418,7 @@ impl ScanQueue {
                     insert(
                         &mut state,
                         &rules,
-                        pending_now(ScanJob::Tree(root), Kind::Rescan, now),
+                        pending_now(ScanJob::Tree(root), Kind::Rescan, true, now),
                     );
                 }
             }
@@ -446,12 +474,14 @@ impl ScanQueue {
     }
 }
 
-fn pending_now(job: ScanJob, kind: Kind, now: Instant) -> Pending {
+fn pending_now(job: ScanJob, kind: Kind, rescan: bool, now: Instant) -> Pending {
     Pending {
         job,
         kind,
         ready_at: now,
         deadline: now,
+        cooldown: None,
+        rescan,
     }
 }
 
@@ -521,21 +551,17 @@ fn insert(state: &mut State, rules: &ScanRules, new: Pending) {
         .iter_mut()
         .find(|p| covers(&p.job, &new.job, rules))
     {
-        p.ready_at = p.ready_at.max(new.ready_at).min(p.deadline.max(p.ready_at));
-        if new.kind.priority() < p.kind.priority() {
-            p.kind = new.kind;
-        }
+        absorb(p, new);
         return;
     }
     let mut merged = new;
-    lane.pending.retain(|p| {
-        if covers(&merged.job, &p.job, rules) {
-            merged.deadline = merged.deadline.min(p.deadline);
-            false
-        } else {
-            true
-        }
-    });
+    let (absorbed, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut lane.pending)
+        .into_iter()
+        .partition(|p| covers(&merged.job, &p.job, rules));
+    lane.pending = kept;
+    for p in absorbed {
+        absorb(&mut merged, p);
+    }
     lane.pending.push(merged);
 }
 
@@ -572,6 +598,7 @@ fn compact(state: &mut State, lane: usize, rules: &ScanRules) {
                 Pending {
                     job: ScanJob::Tree(root),
                     kind: Kind::Rescan,
+                    rescan: true,
                     ..p
                 },
             );
@@ -741,7 +768,7 @@ mod tests {
 
     impl ScanQueue {
         /// Take the most urgent waiting job in `lane` as if it were ready.
-        fn next_job_now(&self, lane: usize) -> Option<(ScanJob, Kind)> {
+        fn next_job_now(&self, lane: usize) -> Option<(ScanJob, Kind, bool)> {
             {
                 let mut state = self.lock();
                 let now = Instant::now();
@@ -810,7 +837,7 @@ mod tests {
         assert!(!q.claimed_by_fast_lane(Path::new("/w/other")));
 
         // Once it runs, it no longer claims anything.
-        let (job, kind) = q.next_job_now(FAST).expect("ready");
+        let (job, kind, _) = q.next_job_now(FAST).expect("ready");
         assert_eq!((job.dir(), kind), (Path::new("/w/a"), Kind::Arrival));
         assert!(!q.claimed_by_fast_lane(Path::new("/w/a/b")));
     }
@@ -824,10 +851,10 @@ mod tests {
         q.on_startup_done(move || d.store(true, Ordering::Release));
         // A config change absorbs the waiting startup job.
         q.request(tree("/w"), Kind::Config);
-        let (job, kind) = q.next_job_now(SLOW).expect("ready");
+        let (job, kind, rescan) = q.next_job_now(SLOW).expect("ready");
         assert_eq!(kind, Kind::Config);
         let dir = job.dir().to_path_buf();
-        q.finish(SLOW, kind, &dir, Ok(scan::RunResult::default()));
+        q.finish(SLOW, kind, rescan, &dir, Ok(scan::RunResult::default()));
         assert!(done.load(Ordering::Acquire));
     }
 
@@ -868,10 +895,108 @@ mod tests {
             let now = Instant::now();
             s.lanes[SLOW]
                 .pending
-                .push(pending_now(tree("/w/x"), Kind::Config, now));
+                .push(pending_now(tree("/w/x"), Kind::Config, false, now));
         }
         assert!(q.urgent_waiting(Kind::Startup));
         assert!(!q.urgent_waiting(Kind::Config));
+    }
+
+    /// The one waiting job in `lane`: (kind, ready in at most, rescan).
+    fn only_pending(q: &ScanQueue, lane: usize) -> (Kind, Duration, bool) {
+        let state = q.lock();
+        let pending = &state.lanes[lane].pending;
+        assert_eq!(pending.len(), 1);
+        let p = &pending[0];
+        (
+            p.kind,
+            p.ready_at.saturating_duration_since(Instant::now()),
+            p.rescan,
+        )
+    }
+
+    fn cooling_down(q: &ScanQueue, dir: &str) {
+        q.lock()
+            .recent_rescans
+            .insert(PathBuf::from(dir), Instant::now());
+    }
+
+    #[test]
+    fn config_change_is_not_held_back_by_a_cooling_rescan() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        cooling_down(&q, "/w");
+        q.request(tree("/w"), Kind::Rescan);
+        assert!(only_pending(&q, SLOW).1 > Duration::from_secs(20));
+        // Covered by the waiting rescan, which takes over the urgency.
+        q.request(tree("/w/x"), Kind::Config);
+        let (kind, wait, rescan) = only_pending(&q, SLOW);
+        assert_eq!(kind, Kind::Config);
+        assert!(wait <= CONFIG_SETTLE, "{wait:?}");
+        assert!(rescan);
+
+        // The other way round: the rescan absorbs the waiting config job.
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        cooling_down(&q, "/w");
+        q.request(tree("/w/x"), Kind::Config);
+        q.request(tree("/w"), Kind::Rescan);
+        let (kind, wait, rescan) = only_pending(&q, SLOW);
+        assert_eq!(kind, Kind::Config);
+        assert!(wait <= CONFIG_SETTLE, "{wait:?}");
+        assert!(rescan);
+    }
+
+    #[test]
+    fn merged_rescans_keep_their_cooldown() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        cooling_down(&q, "/w");
+        q.request(tree("/w"), Kind::Rescan);
+        q.request(tree("/w/x"), Kind::Rescan);
+        q.request(tree("/w"), Kind::Rescan);
+        let (kind, wait, _) = only_pending(&q, SLOW);
+        assert_eq!(kind, Kind::Rescan);
+        assert!(wait > Duration::from_secs(20), "{wait:?}");
+
+        // A waiting rescan of a subfolder absorbed by a cooling one: still waits.
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        cooling_down(&q, "/w");
+        q.request(tree("/w/x"), Kind::Rescan);
+        q.request(tree("/w"), Kind::Rescan);
+        assert!(only_pending(&q, SLOW).1 > Duration::from_secs(20));
+    }
+
+    #[test]
+    fn startup_job_absorbed_by_config_runs_soon() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request(tree("/w"), Kind::Startup);
+        q.request(tree("/w/x"), Kind::Config);
+        let (kind, wait, _) = only_pending(&q, SLOW);
+        assert_eq!(kind, Kind::Config);
+        assert!(wait <= CONFIG_SETTLE, "{wait:?}");
+    }
+
+    #[test]
+    fn arrivals_still_wait_for_a_folder_that_keeps_changing() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request(tree("/w/a"), Kind::Arrival);
+        let deadline = q.lock().lanes[FAST].pending[0].deadline;
+        std::thread::sleep(Duration::from_millis(20));
+        q.request(tree("/w/a/b"), Kind::Arrival);
+        let state = q.lock();
+        let p = &state.lanes[FAST].pending[0];
+        assert_eq!(p.deadline, deadline);
+        // Pushed back by the later report.
+        assert!(p.ready_at > deadline - MAX_WAIT + ARRIVAL_SETTLE);
+    }
+
+    #[test]
+    fn finished_rescan_starts_a_cooldown_whatever_its_kind() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request(tree("/w"), Kind::Rescan);
+        q.request(tree("/w/x"), Kind::Config);
+        let (job, kind, rescan) = q.next_job_now(SLOW).expect("ready");
+        assert_eq!((kind, rescan), (Kind::Config, true));
+        let dir = job.dir().to_path_buf();
+        q.finish(SLOW, kind, rescan, &dir, Ok(scan::RunResult::default()));
+        assert!(q.lock().recent_rescans.contains_key(Path::new("/w")));
     }
 
     #[test]
