@@ -1,0 +1,15 @@
+# Written by nfd2nfc 2.x. The first two entries match the homebrew-core formula test.
+[[paths]]
+path = "/nonexistent/watch"
+action = "watch"
+mode = "recursive"
+
+[[paths]]
+path = "/nonexistent/watch/ignored"
+action = "ignore"
+mode = "recursive"
+
+[[paths]]
+path = "/nonexistent/top"
+action = "watch"
+mode = "children"

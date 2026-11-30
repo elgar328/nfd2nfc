@@ -1,0 +1,11 @@
+[[paths]]
+path = "/nonexistent/watch"
+action = "watch"
+
+[[paths]]
+path = "/nonexistent/watch/ignored"
+action = "exclude"
+
+[[paths]]
+path = "/nonexistent/top"
+action = "watch_top_level"

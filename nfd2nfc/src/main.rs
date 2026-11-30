@@ -171,12 +171,14 @@ enum ProtectAction {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    // Rewrite a pre-3.0 config file once, before any command reads it.
-    let migration_note = match nfd2nfc_core::config::migrate_legacy_config() {
-        Ok(Some(backup)) => Some((
+    // Rewrite a config file from an older version once, before any command reads it.
+    let migration_note = match nfd2nfc_core::config::migrate_config() {
+        Ok(Some(migration)) => Some((
             format!(
-                "Migrated config to 3.0 format (backup: {})",
-                nfd2nfc_core::utils::abbreviate_home_path(&backup)
+                "Migrated config from version {} to {} (backup: {})",
+                migration.from,
+                nfd2nfc_core::config::CURRENT_VERSION,
+                nfd2nfc_core::utils::abbreviate_home_path(&migration.backup)
             ),
             false,
         )),

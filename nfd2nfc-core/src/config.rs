@@ -4,55 +4,14 @@ use crate::utils::expand_tilde;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use thiserror::Error;
 
-// === TOML serde types (private) ===
+mod versions;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigFile {
-    protect_patterns: Option<Vec<String>>,
-    #[serde(default)]
-    paths: Vec<ConfigFileEntry>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigFileEntry {
-    path: String,
-    action: PathAction,
-}
-
-/// Config format used before 3.0 (`action` = watch|ignore plus `mode`).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyConfigFile {
-    #[serde(default)]
-    paths: Vec<LegacyEntry>,
-}
-
-/// Unknown keys are allowed here because the 2.x parser allowed them.
-#[derive(Deserialize)]
-struct LegacyEntry {
-    path: String,
-    action: LegacyAction,
-    mode: LegacyMode,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum LegacyAction {
-    Watch,
-    Ignore,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum LegacyMode {
-    Recursive,
-    Children,
-}
+pub use versions::CURRENT_VERSION;
 
 // === Public types ===
 
@@ -198,6 +157,17 @@ pub enum ConfigError {
 
     #[error("Parse error: {0}")]
     Parse(#[from] toml::de::Error),
+
+    #[error(
+        "config_version {0} is newer than this version of nfd2nfc supports ({CURRENT_VERSION})"
+    )]
+    TooNew(u32),
+
+    #[error("config_version {0} is not supported")]
+    UnsupportedVersion(u32),
+
+    #[error("config_version must be a whole number, found {0}")]
+    InvalidVersion(String),
 }
 
 impl ConfigError {
@@ -205,6 +175,9 @@ impl ConfigError {
         match self {
             ConfigError::Io(_) => "Failed to read config file",
             ConfigError::Parse(_) => "Config file format is invalid",
+            ConfigError::TooNew(_) => "Config file was written by a newer version of nfd2nfc",
+            ConfigError::UnsupportedVersion(_) => "Config file version is not supported",
+            ConfigError::InvalidVersion(_) => "Config file version is invalid",
         }
     }
 }
@@ -399,66 +372,35 @@ pub fn should_convert(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules
 
 // === Loading, migration and saving ===
 
-/// Whether the text looks like a pre-3.0 config (a `[[paths]]` entry with `mode`).
-fn looks_legacy(content: &str) -> bool {
-    toml::from_str::<toml::Table>(content)
-        .ok()
-        .and_then(|t| {
-            t.get("paths").and_then(|p| p.as_array()).map(|arr| {
-                arr.iter()
-                    .any(|e| e.as_table().is_some_and(|t| t.contains_key("mode")))
-            })
-        })
-        .unwrap_or(false)
-}
-
-/// Parse config text in the current or legacy format. Returns (config, is_legacy).
-fn parse_config_str(content: &str) -> Result<(Config, bool), ConfigError> {
-    let (paths, protect, legacy) = match toml::from_str::<ConfigFile>(content) {
-        Ok(file) => {
-            let paths: Vec<PathEntry> = file
-                .paths
-                .into_iter()
-                .map(|e| PathEntry::from_raw(e.path, e.action))
-                .collect();
-            let protect = match file.protect_patterns {
-                Some(list) => list.iter().map(|p| ProtectPattern::new(p)).collect(),
-                None => protect::default_patterns(),
+/// Build the model from a current-version file.
+fn config_from_file(file: versions::Current) -> Config {
+    use versions::v3::Action;
+    let paths = file
+        .paths
+        .into_iter()
+        .map(|e| {
+            let action = match e.action {
+                Action::Watch => PathAction::Watch,
+                Action::WatchTopLevel => PathAction::WatchTopLevel,
+                Action::Exclude => PathAction::Exclude,
             };
-            (paths, protect, false)
-        }
-        Err(new_err) => match toml::from_str::<LegacyConfigFile>(content) {
-            Ok(file) => {
-                let paths: Vec<PathEntry> = file
-                    .paths
-                    .into_iter()
-                    .map(|e| {
-                        let action = match (e.action, e.mode) {
-                            (LegacyAction::Watch, LegacyMode::Recursive) => PathAction::Watch,
-                            (LegacyAction::Watch, LegacyMode::Children) => {
-                                PathAction::WatchTopLevel
-                            }
-                            (LegacyAction::Ignore, _) => PathAction::Exclude,
-                        };
-                        PathEntry::from_raw(e.path, action)
-                    })
-                    .collect();
-                (paths, protect::default_patterns(), true)
-            }
-            Err(legacy_err) => {
-                let err = if looks_legacy(content) {
-                    legacy_err
-                } else {
-                    new_err
-                };
-                return Err(ConfigError::Parse(err));
-            }
-        },
+            PathEntry::from_raw(e.path, action)
+        })
+        .collect();
+    let protect = match file.protect_patterns {
+        Some(list) => list.iter().map(|p| ProtectPattern::new(p)).collect(),
+        None => protect::default_patterns(),
     };
-
     let mut config = Config { paths, protect };
     config.refresh_statuses();
-    Ok((config, legacy))
+    config
+}
+
+/// Parse config text of any supported version.
+/// Returns the config and the version the text was written in.
+pub fn parse_config_text(content: &str) -> Result<(Config, u32), ConfigError> {
+    let (file, version) = versions::parse(content)?;
+    Ok((config_from_file(file), version))
 }
 
 /// Load configuration from the default config path.
@@ -470,16 +412,13 @@ pub fn load_config() -> (Config, Option<ConfigError>) {
 }
 
 pub fn load_config_from(path: &Path) -> (Config, Option<ConfigError>) {
-    if !path.exists() {
-        return (Config::default(), None);
-    }
-
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
         Err(e) => return (Config::default(), Some(ConfigError::Io(e))),
     };
 
-    match parse_config_str(&content) {
+    match parse_config_text(&content) {
         Ok((config, _)) => (config, None),
         Err(e) => (Config::default(), Some(e)),
     }
@@ -491,25 +430,116 @@ fn sibling_backup(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Rewrite a pre-3.0 config file in the current format.
-/// Returns the backup path if a migration happened. On error the original file is untouched.
-pub fn migrate_legacy_config() -> Result<Option<PathBuf>, ConfigError> {
-    migrate_legacy_config_at(&CONFIG_PATH)
+/// `<file><suffix>`, or `<file><suffix>.1`, `.2`, … if that name is taken.
+fn free_backup_path(path: &Path, suffix: &str) -> PathBuf {
+    let taken = |p: &Path| fs::symlink_metadata(p).is_ok();
+    let first = sibling_backup(path, suffix);
+    if !taken(&first) {
+        return first;
+    }
+    (1u32..)
+        .map(|i| sibling_backup(path, &format!("{suffix}.{i}")))
+        .find(|p| !taken(p))
+        .expect("an unused backup name exists")
 }
 
-pub fn migrate_legacy_config_at(path: &Path) -> Result<Option<PathBuf>, ConfigError> {
-    if !path.exists() {
+/// Copy `path` aside as `<file>.v<version>.bak` before it is rewritten.
+fn backup_version(path: &Path, version: u32) -> Result<PathBuf, ConfigError> {
+    let backup = free_backup_path(path, &format!(".v{version}.bak"));
+    fs::copy(path, &backup)?;
+    Ok(backup)
+}
+
+/// Create a new, uniquely named temporary file in `dir`.
+fn create_temp_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Replace the file at `path` with `text` so that readers never see a partial file.
+///
+/// A symlink is kept: its target is replaced instead. The target's permissions are
+/// kept. Hard links to the file are not (the file gets a new inode).
+fn write_atomic(path: &Path, text: &str) -> Result<(), ConfigError> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(target) => target,
+            // Dangling link: let the plain write create the target through it.
+            Err(_) => {
+                fs::write(path, text)?;
+                return Ok(());
+            }
+        },
+        _ => path.to_path_buf(),
+    };
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    fs::create_dir_all(&dir)?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let permissions = fs::metadata(&target).ok().map(|m| m.permissions());
+
+    let (tmp, mut file) = create_temp_file(&dir, &name)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        if let Some(p) = permissions {
+            file.set_permissions(p)?;
+        }
+        file.sync_all()?;
+        fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(ConfigError::Io)
+}
+
+/// A config file rewritten from an older version.
+#[derive(Debug)]
+pub struct Migration {
+    pub from: u32,
+    pub backup: PathBuf,
+}
+
+/// Rewrite a config file from an older version in the current format.
+/// Returns the migration if one happened. On error the original file is untouched.
+/// Files that do not parse are left alone; loading reports their error.
+pub fn migrate_config() -> Result<Option<Migration>, ConfigError> {
+    migrate_config_at(&CONFIG_PATH)
+}
+
+pub fn migrate_config_at(path: &Path) -> Result<Option<Migration>, ConfigError> {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Ok((file, from)) = versions::parse(&content) else {
+        return Ok(None);
+    };
+    if from >= CURRENT_VERSION {
         return Ok(None);
     }
-    let content = fs::read_to_string(path)?;
-    let config = match parse_config_str(&content) {
-        Ok((config, true)) => config,
-        _ => return Ok(None),
-    };
-    let backup = sibling_backup(path, ".bak");
-    fs::copy(path, &backup)?;
-    fs::write(path, config.to_toml_string())?;
-    Ok(Some(backup))
+    let config = config_from_file(file);
+    let backup = backup_version(path, from)?;
+    write_atomic(path, &config.to_toml_string())?;
+    Ok(Some(Migration { from, backup }))
 }
 
 /// Quote a string as a TOML basic string.
@@ -602,7 +632,7 @@ impl Config {
         protect::sort_patterns(&mut sorted.protect);
         sort_paths(&mut sorted.paths);
 
-        let mut out = String::new();
+        let mut out = format!("{} = {CURRENT_VERSION}\n\n", versions::VERSION_KEY);
         if sorted.protect.is_empty() {
             out.push_str("protect_patterns = []\n");
         } else {
@@ -622,19 +652,25 @@ impl Config {
         out
     }
 
-    /// Save config to file. If the existing file cannot be parsed, it is first
-    /// copied to `<file>.invalid.bak` so that its contents are not lost.
+    /// Save config to file.
+    ///
+    /// The existing file is checked first: one written by a newer version is never
+    /// overwritten, one from an older version is backed up as `<file>.v<N>.bak`, and
+    /// one that cannot be parsed is backed up as `<file>.invalid.bak`.
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Ok(existing) = fs::read_to_string(path)
-            && parse_config_str(&existing).is_err()
-        {
-            fs::copy(path, sibling_backup(path, ".invalid.bak"))?;
+        if let Ok(existing) = fs::read_to_string(path) {
+            match versions::parse(&existing) {
+                Err(ConfigError::TooNew(v)) => return Err(ConfigError::TooNew(v)),
+                Ok((_, from)) if from < CURRENT_VERSION => {
+                    backup_version(path, from)?;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    fs::copy(path, free_backup_path(path, ".invalid.bak"))?;
+                }
+            }
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.to_toml_string())?;
-        Ok(())
+        write_atomic(path, &self.to_toml_string())
     }
 }
 
@@ -844,7 +880,7 @@ mod tests {
 
     #[test]
     fn parses_new_format() {
-        let (config, legacy) = parse_config_str(
+        let (config, version) = parse_config_text(
             r#"
 protect_patterns = ["*.app"]
 
@@ -854,22 +890,22 @@ action = "watch_top_level"
 "#,
         )
         .unwrap();
-        assert!(!legacy);
+        assert_eq!(version, 3);
         assert_eq!(config.protect.len(), 1);
         assert_eq!(config.paths[0].action, WatchTopLevel);
     }
 
     #[test]
     fn missing_protect_patterns_uses_defaults() {
-        let (config, _) = parse_config_str("").unwrap();
+        let (config, _) = parse_config_text("").unwrap();
         assert_eq!(config.protect.len(), DEFAULT_PROTECT_PATTERNS.len());
-        let (config, _) = parse_config_str("protect_patterns = []").unwrap();
+        let (config, _) = parse_config_text("protect_patterns = []").unwrap();
         assert!(config.protect.is_empty());
     }
 
     #[test]
     fn misplaced_protect_patterns_is_an_error() {
-        let result = parse_config_str(
+        let result = parse_config_text(
             r#"
 [[paths]]
 path = "/a"
@@ -882,7 +918,7 @@ protect_patterns = ["*.app"]
 
     #[test]
     fn parses_legacy_format() {
-        let (config, legacy) = parse_config_str(
+        let (config, version) = parse_config_text(
             r#"
 [[paths]]
 path = "/nonexistent/a"
@@ -902,7 +938,7 @@ extra = "allowed in 2.x"
 "#,
         )
         .unwrap();
-        assert!(legacy);
+        assert_eq!(version, 2);
         let actions: Vec<PathAction> = config.paths.iter().map(|p| p.action).collect();
         assert_eq!(actions, vec![Watch, WatchTopLevel, Exclude]);
         assert_eq!(config.protect.len(), DEFAULT_PROTECT_PATTERNS.len());
@@ -910,7 +946,7 @@ extra = "allowed in 2.x"
 
     #[test]
     fn legacy_error_is_reported_for_legacy_files() {
-        let err = parse_config_str(
+        let err = parse_config_text(
             r#"
 [[paths]]
 path = "/a"
@@ -924,7 +960,7 @@ mode = "bogus"
 
     #[test]
     fn invalid_pattern_is_kept() {
-        let (config, _) = parse_config_str(r#"protect_patterns = ["foo/bar"]"#).unwrap();
+        let (config, _) = parse_config_text(r#"protect_patterns = ["foo/bar"]"#).unwrap();
         assert!(matches!(
             config.protect[0].status,
             PatternStatus::Invalid(_)
@@ -945,7 +981,9 @@ mode = "bogus"
         };
         assert_eq!(
             config.to_toml_string(),
-            r#"protect_patterns = [
+            r#"config_version = 3
+
+protect_patterns = [
     "/opt",
     "*.app",
 ]
@@ -963,7 +1001,10 @@ action = "exclude"
             paths: vec![],
             protect: vec![],
         };
-        assert_eq!(empty.to_toml_string(), "protect_patterns = []\n");
+        assert_eq!(
+            empty.to_toml_string(),
+            "config_version = 3\n\nprotect_patterns = []\n"
+        );
     }
 
     #[test]
@@ -976,8 +1017,8 @@ action = "exclude"
                 ProtectPattern::new("a\u{7f}b"),
             ],
         };
-        let (parsed, legacy) = parse_config_str(&config.to_toml_string()).unwrap();
-        assert!(!legacy);
+        let (parsed, version) = parse_config_text(&config.to_toml_string()).unwrap();
+        assert_eq!(version, CURRENT_VERSION);
         assert_eq!(parsed.paths[0].raw, tricky);
         assert_eq!(parsed.paths[0].action, WatchTopLevel);
         let mut raws: Vec<String> = parsed.protect.iter().map(|p| p.raw.clone()).collect();
@@ -995,16 +1036,99 @@ action = "exclude"
             "[[paths]]\npath = \"/nonexistent/a\"\naction = \"ignore\"\nmode = \"recursive\"\n";
         fs::write(&path, legacy).unwrap();
 
-        let backup = migrate_legacy_config_at(&path).unwrap().unwrap();
-        assert_eq!(fs::read_to_string(&backup).unwrap(), legacy);
+        let migration = migrate_config_at(&path).unwrap().unwrap();
+        assert_eq!(migration.from, 2);
+        assert_eq!(migration.backup, temp.path().join("config.toml.v2.bak"));
+        assert_eq!(fs::read_to_string(&migration.backup).unwrap(), legacy);
 
-        let (config, legacy_flag) = parse_config_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(!legacy_flag);
+        let (config, version) = parse_config_text(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(version, CURRENT_VERSION);
         assert_eq!(config.paths[0].action, Exclude);
         assert_eq!(config.protect.len(), DEFAULT_PROTECT_PATTERNS.len());
 
         // Already migrated: nothing to do.
-        assert!(migrate_legacy_config_at(&path).unwrap().is_none());
+        assert!(migrate_config_at(&path).unwrap().is_none());
+
+        // A second legacy file does not overwrite the first backup.
+        fs::write(&path, legacy).unwrap();
+        let again = migrate_config_at(&path).unwrap().unwrap();
+        assert_eq!(again.backup, temp.path().join("config.toml.v2.bak.1"));
+    }
+
+    #[test]
+    fn unversioned_and_broken_files_are_not_migrated() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        assert!(migrate_config_at(&path).unwrap().is_none());
+
+        let unversioned = "[[paths]]\npath = \"/nonexistent/a\"\naction = \"watch\"\n";
+        fs::write(&path, unversioned).unwrap();
+        assert!(migrate_config_at(&path).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), unversioned);
+
+        fs::write(&path, "config_version = 99\n").unwrap();
+        assert!(migrate_config_at(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn newer_config_is_never_overwritten() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        fs::write(&path, "config_version = 99\n").unwrap();
+
+        let (_, err) = load_config_from(&path);
+        assert!(matches!(err, Some(ConfigError::TooNew(99))));
+        assert!(matches!(
+            Config::default().save_to_file(&path),
+            Err(ConfigError::TooNew(99))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "config_version = 99\n");
+    }
+
+    #[test]
+    fn saving_over_older_file_keeps_a_version_backup() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        let legacy =
+            "[[paths]]\npath = \"/nonexistent/a\"\naction = \"watch\"\nmode = \"recursive\"\n";
+        fs::write(&path, legacy).unwrap();
+
+        Config::default().save_to_file(&path).unwrap();
+        let backup = temp.path().join("config.toml.v2.bak");
+        assert_eq!(fs::read_to_string(backup).unwrap(), legacy);
+    }
+
+    #[test]
+    fn saving_keeps_symlink_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("dotfiles-config.toml");
+        fs::write(&real, "").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp.path().join("config.toml");
+        symlink(&real, &link).unwrap();
+
+        Config::default().save_to_file(&link).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(
+            fs::read_to_string(&real)
+                .unwrap()
+                .starts_with("config_version = 3")
+        );
+        // No temporary files are left behind.
+        let leftovers: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 
     #[test]
@@ -1016,7 +1140,7 @@ action = "exclude"
         Config::default().save_to_file(&path).unwrap();
         let backup = temp.path().join("config.toml.invalid.bak");
         assert_eq!(fs::read_to_string(backup).unwrap(), "this is not toml [[");
-        assert!(parse_config_str(&fs::read_to_string(&path).unwrap()).is_ok());
+        assert!(parse_config_text(&fs::read_to_string(&path).unwrap()).is_ok());
     }
 
     #[test]
