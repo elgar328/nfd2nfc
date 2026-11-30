@@ -151,7 +151,16 @@ pub fn validate_pattern(raw: &str) -> Result<PatternKind, PatternError> {
 
 /// Normalize a name or path component for comparison (NFC + lowercase).
 fn norm(s: &str) -> String {
-    s.nfc().collect::<String>().to_lowercase()
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.nfc().collect::<String>().to_lowercase()
+    }
+}
+
+/// Normalize one name the way patterns are compared.
+pub(crate) fn norm_name(name: &str) -> String {
+    norm(name)
 }
 
 fn expand_pattern_path(s: &str) -> PathBuf {
@@ -165,7 +174,7 @@ fn expand_pattern_path(s: &str) -> PathBuf {
 /// Canonicalize the longest existing ancestor of `path` and append the remaining
 /// components, so that a pattern for a path that does not exist yet still matches
 /// canonical paths once it is created. Returns (resolved path, whether it exists).
-fn resolve_path(path: &Path) -> (PathBuf, bool) {
+pub(crate) fn resolve_path(path: &Path) -> (PathBuf, bool) {
     if let Ok(c) = fs::canonicalize(path) {
         return (c, true);
     }
@@ -187,7 +196,7 @@ fn resolve_path(path: &Path) -> (PathBuf, bool) {
 }
 
 /// Split a path into normalized components (root and `.` components are dropped).
-fn path_key(path: &Path) -> Vec<String> {
+pub(crate) fn path_key(path: &Path) -> Vec<String> {
     path.components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(norm(&s.to_string_lossy())),
@@ -389,29 +398,117 @@ impl ProtectRules {
             return None;
         }
 
-        for comp in &full_key[root_key.len()..] {
-            let chars: Vec<char> = comp.chars().collect();
-            if let Some((raw, _)) = self
-                .names
-                .iter()
-                .find(|(_, pat)| wildcard_match(pat, &chars))
-            {
-                return Some(raw);
-            }
+        if let Some(raw) = full_key[root_key.len()..]
+            .iter()
+            .find_map(|comp| self.normalized_name_match(comp))
+        {
+            return Some(raw);
         }
+        (root_key.len() + 1..=full_key.len())
+            .find_map(|depth| self.path_match_exact(&root_key, &full_key[..depth]))
+    }
 
+    /// The name pattern matching `name` (one path component, not normalized yet).
+    pub fn name_match(&self, name: &str) -> Option<&str> {
+        if self.names.is_empty() {
+            return None;
+        }
+        self.normalized_name_match(&norm(name))
+    }
+
+    fn normalized_name_match(&self, comp: &str) -> Option<&str> {
+        if self.names.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = comp.chars().collect();
+        self.names
+            .iter()
+            .find(|(_, pat)| wildcard_match(pat, &chars))
+            .map(|(raw, _)| raw.as_str())
+    }
+
+    /// The path pattern strictly inside `root_key` that is exactly `key`.
+    /// Keys are normalized components as built by `path_key`.
+    pub(crate) fn path_match_exact(&self, root_key: &[String], key: &[String]) -> Option<&str> {
         self.paths
             .iter()
-            .find(|(_, p)| {
-                p.len() > root_key.len() && p.starts_with(&root_key) && full_key.starts_with(p)
-            })
+            .find(|(_, p)| p.len() > root_key.len() && p.starts_with(root_key) && p == key)
             .map(|(raw, _)| raw.as_str())
+    }
+
+    /// Whether a path pattern strictly inside `root_key` lies strictly below `key`,
+    /// i.e. whether items below `key` may still need path-pattern checks.
+    pub(crate) fn path_patterns_below(&self, root_key: &[String], key: &[String]) -> bool {
+        self.paths.iter().any(|(_, p)| {
+            p.len() > root_key.len()
+                && p.len() > key.len()
+                && p.starts_with(root_key)
+                && p.starts_with(key)
+        })
+    }
+
+    /// Whether any rule in `self` is missing from `newer` (something became unprotected).
+    pub fn loses_any(&self, newer: &ProtectRules) -> bool {
+        self.names
+            .iter()
+            .any(|(_, k)| !newer.names.iter().any(|(_, n)| n == k))
+            || self
+                .paths
+                .iter()
+                .any(|(_, k)| !newer.paths.iter().any(|(_, n)| n == k))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The incremental checks used by the scanner agree with `check`.
+    #[test]
+    fn incremental_checks_match_check() {
+        let r = rules(&["*.app", ".*", "~/Library", "/w/Proj/Keep", "Ünïcode?"]);
+        let home = HOME_DIR.clone();
+        let roots = [PathBuf::from("/w"), home.clone()];
+        let rels = [
+            "a/b.txt",
+            "Foo.app/x",
+            ".git",
+            "Proj/Keep/x",
+            "Proj/Keeper",
+            "Library/Mobile Documents/x",
+            "deep/ünïcodeX/y",
+            "deep/UNICODEz",
+        ];
+        for root in &roots {
+            let root_key = path_key(root);
+            for rel in rels {
+                let path = root.join(rel);
+                let expected = r.check(root, &path);
+                // Walk down from the root the way the scanner does.
+                let mut key = root_key.clone();
+                let mut found = None;
+                for comp in Path::new(rel).components() {
+                    let name = comp.as_os_str().to_string_lossy();
+                    key.push(norm_name(&name));
+                    found = r
+                        .name_match(&name)
+                        .or_else(|| r.path_match_exact(&root_key, &key));
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(found.is_some(), expected.is_some(), "{}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn detects_removed_rules() {
+        let old = rules(&["*.app", "/opt"]);
+        assert!(!old.loses_any(&rules(&["*.APP", "/opt", ".*"])));
+        assert!(old.loses_any(&rules(&["*.app"])));
+        assert!(old.loses_any(&rules(&["/opt"])));
+    }
 
     fn rules(patterns: &[&str]) -> ProtectRules {
         let ps: Vec<ProtectPattern> = patterns.iter().map(|p| ProtectPattern::new(p)).collect();

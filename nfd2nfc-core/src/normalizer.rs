@@ -1,12 +1,14 @@
 use crate::protect::ProtectRules;
+use log::warn;
+use once_cell::sync::Lazy;
 use rayon::prelude::*;
-use std::collections::VecDeque;
-use std::ffi::CStr;
-use std::fs::{self, File};
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc, is_nfd};
 
@@ -64,11 +66,11 @@ pub enum NormalizerError {
     #[error("Failed to open file '{0}': {1}")]
     OpenError(String, std::io::Error),
 
-    #[error("Failed to get actual path: fcntl F_GETPATH failed")]
-    FcntlError,
-
     #[error("Failed to convert path to UTF-8")]
     Utf8Error,
+
+    #[error("Not renamed '{0}': {1}")]
+    NotRenamed(String, SkipReason),
 }
 
 impl NormalizerError {
@@ -100,30 +102,150 @@ pub struct DirectoryResult {
     pub skipped: Vec<PathBuf>,
 }
 
-/// Get the actual file name as stored on disk using macOS fcntl F_GETPATH.
-/// This is O(1) compared to O(n) directory scanning.
+/// Get the actual file name as stored on disk.
 ///
-/// This is necessary because filesystem events may report paths in a different
-/// Unicode normalization form than what's actually stored on disk.
+/// Filesystem events may report a name in a different Unicode normalization form
+/// than the one stored on disk. This reads the stored name with `getattrlist`
+/// without following symlinks and without opening the item, so a symlink keeps its
+/// own name, a FIFO cannot block, and a cloud placeholder is not downloaded.
 pub fn get_actual_file_name(path: &Path) -> Result<String, NormalizerError> {
-    let file =
-        File::open(path).map_err(|e| NormalizerError::OpenError(path.display().to_string(), e))?;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| NormalizerError::InvalidName(path.display().to_string()))?;
 
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    // SAFETY: attrlist is a plain C struct; all-zero is a valid empty request.
+    let mut request: libc::attrlist = unsafe { std::mem::zeroed() };
+    request.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    request.commonattr = libc::ATTR_CMN_NAME;
 
-    if ret == -1 {
-        return Err(NormalizerError::FcntlError);
+    /// u32 total length + attrreference_t + the name (NAME_MAX UTF-8 bytes + NUL).
+    #[repr(C, align(8))]
+    struct NameBuf([u8; 4 + 8 + 1024 + 8]);
+    let mut buf = NameBuf([0; 4 + 8 + 1024 + 8]);
+
+    // SAFETY: the pointers are valid for the given sizes for the whole call.
+    let ret = unsafe {
+        libc::getattrlist(
+            c_path.as_ptr(),
+            (&mut request as *mut libc::attrlist).cast(),
+            buf.0.as_mut_ptr().cast(),
+            buf.0.len(),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if ret != 0 {
+        return Err(NormalizerError::OpenError(
+            path.display().to_string(),
+            std::io::Error::last_os_error(),
+        ));
     }
 
-    let c_str = unsafe { CStr::from_ptr(buf.as_ptr() as *const i8) };
-    let full_path_str = c_str.to_str().map_err(|_| NormalizerError::Utf8Error)?;
+    // Layout: total length (u32), then attrreference_t { offset: i32, length: u32 },
+    // whose offset is relative to the attrreference_t itself.
+    let invalid = || NormalizerError::InvalidName(path.display().to_string());
+    let ref_start = 4usize;
+    let offset = i32::from_ne_bytes(buf.0[4..8].try_into().map_err(|_| invalid())?);
+    let length = u32::from_ne_bytes(buf.0[8..12].try_into().map_err(|_| invalid())?);
+    let start = usize::try_from(offset)
+        .ok()
+        .and_then(|o| ref_start.checked_add(o))
+        .ok_or_else(invalid)?;
+    let end = start.checked_add(length as usize).ok_or_else(invalid)?;
+    let bytes = buf.0.get(start..end).ok_or_else(invalid)?;
+    let name = CStr::from_bytes_until_nul(bytes).map_err(|_| invalid())?;
+    name.to_str()
+        .map(str::to_string)
+        .map_err(|_| NormalizerError::Utf8Error)
+}
 
-    Path::new(full_path_str)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| NormalizerError::InvalidName(path.display().to_string()))
+/// Why a rename was not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// A different item already has the converted name (normalization-sensitive volume).
+    TargetExists,
+    /// HFS+ always stores names decomposed, so the rename would change nothing.
+    Hfs,
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SkipReason::TargetExists => "a different item already has the converted name",
+            SkipReason::Hfs => "HFS+ volumes always store names decomposed",
+        })
+    }
+}
+
+/// Result of [`rename_checked`].
+#[derive(Debug)]
+pub enum RenameOutcome {
+    Renamed(PathBuf),
+    Skipped(SkipReason),
+    /// The item no longer exists.
+    Gone,
+    Failed(std::io::Error),
+}
+
+/// Volumes already looked up, by device number: whether they are HFS+.
+static HFS_DEVICES: Lazy<Mutex<HashMap<u64, bool>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Whether the volume holding `dir` (device `dev`) is HFS+. Warns once per volume.
+fn is_hfs(dev: u64, dir: &Path) -> bool {
+    let mut cache = HFS_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&hfs) = cache.get(&dev) {
+        return hfs;
+    }
+    let hfs = statfs_type(dir).is_some_and(|t| t == "hfs");
+    if hfs {
+        warn!(
+            "{} is on an HFS+ volume, which always stores names decomposed. Names on this volume are not converted.",
+            crate::utils::abbreviate_home_path(dir)
+        );
+    }
+    cache.insert(dev, hfs);
+    hfs
+}
+
+fn statfs_type(dir: &Path) -> Option<String> {
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statfs is a plain C struct filled by the call.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_dir is a valid C string and st is writable.
+    if unsafe { libc::statfs(c_dir.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    // SAFETY: f_fstypename is NUL-terminated by the kernel.
+    let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// Rename `path` to `new_name` in the same directory, unless that would overwrite a
+/// different item or do nothing (HFS+).
+///
+/// On APFS, names that differ only in Unicode normalization refer to the same item,
+/// so the target lookup finds `path` itself and the rename goes ahead.
+pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
+    let Some(dir) = path.parent() else {
+        return RenameOutcome::Gone;
+    };
+    let new_path = dir.join(new_name);
+    let source = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RenameOutcome::Gone,
+        Err(e) => return RenameOutcome::Failed(e),
+    };
+    if is_hfs(source.dev(), dir) {
+        return RenameOutcome::Skipped(SkipReason::Hfs);
+    }
+    if let Ok(target) = fs::symlink_metadata(&new_path)
+        && (target.dev(), target.ino()) != (source.dev(), source.ino())
+    {
+        return RenameOutcome::Skipped(SkipReason::TargetExists);
+    }
+    match fs::rename(path, &new_path) {
+        Ok(()) => RenameOutcome::Renamed(new_path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RenameOutcome::Gone,
+        Err(e) => RenameOutcome::Failed(e),
+    }
 }
 
 /// Normalize a single file/folder name to the target normalization form.
@@ -142,18 +264,26 @@ pub fn normalize_single_file(
 
     let new_name = target.convert(&actual_name);
     let actual_path = target_path.with_file_name(&actual_name);
-    let new_path = target_path.with_file_name(&new_name);
 
-    fs::rename(&actual_path, &new_path).map_err(|e| NormalizerError::RenameError {
-        from: actual_path.display().to_string(),
-        to: new_path.display().to_string(),
-        source: e,
-    })?;
-
-    Ok(Some(ConversionResult {
-        from: actual_path,
-        to: new_path,
-    }))
+    match rename_checked(&actual_path, &new_name) {
+        RenameOutcome::Renamed(new_path) => Ok(Some(ConversionResult {
+            from: actual_path,
+            to: new_path,
+        })),
+        RenameOutcome::Skipped(reason) => Err(NormalizerError::NotRenamed(
+            actual_path.display().to_string(),
+            reason,
+        )),
+        RenameOutcome::Gone => Err(NormalizerError::OpenError(
+            actual_path.display().to_string(),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        )),
+        RenameOutcome::Failed(e) => Err(NormalizerError::RenameError {
+            from: actual_path.display().to_string(),
+            to: target_path.with_file_name(&new_name).display().to_string(),
+            source: e,
+        }),
+    }
 }
 
 /// Outcome of processing a single directory entry.
@@ -194,16 +324,23 @@ fn process_entry(
 
     let (result, new_path) = if target.needs_conversion(&original_name) {
         let new_name = target.convert(&original_name);
-        let renamed_path = path.with_file_name(&new_name);
-        match fs::rename(&path, &renamed_path) {
-            Ok(_) => (
+        match rename_checked(&path, &new_name) {
+            RenameOutcome::Renamed(renamed_path) => (
                 Ok(Some(ConversionResult {
                     from: path.clone(),
                     to: renamed_path.clone(),
                 })),
                 renamed_path,
             ),
-            Err(e) => (
+            RenameOutcome::Gone => return EntryOutcome::Processed(Ok(None), None),
+            RenameOutcome::Skipped(reason) => (
+                Err(ConversionError {
+                    path: path.clone(),
+                    error: reason.to_string(),
+                }),
+                path,
+            ),
+            RenameOutcome::Failed(e) => (
                 Err(ConversionError {
                     path: path.clone(),
                     error: e.to_string(),
@@ -300,7 +437,6 @@ pub fn normalize_directory(
 }
 
 /// Check if two paths are on the same filesystem.
-#[cfg(unix)]
 fn is_same_filesystem(original_path: &Path, new_path: &Path) -> bool {
     let original_dev = fs::metadata(original_path).map(|m| m.dev()).unwrap_or(0);
     let new_dev = fs::metadata(new_path).map(|m| m.dev()).unwrap_or(0);
@@ -310,6 +446,7 @@ fn is_same_filesystem(original_path: &Path, new_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use tempfile::TempDir;
 
     /// Create a file with NFD filename in the given directory.
@@ -329,6 +466,51 @@ mod tests {
 
         let actual = get_actual_file_name(&path).unwrap();
         assert!(!is_nfc(&actual), "Should return NFD name from disk");
+        assert_eq!(actual, nfd_name);
+    }
+
+    #[test]
+    fn actual_name_of_symlink_and_fifo() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("target.txt");
+        File::create(&target).unwrap();
+        let link_name: String = "링크".nfd().collect();
+        let link = temp.path().join(&link_name);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The link's own name, not its target's.
+        assert_eq!(get_actual_file_name(&link).unwrap(), link_name);
+
+        let fifo_name: String = "파이프".nfd().collect();
+        let fifo = temp.path().join(&fifo_name);
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // Returns without blocking.
+        assert_eq!(get_actual_file_name(&fifo).unwrap(), fifo_name);
+
+        let missing = get_actual_file_name(&temp.path().join("missing")).unwrap_err();
+        assert!(missing.is_not_found());
+    }
+
+    #[test]
+    fn rename_checked_converts_and_reports_gone() {
+        let temp = TempDir::new().unwrap();
+        let path = create_nfd_file(temp.path(), "카페.txt");
+        let nfc = NormalizationTarget::NFC.convert(&path.file_name().unwrap().to_string_lossy());
+        match rename_checked(&path, &nfc) {
+            RenameOutcome::Renamed(new) => assert_eq!(new, temp.path().join(&nfc)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            rename_checked(&temp.path().join("missing"), "x"),
+            RenameOutcome::Gone
+        ));
+        // A different item with the target name is never overwritten.
+        File::create(temp.path().join("a")).unwrap();
+        File::create(temp.path().join("b")).unwrap();
+        assert!(matches!(
+            rename_checked(&temp.path().join("a"), "b"),
+            RenameOutcome::Skipped(SkipReason::TargetExists)
+        ));
     }
 
     #[test]

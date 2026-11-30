@@ -15,7 +15,7 @@ pub use versions::CURRENT_VERSION;
 
 // === Public types ===
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathAction {
     /// Watch this directory and everything below it.
@@ -129,7 +129,7 @@ impl PathEntry {
 }
 
 /// Active entry summary for watcher event filtering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ActiveEntry {
     pub canonical: PathBuf,
     pub action: PathAction,
@@ -361,11 +361,33 @@ pub fn effective_entry<'a>(path: &Path, entries: &'a [ActiveEntry]) -> Option<&'
         .max_by_key(|e| e.canonical.as_os_str().len())
 }
 
-/// Whether the watcher should convert `path`: it must be covered by a watch rule and
-/// not protected below that rule's directory.
+/// The most specific active entry whose rule applies to the items directly inside `dir`.
+pub fn entry_for_children<'a>(dir: &Path, entries: &'a [ActiveEntry]) -> Option<&'a ActiveEntry> {
+    entries
+        .iter()
+        .filter(|e| match e.action {
+            PathAction::Watch | PathAction::Exclude => dir.starts_with(&e.canonical),
+            PathAction::WatchTopLevel => dir == e.canonical,
+        })
+        .max_by_key(|e| e.canonical.as_os_str().len())
+}
+
+/// Whether `path` is an entry's directory or contains one.
+///
+/// Such folders are never renamed: entries hold their paths as stored on disk, and
+/// renaming a folder on the way would make those paths stale, so an exclude inside
+/// it would stop matching.
+pub fn contains_entry(path: &Path, entries: &[ActiveEntry]) -> bool {
+    entries.iter().any(|e| e.canonical.starts_with(path))
+}
+
+/// Whether the watcher should convert `path`: it must be covered by a watch rule,
+/// not protected below that rule's directory, and not contain any entry's directory.
 pub fn should_convert(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules) -> bool {
     match effective_entry(path, entries) {
-        Some(e) if e.action.is_watch() => rules.check(&e.canonical, path).is_none(),
+        Some(e) if e.action.is_watch() => {
+            rules.check(&e.canonical, path).is_none() && !contains_entry(path, entries)
+        }
         _ => false,
     }
 }
@@ -588,6 +610,26 @@ impl Config {
                 e.canonical.as_ref().map(|c| ActiveEntry {
                     canonical: c.clone(),
                     action: e.action,
+                })
+            })
+            .collect()
+    }
+
+    /// Active entries with their index in `paths` (as numbered by `config list`).
+    pub fn active_entries_indexed(&self) -> Vec<(usize, ActiveEntry)> {
+        self.paths
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.status, PathStatus::Active))
+            .filter_map(|(i, e)| {
+                e.canonical.as_ref().map(|c| {
+                    (
+                        i,
+                        ActiveEntry {
+                            canonical: c.clone(),
+                            action: e.action,
+                        },
+                    )
                 })
             })
             .collect()
@@ -865,6 +907,49 @@ mod tests {
         assert!(should_convert(Path::new("/a/b/c/x"), &entries, &r));
         // The re-included directory's own name follows the exclude rule.
         assert!(!should_convert(Path::new("/a/b/c"), &entries, &r));
+    }
+
+    #[test]
+    fn entry_dirs_and_their_ancestors_are_not_renamed() {
+        let entries = vec![
+            active("/w", Watch),
+            active("/w/프로젝트/archive", Exclude),
+            active("/w/a/b", WatchTopLevel),
+        ];
+        let r = ProtectRules::empty();
+        // Ancestors of entries and the entries' own folders stay.
+        assert!(!should_convert(Path::new("/w/프로젝트"), &entries, &r));
+        assert!(!should_convert(Path::new("/w/a"), &entries, &r));
+        assert!(!should_convert(Path::new("/w/a/b"), &entries, &r));
+        // Siblings and contents are converted as before.
+        assert!(should_convert(Path::new("/w/프로젝트/doc"), &entries, &r));
+        assert!(should_convert(Path::new("/w/a/b/x"), &entries, &r));
+    }
+
+    #[test]
+    fn rule_for_children() {
+        let entries = vec![
+            active("/w", Watch),
+            active("/w/x", Exclude),
+            active("/w/t", WatchTopLevel),
+        ];
+        let rule = |p: &str| entry_for_children(Path::new(p), &entries).map(|e| e.action);
+        assert_eq!(rule("/w"), Some(Watch));
+        assert_eq!(rule("/w/a/b"), Some(Watch));
+        assert_eq!(rule("/w/x/y"), Some(Exclude));
+        assert_eq!(rule("/w/t"), Some(WatchTopLevel));
+        // Below a top-level entry the outer watch applies again.
+        assert_eq!(rule("/w/t/deep"), Some(Watch));
+        assert_eq!(rule("/elsewhere"), None);
+        // Same answer as effective_entry for an item inside the folder.
+        for dir in ["/w", "/w/a", "/w/x", "/w/t", "/w/t/deep", "/elsewhere"] {
+            let child = Path::new(dir).join("item");
+            assert_eq!(
+                entry_for_children(Path::new(dir), &entries),
+                effective_entry(&child, &entries),
+                "{dir}"
+            );
+        }
     }
 
     #[test]
