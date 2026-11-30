@@ -31,6 +31,8 @@ macOS stores filenames in NFD, while Windows and Linux use NFC. This mismatch ca
 ## Features
 
 - **Real-time monitoring** — Converts NFD filenames to NFC as soon as they appear
+- **Doesn't miss files** — Folders moved, copied, or extracted into a watched directory are converted with everything inside them, names created while the watcher was off are converted when it starts, and folders are rescanned if macOS drops file system events
+- **Live config** — Changes to the config take effect without restarting the watcher
 - **Flexible watch paths** — Watch folders with or without their subfolders, and exclude the ones you don't want
 - **Protect patterns** — Never rename items inside apps, photo libraries, hidden folders, and system locations
 - **Manual conversion** — Convert filenames between NFD and NFC, individually or recursively
@@ -58,7 +60,7 @@ The Config tab has two views: **Watch paths** and **Protect patterns**. Press `w
 | `watch_top_level` | Converts only the items directly inside the directory |
 | `exclude` | Leaves the directory, its own name, and everything inside it untouched |
 
-When entries overlap, the more specific (deeper) one wins. A watched directory's own name is not changed by its own entry.
+When entries overlap, the more specific (deeper) one wins. A configured directory's own name, and the names of the folders that contain it, are never changed, so the configured paths keep matching.
 
 **Protect patterns** are items that are never renamed, by the watcher or by manual conversion while Protect is on. A pattern is either:
 
@@ -69,9 +71,13 @@ Matching ignores letter case and Unicode normalization. Patterns only apply insi
 
 `exclude` only limits what the watcher monitors, while protect patterns also apply to manual conversion.
 
+Changes apply right away, whether they are made in the TUI, with the CLI, or by editing the config file. When a change starts covering new places, those are scanned. If the file cannot be read, the watcher keeps the previous config. Run `nfd2nfc config check <path>` to see what the watcher does with a path and which rule decides it.
+
 The config file is `~/.config/nfd2nfc/config.toml`:
 
 ```toml
+config_version = 3
+
 protect_patterns = [
     "~/Library",
     ".*",
@@ -97,7 +103,7 @@ The Logs tab lets you browse past watcher logs and follow new entries in real ti
 
 <img src="https://github.com/elgar328/nfd2nfc/releases/download/assets/browser.png" alt="Browser" width="750" />
 
-The Browser tab lets you inspect files and directories for their Unicode normalization form and convert them directly. The watcher only picks up newly created or modified files, so use this tab to convert any existing NFD names.
+The Browser tab lets you inspect files and directories for their Unicode normalization form and convert them directly. The watcher also converts existing names in watched directories when it starts, so use this tab for places it does not watch or to convert names to NFD.
 
 Folder conversions skip items that match protect patterns while **Protect** is on. Press `p` to turn it off and convert protected items as well. It turns back on when you leave the tab.
 
@@ -114,6 +120,7 @@ nfd2nfc config remove <index> [--dry-run] [--json]
 nfd2nfc config protect list [--json]
 nfd2nfc config protect add|remove <pattern> [--dry-run] [--json]
 nfd2nfc config protect reset [--dry-run] [--json]
+nfd2nfc config check <path>... [--json]
 nfd2nfc convert <path> [--mode name|top_level|recursive] [--target nfc|nfd] [--no-protect] [--dry-run] [--json]
 nfd2nfc log show [--last 30m] [--json]
 nfd2nfc log stream [--json]
@@ -128,6 +135,7 @@ Version:          3.0.0
 Binary:           /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc
 Watcher binary:   /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc-watcher
 Config:           ~/.config/nfd2nfc/config.toml
+Config applied:   yes
 Plist:            ~/Library/LaunchAgents/io.github.elgar328.nfd2nfc.plist
 Registered paths: 6 total (4 active, 1 redundant, 1 not found)
 Protect patterns: 16
@@ -138,6 +146,8 @@ Update:           up to date
 ## Limitations
 
 nfd2nfc solves the root cause of filenames breaking across operating systems — macOS storing them in NFD. However, other software (browsers, email services, cloud storage, messaging apps, archive tools, etc.) may independently convert filenames to NFD when transferring files. This is application-level behavior outside the scope of nfd2nfc.
+
+Names on HFS+ volumes are not converted, because HFS+ always stores names decomposed.
 
 ## Installation
 
@@ -187,7 +197,7 @@ brew upgrade nfd2nfc
 
 If you have granted Full Disk Access, you must reconfigure it after upgrading.
 
-**Upgrading from 2.x:** version 3.0 changes the config format. The first time you run `nfd2nfc` after upgrading, your config is converted automatically (`ignore` → `exclude`, `children` → `watch_top_level`) and the default protect patterns are added. The previous file is kept as `~/.config/nfd2nfc/config.toml.bak`.
+**Upgrading from 2.x:** version 3.0 changes the config format. The first time you run `nfd2nfc` after upgrading, your config is converted automatically (`ignore` → `exclude`, `children` → `watch_top_level`) and the default protect patterns are added. The previous file is kept as `~/.config/nfd2nfc/config.toml.v2.bak`. The first time the watcher starts after upgrading, it also converts NFD names that already exist in your watched directories. If you grant Full Disk Access after that, restart the watcher so that this scan runs again.
 
 ## Uninstallation
 

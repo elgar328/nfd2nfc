@@ -31,6 +31,8 @@ macOS는 파일명을 NFD로 저장하지만, Windows와 Linux는 NFC를 사용�
 ## 주요 기능
 
 - **실시간 감시** — NFD 파일명이 생성되면 즉시 NFC로 변환
+- **놓치지 않는 변환** — 감시 폴더로 옮기거나 복사하거나 압축을 푼 폴더는 안의 항목까지 변환하고, watcher가 꺼져 있던 동안 생긴 이름은 시작할 때 변환하며, macOS가 파일 시스템 이벤트를 놓치면 다시 스캔
+- **즉시 적용되는 설정** — watcher를 재시작하지 않아도 설정 변경이 바로 반영
 - **감시 경로 설정** — 폴더를 하위 폴더까지 또는 바로 아래 항목만 감시하고, 원하지 않는 폴더는 제외
 - **보호 패턴** — 앱, 사진 보관함, 숨김 폴더, 시스템 위치 안의 항목은 이름을 바꾸지 않음
 - **수동 변환** — 파일명을 NFD/NFC 간 변환, 폴더 단위 재귀 변환 지원
@@ -58,7 +60,7 @@ Config 탭은 **Watch paths**와 **Protect patterns** 두 화면으로 구성됩
 | `watch_top_level` | 디렉토리 바로 아래 항목만 변환 |
 | `exclude` | 디렉토리 자신의 이름과 그 안의 모든 항목을 건드리지 않음 |
 
-항목이 겹치면 더 안쪽(구체적인) 항목의 설정을 따릅니다. 감시 디렉토리 자신의 이름은 그 항목으로는 바뀌지 않습니다.
+항목이 겹치면 더 안쪽(구체적인) 항목의 설정을 따릅니다. 등록한 디렉토리 자신의 이름과 그 디렉토리를 담고 있는 상위 폴더의 이름은 바꾸지 않습니다. 그래야 등록한 경로가 계속 맞습니다.
 
 **Protect patterns**는 watcher와 수동 변환(Protect가 켜져 있을 때) 모두에서 절대 이름을 바꾸지 않는 항목입니다. 패턴은 두 종류입니다.
 
@@ -69,9 +71,13 @@ Config 탭은 **Watch paths**와 **Protect patterns** 두 화면으로 구성됩
 
 `exclude`는 watcher의 감시 범위만 제한하지만, 보호 패턴은 수동 변환에도 적용됩니다.
 
+설정 변경은 TUI, CLI, 설정 파일 직접 수정 중 어느 방법이든 바로 적용됩니다. 변경으로 새로 감시하게 된 곳은 스캔합니다. 설정 파일을 읽을 수 없으면 watcher는 이전 설정을 유지합니다. 어떤 경로를 watcher가 어떻게 처리하는지, 어느 규칙 때문인지는 `nfd2nfc config check <경로>`로 확인할 수 있습니다.
+
 설정 파일은 `~/.config/nfd2nfc/config.toml`입니다.
 
 ```toml
+config_version = 3
+
 protect_patterns = [
     "~/Library",
     ".*",
@@ -97,7 +103,7 @@ Logs 탭에서 과거 watcher 로그를 조회하거나 실시간으로 확인�
 
 <img src="https://github.com/elgar328/nfd2nfc/releases/download/assets/browser.png" alt="Browser" width="750" />
 
-Browser 탭에서 파일과 디렉토리의 정규화 형식(NFD/NFC)을 확인하고 직접 변환할 수 있습니다. Watcher는 새로 생성/수정된 파일만 감지하므로, 기존 NFD 파일명은 이 탭에서 변환하세요.
+Browser 탭에서 파일과 디렉토리의 정규화 형식(NFD/NFC)을 확인하고 직접 변환할 수 있습니다. Watcher는 시작할 때 감시 디렉토리에 이미 있는 이름도 변환하므로, 이 탭은 감시하지 않는 위치를 변환하거나 NFD로 변환할 때 사용하세요.
 
 **Protect**가 켜져 있으면 폴더 변환 시 보호 패턴에 해당하는 항목을 건너뜁니다. `p` 키로 끄면 보호된 항목까지 변환하며, 탭을 벗어나면 다시 켜집니다.
 
@@ -114,6 +120,7 @@ nfd2nfc config remove <index> [--dry-run] [--json]
 nfd2nfc config protect list [--json]
 nfd2nfc config protect add|remove <pattern> [--dry-run] [--json]
 nfd2nfc config protect reset [--dry-run] [--json]
+nfd2nfc config check <path>... [--json]
 nfd2nfc convert <path> [--mode name|top_level|recursive] [--target nfc|nfd] [--no-protect] [--dry-run] [--json]
 nfd2nfc log show [--last 30m] [--json]
 nfd2nfc log stream [--json]
@@ -128,6 +135,7 @@ Version:          3.0.0
 Binary:           /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc
 Watcher binary:   /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc-watcher
 Config:           ~/.config/nfd2nfc/config.toml
+Config applied:   yes
 Plist:            ~/Library/LaunchAgents/io.github.elgar328.nfd2nfc.plist
 Registered paths: 6 total (4 active, 1 redundant, 1 not found)
 Protect patterns: 16
@@ -138,6 +146,8 @@ Update:           up to date
 ## 제한 사항
 
 nfd2nfc는 macOS가 파일명을 NFD로 저장하여 다른 OS에서 파일명이 깨지는 문제를 근본적으로 해결합니다. 다만 브라우저, 이메일 서비스, 클라우드 스토리지, 메시징 앱, 압축 도구 등은 파일을 주고받는 과정에서 자체적으로 파일명을 NFD로 변환할 수 있습니다. 이는 각 앱 고유의 동작으로, nfd2nfc가 관여할 수 없는 영역입니다.
+
+HFS+ 볼륨은 이름을 항상 분해형으로 저장하므로, HFS+ 볼륨의 이름은 변환하지 않습니다.
 
 ## 설치 방법
 
@@ -187,7 +197,7 @@ brew upgrade nfd2nfc
 
 전체 디스크 접근 권한을 사용 중이라면, 업그레이드 후 해당 권한을 다시 설정해야 합니다.
 
-**2.x에서 업그레이드하는 경우:** 3.0부터 설정 파일 형식이 바뀌었습니다. 업그레이드 후 `nfd2nfc`를 처음 실행하면 설정이 자동으로 변환되고(`ignore` → `exclude`, `children` → `watch_top_level`) 기본 보호 패턴이 추가됩니다. 이전 파일은 `~/.config/nfd2nfc/config.toml.bak`으로 보관됩니다.
+**2.x에서 업그레이드하는 경우:** 3.0부터 설정 파일 형식이 바뀌었습니다. 업그레이드 후 `nfd2nfc`를 처음 실행하면 설정이 자동으로 변환되고(`ignore` → `exclude`, `children` → `watch_top_level`) 기본 보호 패턴이 추가됩니다. 이전 파일은 `~/.config/nfd2nfc/config.toml.v2.bak`으로 보관됩니다. 업그레이드 후 watcher가 처음 시작할 때 감시 디렉토리에 이미 있는 NFD 이름도 변환합니다. 그 뒤에 전체 디스크 접근 권한을 부여했다면 watcher를 재시작해 이 스캔을 다시 실행하세요.
 
 ## 제거 방법
 
