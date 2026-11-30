@@ -16,7 +16,7 @@ use nfd2nfc_core::config::PathAction;
 use nfd2nfc_core::scan::{
     self, RulesCell, ScanJob, ScanOptions, ScanRules, ScanStats, WalkControl,
 };
-use nfd2nfc_core::utils::abbreviate_home_path;
+use nfd2nfc_core::utils::{abbreviate_home_path, prefer_firmlink_path};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -710,6 +710,25 @@ fn set_thread_policies(lane: usize) {
     set_scan_thread_policies(lane == SLOW);
 }
 
+/// Jobs that rescan after FSEvents reported dropped events at `path`. A path that is
+/// not inside a watched folder and holds none (a form the rules do not recognize)
+/// rescans every watched folder, so nothing that was missed is left out.
+pub fn dropped_jobs(path: &Path, rules: &ScanRules) -> Vec<ScanJob> {
+    let path = prefer_firmlink_path(path.to_path_buf());
+    let related = rules
+        .entries()
+        .iter()
+        .any(|e| path.starts_with(&e.canonical) || e.canonical.starts_with(&path));
+    if !related {
+        warn!(
+            "Events were dropped at {}, outside the watch paths. Rescanning watch paths.",
+            abbreviate_home_path(&path)
+        );
+        return rules.startup_jobs();
+    }
+    rescan_jobs(Some(&path), rules)
+}
+
 /// Jobs that rescan after FSEvents reported dropped events at `path`, or a change of
 /// the watch root `path` (`None` when our own channel overflowed and the path is
 /// unknown).
@@ -997,6 +1016,46 @@ mod tests {
         let dir = job.dir().to_path_buf();
         q.finish(SLOW, kind, rescan, &dir, Ok(scan::RunResult::default()));
         assert!(q.lock().recent_rescans.contains_key(Path::new("/w")));
+    }
+
+    #[test]
+    fn dropped_events_outside_the_rules_rescan_everything() {
+        let r = rules(&[("/w", PathAction::Watch), ("/t", PathAction::WatchTopLevel)]);
+        let jobs = |p: &str| {
+            let mut v: Vec<String> = dropped_jobs(Path::new(p), &r)
+                .iter()
+                .map(|j| format!("{:?}", j))
+                .collect();
+            v.sort();
+            v
+        };
+        let everything = vec!["Children(\"/t\")".to_string(), "Tree(\"/w\")".to_string()];
+        assert_eq!(jobs("/elsewhere/x"), everything);
+        // Inside a top-level entry: only a name there (of the folder, since the
+        // path does not exist), as before.
+        assert_eq!(jobs("/t/a/b"), vec!["Name(\"/t/a\")".to_string()]);
+        // A parent of watched folders covers them.
+        assert!(jobs("/").contains(&"Tree(\"/w\")".to_string()));
+    }
+
+    #[test]
+    fn dropped_events_under_the_data_volume_path_match_firmlinked_entries() {
+        let home = std::fs::canonicalize(&*nfd2nfc_core::constants::HOME_DIR).unwrap();
+        let home_str = home.to_string_lossy().to_string();
+        let r = rules(&[(home_str.as_str(), PathAction::Watch)]);
+        let long = Path::new("/System/Volumes/Data").join(home.strip_prefix("/").unwrap());
+        let jobs = dropped_jobs(&long, &r);
+        assert!(
+            jobs.iter()
+                .any(|j| matches!(j, ScanJob::Tree(p) if *p == home)),
+            "{jobs:?}"
+        );
+        assert!(
+            !jobs
+                .iter()
+                .any(|j| j.dir().starts_with("/System/Volumes/Data")),
+            "{jobs:?}"
+        );
     }
 
     #[test]

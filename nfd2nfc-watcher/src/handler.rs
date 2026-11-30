@@ -1,9 +1,12 @@
 use log::{error, info};
+use nfd2nfc_core::config;
 use nfd2nfc_core::normalizer::{
     NormalizationTarget, RenameOutcome, get_actual_file_name, rename_checked,
 };
+use nfd2nfc_core::scan::RulesCell;
 use nfd2nfc_core::utils::abbreviate_home_path;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What happened to one event path.
 #[derive(Debug, PartialEq, Eq)]
@@ -37,8 +40,9 @@ async fn get_actual_name(path: &Path) -> Result<String, Handled> {
     }
 }
 
-/// Convert the name at `path` to NFC if it is stored in another form.
-pub async fn handle_event(path: PathBuf) -> Handled {
+/// Convert the name at `path` to NFC if it is stored in another form and the rules
+/// in effect right before the rename still allow it.
+pub async fn handle_event(path: PathBuf, rules: Arc<RulesCell>) -> Handled {
     let actual_name = match get_actual_name(&path).await {
         Ok(name) => name,
         Err(handled) => return handled,
@@ -51,9 +55,17 @@ pub async fn handle_event(path: PathBuf) -> Handled {
 
     let nfc_name = target.convert(&actual_name);
     let actual_path = path.with_file_name(&actual_name);
-    let outcome = tokio::task::spawn_blocking(move || rename_checked(&actual_path, &nfc_name))
-        .await
-        .unwrap_or_else(|e| RenameOutcome::Failed(std::io::Error::other(e.to_string())));
+    let event_path = path.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let (_, now) = rules.snapshot();
+        config::should_convert(&event_path, now.entries(), now.protect())
+            .then(|| rename_checked(&actual_path, &nfc_name))
+    })
+    .await
+    .unwrap_or_else(|e| Some(RenameOutcome::Failed(std::io::Error::other(e.to_string()))));
+    let Some(outcome) = outcome else {
+        return Handled::Unchanged { failed: false };
+    };
 
     match outcome {
         RenameOutcome::Renamed(new_path) => {

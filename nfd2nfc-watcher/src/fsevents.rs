@@ -102,7 +102,8 @@ pub fn keep(path: &Path, flags: u32, roots: &[Root]) -> bool {
     arrival || name_needs_conversion(path)
 }
 
-fn name_needs_conversion(path: &Path) -> bool {
+/// Whether the last component of `path` is a name that is not NFC.
+pub(crate) fn name_needs_conversion(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| !n.is_ascii() && !nfd2nfc_core::is_nfc(n))

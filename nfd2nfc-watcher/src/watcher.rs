@@ -1,7 +1,7 @@
-use crate::fsevents::{self, Batch, EventStream, Root, Sink};
+use crate::fsevents::{self, Batch, EventStream, Root, Sink, name_needs_conversion};
 use crate::handler::{self, Handled};
 use crate::resume::{self, ResumeState};
-use crate::scanner::{Kind, ScanQueue, rescan_jobs};
+use crate::scanner::{Kind, ScanQueue, dropped_jobs, rescan_jobs};
 use log::{debug, error, info, warn};
 use nfd2nfc_core::config::{self, ActiveEntry, Config, PathAction};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH, PLIST_PATH};
@@ -103,15 +103,19 @@ fn spawn_heartbeat_task(
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
         loop {
             interval.tick().await;
-            if STOPPING.load(Ordering::Acquire) {
-                return;
-            }
-            let text = heartbeat.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Err(e) = write_heartbeat(&text)
-                && e.kind() == std::io::ErrorKind::NotFound
-                && let Some(dir) = &heartbeat_dir
             {
-                let _ = std::fs::create_dir_all(dir);
+                // Checked and written under the lock that stopping takes to remove the
+                // file, so a write never lands after the removal.
+                let text = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
+                if STOPPING.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Err(e) = write_heartbeat(&text)
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && let Some(dir) = &heartbeat_dir
+                {
+                    let _ = std::fs::create_dir_all(dir);
+                }
             }
             let now = config_stamp();
             if now != stamp {
@@ -149,12 +153,20 @@ pub(crate) struct Seen {
     pub flags: u32,
 }
 
-/// What `merge_batch` found besides the merged paths.
+/// What `merge_batch` found besides the merged paths: places where changes may have
+/// gone unreported.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Merged {
-    /// Paths to rescan: dropped-event notices, and watch roots that were moved,
-    /// replaced or deleted (changes below them may have gone unreported).
-    pub rescan: Vec<PathBuf>,
+    /// Dropped-event notices.
+    pub dropped: Vec<PathBuf>,
+    /// Watch roots that were moved, replaced or deleted.
+    pub root_changed: Vec<PathBuf>,
+}
+
+impl Merged {
+    pub fn is_empty(&self) -> bool {
+        self.dropped.is_empty() && self.root_changed.is_empty()
+    }
 }
 
 /// Merge a batch into the pending map.
@@ -165,8 +177,12 @@ pub(crate) struct Merged {
 pub(crate) fn merge_batch(pending: &mut HashMap<PathBuf, Seen>, batch: Batch) -> Merged {
     let mut merged = Merged::default();
     for event in batch {
-        if event.has(fsevents::DROPPED | fsevents::ROOT_CHANGED) {
-            merged.rescan.push(event.path);
+        if event.has(fsevents::DROPPED) {
+            merged.dropped.push(event.path);
+            continue;
+        }
+        if event.has(fsevents::ROOT_CHANGED) {
+            merged.root_changed.push(event.path);
             continue;
         }
         pending.entry(event.path).or_default().flags |= event.flags;
@@ -191,20 +207,47 @@ impl Drop for ClearOnDrop {
     }
 }
 
-/// Counts a rename task from before it is spawned until it ends.
-struct InFlight(Arc<AtomicUsize>);
+/// Counts a task from before it is spawned until it ends. A task that ends without
+/// calling `done` (it panicked or was cancelled) marks the run dirty: its work may
+/// be unfinished.
+struct InFlight {
+    count: Arc<AtomicUsize>,
+    dirty: Arc<AtomicBool>,
+    done: bool,
+}
 
 impl InFlight {
-    fn new(counter: &Arc<AtomicUsize>) -> InFlight {
-        counter.fetch_add(1, Ordering::AcqRel);
-        InFlight(counter.clone())
+    fn new(h: &Handling) -> InFlight {
+        h.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlight {
+            count: h.in_flight.clone(),
+            dirty: h.dirty.clone(),
+            done: false,
+        }
+    }
+
+    fn done(mut self) {
+        self.done = true;
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        // Marked before the count drops, which `resume_state` reads first.
+        if !self.done {
+            mark_dirty(&self.dirty, "a task ended unexpectedly");
+        }
+        self.count.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Run blocking work off the event loop, counted as in flight.
+fn spawn_counted(h: &Handling, f: impl FnOnce() + Send + 'static) {
+    let in_flight = InFlight::new(h);
+    tokio::task::spawn_blocking(move || {
+        f();
+        in_flight.done();
+    });
 }
 
 /// What event handling needs besides the rules.
@@ -215,14 +258,19 @@ pub(crate) struct Handling {
     pub dirty: Arc<AtomicBool>,
 }
 
-fn name_needs_conversion(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| !n.is_ascii() && !nfd2nfc_core::is_nfc(n))
-}
+/// A folder that may have arrived, to be checked off the event loop:
+/// (path, reported as created only).
+type ArrivalCheck = (PathBuf, bool);
 
-/// Handle the merged events of one path.
-fn process_path(path: PathBuf, seen: Seen, rules: &ScanRules, h: &Handling) {
+/// Handle the merged events of one path. Returns a folder to check for an arrival
+/// scan (it touches the disk, so the caller batches these off the event loop).
+#[must_use]
+fn process_path(
+    path: PathBuf,
+    seen: Seen,
+    rules: &ScanRules,
+    h: &Handling,
+) -> Option<ArrivalCheck> {
     let queue = &h.queue;
     let flags = seen.flags;
     let arrived = flags & fsevents::IS_DIR != 0
@@ -241,32 +289,78 @@ fn process_path(path: PathBuf, seen: Seen, rules: &ScanRules, h: &Handling) {
         let sem = h.semaphore.clone();
         let queue = queue.clone();
         let dirty = h.dirty.clone();
-        let in_flight = InFlight::new(&h.in_flight);
+        let in_flight = InFlight::new(h);
         spawn(async move {
-            let _in_flight = in_flight;
             let _permit = sem.acquire_owned().await.unwrap();
-            // The rules may have changed while this task waited for its turn.
-            let (_, now) = queue.rules().snapshot();
-            let handled = if config::should_convert(&path, now.entries(), now.protect()) {
-                handler::handle_event(path.clone()).await
-            } else {
-                Handled::Unchanged { failed: false }
-            };
+            // The rules are checked again right before renaming: they may have
+            // changed while this task waited.
+            let handled = handler::handle_event(path.clone(), queue.rules().clone()).await;
             if let Handled::Unchanged { failed: true } = handled {
                 mark_dirty(&dirty, "a name could not be converted");
             }
             if scan_inside {
-                match handled {
-                    Handled::Renamed(new) => queue.request_arrival(new, created_only),
+                let queue = queue.clone();
+                let arrived = match handled {
+                    Handled::Renamed(new) => Some(new),
                     // Not renamed (e.g. skipped): its contents still need a look.
-                    Handled::Unchanged { .. } => queue.request_arrival(path, created_only),
-                    Handled::Gone => {}
+                    Handled::Unchanged { .. } => Some(path),
+                    Handled::Gone => None,
+                };
+                if let Some(dir) = arrived {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        queue.request_arrival(dir, created_only)
+                    })
+                    .await;
                 }
             }
+            in_flight.done();
         });
-    } else if scan_inside && std::fs::symlink_metadata(&path).is_ok() {
-        queue.request_arrival(path, created_only);
+        None
+    } else if scan_inside {
+        Some((path, created_only))
+    } else {
+        None
     }
+}
+
+/// Queue arrival scans for the folders that still exist, off the event loop.
+fn spawn_arrival_checks(checks: Vec<ArrivalCheck>, h: &Handling) {
+    if checks.is_empty() {
+        return;
+    }
+    let queue = h.queue.clone();
+    spawn_counted(h, move || {
+        for (path, created_only) in checks {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                queue.request_arrival(path, created_only);
+            }
+        }
+    });
+}
+
+/// Queue rescans for places where changes may have gone unreported, off the event
+/// loop (finding the jobs looks at the disk).
+fn spawn_rescans(merged: Merged, h: &Handling) {
+    if merged.is_empty() {
+        return;
+    }
+    let queue = h.queue.clone();
+    spawn_counted(h, move || {
+        let (_, rules) = queue.rules().snapshot();
+        let jobs = merged
+            .dropped
+            .iter()
+            .flat_map(|p| dropped_jobs(p, &rules))
+            .chain(
+                merged
+                    .root_changed
+                    .iter()
+                    .flat_map(|p| rescan_jobs(Some(p), &rules)),
+            );
+        for job in jobs {
+            queue.request(job, Kind::Rescan);
+        }
+    });
 }
 
 // === Startup scan bookkeeping ===
@@ -402,12 +496,16 @@ impl Active {
     }
 }
 
-/// Results of work done off the event loop, with the epoch they started from.
+/// Entries with the inode of their folder (see `with_inodes`).
+type RootInodes = Vec<(ActiveEntry, u64)>;
+
+/// Results of work done off the event loop, with the inodes of the config's entry
+/// folders and the epoch they started from.
 enum Background {
     /// The config file was read again.
-    Reloaded(Loaded, u64),
+    Reloaded(Loaded, RootInodes, u64),
     /// The applied config with its paths checked again on disk.
-    Revalidated(Config, u64),
+    Revalidated(Config, RootInodes, u64),
 }
 
 /// Shared handles the background results are applied with.
@@ -420,11 +518,11 @@ struct Apply<'a> {
 
 fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
     match result {
-        Background::Reloaded(_, epoch) if epoch != active.epoch => {
+        Background::Reloaded(_, _, epoch) if epoch != active.epoch => {
             // Read while another config was being applied: read the file again.
             ctx.config_changed.notify_one();
         }
-        Background::Reloaded(loaded, _) => {
+        Background::Reloaded(loaded, inodes, _) => {
             if (&loaded.text, &loaded.hash) == (&active.seen.0, &active.seen.1) {
                 return;
             }
@@ -435,6 +533,7 @@ fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
                     apply_config(
                         active,
                         loaded.config,
+                        inodes,
                         ctx.queue,
                         ctx.sink,
                         "reloaded config",
@@ -446,15 +545,22 @@ fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
             }
         }
         // Checked against a config that has been replaced since: drop it.
-        Background::Revalidated(_, epoch) if epoch != active.epoch => {}
-        Background::Revalidated(config, _) => {
+        Background::Revalidated(_, _, epoch) if epoch != active.epoch => {}
+        Background::Revalidated(config, inodes, _) => {
             let entries: HashSet<ActiveEntry> = config.active_entries().into_iter().collect();
             let current: HashSet<ActiveEntry> = active.entries.iter().cloned().collect();
             let protect = config.watch_protect_rules();
             let protect_changed =
                 active.protect.loses_any(&protect) || protect.loses_any(&active.protect);
             if entries != current || protect_changed {
-                apply_config(active, config, ctx.queue, ctx.sink, "updated watch paths");
+                apply_config(
+                    active,
+                    config,
+                    inodes,
+                    ctx.queue,
+                    ctx.sink,
+                    "updated watch paths",
+                );
             }
         }
     }
@@ -598,8 +704,16 @@ fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
 }
 
 /// Switch to `config`: update the stream if the watched folders changed, install the
-/// new rules, and scan only where the rules changed.
-fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &Sink, event: &str) {
+/// new rules, and scan only where the rules changed. `root_inodes` are the config's
+/// entries with their inodes, looked up off the event loop.
+fn apply_config(
+    active: &mut Active,
+    config: Config,
+    root_inodes: RootInodes,
+    queue: &ScanQueue,
+    sink: &Sink,
+    event: &str,
+) {
     let entries = config.active_entries();
     let protect = config.watch_protect_rules();
     let roots = watch_roots(&entries);
@@ -654,7 +768,7 @@ fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &S
     }
 
     log_watch_summary(event, &entries);
-    active.root_inodes = with_inodes(&entries);
+    active.root_inodes = root_inodes;
     active.config = config;
     active.entries = entries;
     active.protect = protect;
@@ -760,13 +874,15 @@ async fn save_on_stop(
     loop {
         let (_, rules) = h.queue.rules().snapshot();
         while let Ok(batch) = rx.try_recv() {
-            if !merge_batch(pending, batch).rescan.is_empty() {
+            if !merge_batch(pending, batch).is_empty() {
                 mark_dirty(&h.dirty, "events arrived while stopping");
             }
         }
-        for (path, seen) in pending.drain() {
-            process_path(path, seen, &rules, h);
-        }
+        let checks = pending
+            .drain()
+            .filter_map(|(path, seen)| process_path(path, seen, &rules, h))
+            .collect();
+        spawn_arrival_checks(checks, h);
         if active.dirty.load(Ordering::Acquire) || h.queue.dirty() {
             debug!("Not saving the change history position: something went wrong.");
             resume::discard();
@@ -915,13 +1031,8 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     loop {
         tokio::select! {
             Some(batch) = rx.recv() => {
-                let (_, rules) = queue.rules().snapshot();
                 revalidate_now |= batch.iter().any(|e| e.has(fsevents::ROOT_CHANGED));
-                for path in merge_batch(&mut pending, batch).rescan {
-                    for job in rescan_jobs(Some(&path), &rules) {
-                        queue.request(job, Kind::Rescan);
-                    }
-                }
+                spawn_rescans(merge_batch(&mut pending, batch), &handling);
             }
             _ = debounce_timer.tick() => {
                 let (_, rules) = queue.rules().snapshot();
@@ -933,9 +1044,11 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                         queue.request(job, Kind::Rescan);
                     }
                 }
-                for (path, seen) in pending.drain() {
-                    process_path(path, seen, &rules, &handling);
-                }
+                let checks = pending
+                    .drain()
+                    .filter_map(|(path, seen)| process_path(path, seen, &rules, &handling))
+                    .collect();
+                spawn_arrival_checks(checks, &handling);
                 check_replay(&mut active, &queue, &sink);
                 if std::mem::take(&mut revalidate_now) {
                     revalidate_timer.reset_immediately();
@@ -944,9 +1057,10 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             _ = config_changed.notified() => {
                 let tx = bg_tx.clone();
                 let epoch = active.epoch;
-                tokio::task::spawn_blocking(move || {
+                spawn_counted(&handling, move || {
                     let loaded = load_config_file(&CONFIG_PATH);
-                    let _ = tx.blocking_send(Background::Reloaded(loaded, epoch));
+                    let inodes = with_inodes(&loaded.config.active_entries());
+                    let _ = tx.blocking_send(Background::Reloaded(loaded, inodes, epoch));
                 });
             }
             _ = revalidate_timer.tick() => {
@@ -958,12 +1072,13 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                     let epoch = active.epoch;
                     let mut config = active.config.clone();
                     let busy = ClearOnDrop(revalidating.clone());
-                    tokio::task::spawn_blocking(move || {
+                    spawn_counted(&handling, move || {
                         config.refresh_statuses();
+                        let inodes = with_inodes(&config.active_entries());
                         // Cleared before the result is sent, so the next one can start
                         // as soon as this result is seen.
                         drop(busy);
-                        let _ = tx.blocking_send(Background::Revalidated(config, epoch));
+                        let _ = tx.blocking_send(Background::Revalidated(config, inodes, epoch));
                     });
                 }
             }
@@ -983,8 +1098,11 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             }
             _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
                 info!("Stopping.");
-                STOPPING.store(true, Ordering::Release);
-                let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
+                {
+                    let _heartbeat = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
+                    STOPPING.store(true, Ordering::Release);
+                    let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
+                }
                 save_on_stop(&active, &handling, &mut rx, &mut pending, &sink).await;
                 end_startup_scan();
                 std::process::exit(0);
@@ -1056,7 +1174,8 @@ mod tests {
             active.entries.clone(),
             active.protect.clone(),
         ))));
-        apply_config(active, config, &queue, sink, "test");
+        let inodes = with_inodes(&config.active_entries());
+        apply_config(active, config, inodes, &queue, sink, "test");
         queue.pending_jobs()
     }
 
@@ -1112,14 +1231,18 @@ mod tests {
         // Started before the last apply (epoch 2): ignored.
         handle_background(
             &mut active,
-            Background::Revalidated(watching.clone(), 2),
+            Background::Revalidated(watching.clone(), Vec::new(), 2),
             &ctx,
         );
         assert!(active.entries.is_empty());
         assert_eq!(active.epoch, 3);
 
         // Current: applied, and the epoch moves on.
-        handle_background(&mut active, Background::Revalidated(watching, 3), &ctx);
+        handle_background(
+            &mut active,
+            Background::Revalidated(watching, Vec::new(), 3),
+            &ctx,
+        );
         assert_eq!(active.entries.len(), 1);
         assert_eq!(active.epoch, 4);
     }
@@ -1142,6 +1265,7 @@ mod tests {
         apply_config(
             &mut active,
             config_of(&[(dir.as_path(), PathAction::Watch)], &[]),
+            Vec::new(),
             &queue,
             &sink,
             "test",
@@ -1154,7 +1278,11 @@ mod tests {
             hash: CONFIG_HASH_INVALID.to_string(),
             error: Some("denied".to_string()),
         };
-        handle_background(&mut active, Background::Reloaded(unreadable, epoch), &ctx);
+        handle_background(
+            &mut active,
+            Background::Reloaded(unreadable, Vec::new(), epoch),
+            &ctx,
+        );
         assert_eq!(active.entries.len(), 1);
         // Then it is deleted: no paths any more.
         let missing = Loaded {
@@ -1163,9 +1291,61 @@ mod tests {
             hash: CONFIG_HASH_NONE.to_string(),
             error: None,
         };
-        handle_background(&mut active, Background::Reloaded(missing, epoch), &ctx);
+        handle_background(
+            &mut active,
+            Background::Reloaded(missing, Vec::new(), epoch),
+            &ctx,
+        );
         assert!(active.entries.is_empty());
         assert_eq!(active.applied_hash, CONFIG_HASH_NONE);
+    }
+
+    fn test_handling() -> Handling {
+        Handling {
+            queue: ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&Config::default())))),
+            semaphore: Arc::new(Semaphore::new(1)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn finished_task_leaves_the_run_clean() {
+        let h = test_handling();
+        let in_flight = InFlight::new(&h);
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 1);
+        in_flight.done();
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+        assert!(!h.dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn panicking_blocking_task_marks_the_run_dirty() {
+        let h = test_handling();
+        let in_flight = InFlight::new(&h);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _in_flight = in_flight;
+            panic!("test panic");
+        }));
+        assert!(result.is_err());
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+        assert!(h.dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn panicking_async_task_marks_the_run_dirty() {
+        let h = test_handling();
+        let in_flight = InFlight::new(&h);
+        let task = spawn(async move {
+            tokio::task::yield_now().await;
+            if std::hint::black_box(true) {
+                panic!("test panic");
+            }
+            in_flight.done();
+        });
+        assert!(task.await.is_err());
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+        assert!(h.dirty.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1200,7 +1380,8 @@ mod tests {
                 ev(&new, RENAMED | IS_DIR, 6),
             ],
         );
-        assert_eq!(merged.rescan, vec![PathBuf::from("/"), PathBuf::from("/w")]);
+        assert_eq!(merged.dropped, vec![PathBuf::from("/")]);
+        assert_eq!(merged.root_changed, vec![PathBuf::from("/w")]);
         assert_eq!(pending[&new].flags, CREATED | IS_DIR | RENAMED);
         // Both halves of a rename are kept; the new path gets its scan.
         assert_eq!(pending[&old].flags, RENAMED | IS_DIR);
