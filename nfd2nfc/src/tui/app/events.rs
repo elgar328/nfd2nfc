@@ -251,8 +251,8 @@ pub fn process_action(app: &mut App, action: Action) {
                 daemon_controller::try_restart_watcher,
             );
         }
-        Action::ConfigSaved => {
-            app.show_toast("Config saved".to_string(), false);
+        Action::ConfigSaved(label) => {
+            app.show_toast(format!("{label} saved"), false);
             if app.watcher_running {
                 spawn_watcher_op(
                     app,
@@ -261,9 +261,10 @@ pub fn process_action(app: &mut App, action: Action) {
                 );
             }
         }
-        Action::ReloadConfig => {
-            app.config.reload();
-            app.show_toast("Changes cancelled".to_string(), false);
+        Action::CancelConfigChanges => {
+            app.config.cancel_current_view();
+            let label = app.config.view.label();
+            app.show_toast(format!("{label}: changes cancelled"), false);
         }
     }
 }

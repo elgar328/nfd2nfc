@@ -84,9 +84,9 @@ pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) 
             })
         }
         KeyCode::Char('s') => {
-            if state.has_changes() {
-                match state.save() {
-                    Ok(_) => Some(Action::ConfigSaved),
+            if state.current_changed() {
+                match state.save_current_view() {
+                    Ok(label) => Some(Action::ConfigSaved(label)),
                     Err(e) => Some(Action::ShowToast {
                         message: e,
                         is_error: true,
@@ -97,8 +97,8 @@ pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) 
             }
         }
         KeyCode::Esc => {
-            if state.has_changes() {
-                Some(Action::ReloadConfig)
+            if state.current_changed() {
+                Some(Action::CancelConfigChanges)
             } else {
                 None
             }

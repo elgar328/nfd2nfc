@@ -124,9 +124,9 @@ impl PathStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             PathStatus::Active => "Active",
-            PathStatus::NotFound => "Not Found",
-            PathStatus::NotADirectory => "Not a Dir",
-            PathStatus::PermissionDenied => "No Access",
+            PathStatus::NotFound => "Not found",
+            PathStatus::NotADirectory => "Not a dir",
+            PathStatus::PermissionDenied => "No access",
             PathStatus::Redundant(_) => "Redundant",
             PathStatus::Duplicate(_) => "Duplicate",
         }

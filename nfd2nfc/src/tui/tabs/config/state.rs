@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ratatui::widgets::TableState;
 
-use nfd2nfc_core::config::{Config, PathAction, PathEntry, load_config};
+use nfd2nfc_core::config::{Config, PathAction, PathEntry, load_config_from};
 use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::protect::ProtectPattern;
 
@@ -20,6 +20,15 @@ const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 pub enum ConfigView {
     Paths,
     Protect,
+}
+
+impl ConfigView {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConfigView::Paths => "Watch paths",
+            ConfigView::Protect => "Protect patterns",
+        }
+    }
 }
 
 /// Selected items remembered by their raw text, so selection survives re-sorting.
@@ -68,8 +77,12 @@ impl ConfigState {
         state
     }
 
-    pub fn has_changes(&self) -> bool {
-        self.paths_changed || self.protect_changed
+    /// Whether the list shown in the current view has unsaved changes.
+    pub fn current_changed(&self) -> bool {
+        match self.view {
+            ConfigView::Paths => self.paths_changed,
+            ConfigView::Protect => self.protect_changed,
+        }
     }
 
     /// Mark both lists as unsaved after the config file failed to load.
@@ -264,14 +277,40 @@ impl ConfigState {
         }
     }
 
-    /// Replace the config with the file contents, keeping the view, selection and modals.
-    pub fn reload(&mut self) {
+    /// Replace the selected lists with those from `file`, keeping the view, selection and modals.
+    fn replace_lists(&mut self, file: Config, paths: bool, protect: bool) {
         let sel = self.selection();
-        let (config, _) = load_config();
-        self.config = config;
-        self.paths_changed = false;
-        self.protect_changed = false;
-        self.restore_selection(sel);
+        if paths {
+            self.config.paths = file.paths;
+            self.paths_changed = false;
+        }
+        if protect {
+            self.config.protect = file.protect;
+            self.protect_changed = false;
+        }
+        self.refresh_keep_selection(sel);
+    }
+
+    /// Discard unsaved changes in the current view only.
+    pub fn cancel_current_view(&mut self) {
+        self.cancel_current_view_at(&CONFIG_PATH);
+    }
+
+    fn cancel_current_view_at(&mut self, path: &Path) {
+        let (file, _) = load_config_from(path);
+        let view = self.view;
+        self.replace_lists(file, view == ConfigView::Paths, view == ConfigView::Protect);
+    }
+
+    /// Pick up external edits to the file for lists without unsaved changes.
+    fn reload_unchanged_at(&mut self, path: &Path) {
+        if self.paths_changed && self.protect_changed {
+            return;
+        }
+        let (file, err) = load_config_from(path);
+        if err.is_none() {
+            self.replace_lists(file, !self.paths_changed, !self.protect_changed);
+        }
     }
 
     pub fn poll(&mut self, shared: &SharedState) {
@@ -282,19 +321,135 @@ impl ConfigState {
                     let sel = self.selection();
                     self.refresh_keep_selection(sel);
                 }
-                if !self.has_changes() && self.config_reload_timer.ready() {
-                    self.reload();
+                if self.config_reload_timer.ready() {
+                    self.reload_unchanged_at(&CONFIG_PATH);
                 }
             }
         }
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
-        self.config
-            .save_to_file(&CONFIG_PATH)
+    /// Save the list shown in the current view. The other list keeps its saved
+    /// contents in the file and its unsaved edits on screen. If the file cannot
+    /// be read, both lists are written. Returns a label for what was saved.
+    pub fn save_current_view(&mut self) -> Result<&'static str, String> {
+        self.save_current_view_at(&CONFIG_PATH)
+    }
+
+    fn save_current_view_at(&mut self, path: &Path) -> Result<&'static str, String> {
+        let (mut file, load_err) = load_config_from(path);
+        let save_all = load_err.is_some();
+        if save_all {
+            file = self.config.clone();
+        } else {
+            match self.view {
+                ConfigView::Paths => file.paths = self.config.paths.clone(),
+                ConfigView::Protect => file.protect = self.config.protect.clone(),
+            }
+        }
+        file.save_to_file(path)
             .map_err(|e| format!("Failed to save config: {}", e))?;
-        self.paths_changed = false;
-        self.protect_changed = false;
-        Ok(())
+        if save_all || self.view == ConfigView::Paths {
+            self.paths_changed = false;
+        }
+        if save_all || self.view == ConfigView::Protect {
+            self.protect_changed = false;
+        }
+        Ok(if save_all {
+            "Config"
+        } else {
+            self.view.label()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Write a config with one watch path and one protect pattern, then load it.
+    fn setup() -> (tempfile::TempDir, PathBuf, ConfigState) {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "protect_patterns = [\n    \"*.app\",\n]\n\n[[paths]]\npath = \"{}\"\naction = \"watch\"\n",
+                watched.display()
+            ),
+        )
+        .unwrap();
+        let (config, err) = load_config_from(&path);
+        assert!(err.is_none());
+        (dir, path, ConfigState::from_config(config))
+    }
+
+    fn edit_both(state: &mut ConfigState) {
+        state.cycle_action();
+        state.add_pattern("*.bundle");
+        assert!(state.paths_changed && state.protect_changed);
+    }
+
+    #[test]
+    fn save_writes_only_current_view() {
+        let (_dir, path, mut state) = setup();
+        edit_both(&mut state);
+
+        state.switch_view(ConfigView::Paths);
+        assert_eq!(state.save_current_view_at(&path).unwrap(), "Watch paths");
+
+        let (file, _) = load_config_from(&path);
+        assert_eq!(file.paths[0].action, PathAction::WatchTopLevel);
+        assert_eq!(file.protect.len(), 1, "protect edits must not be saved");
+        assert!(!state.paths_changed);
+        assert!(state.protect_changed);
+        assert!(state.config.protect.iter().any(|p| p.raw == "*.bundle"));
+    }
+
+    #[test]
+    fn save_writes_both_lists_when_file_is_invalid() {
+        let (_dir, path, mut state) = setup();
+        edit_both(&mut state);
+        std::fs::write(&path, "not valid toml [").unwrap();
+
+        state.switch_view(ConfigView::Paths);
+        assert_eq!(state.save_current_view_at(&path).unwrap(), "Config");
+
+        let (file, err) = load_config_from(&path);
+        assert!(err.is_none());
+        assert_eq!(file.paths[0].action, PathAction::WatchTopLevel);
+        assert!(file.protect.iter().any(|p| p.raw == "*.bundle"));
+        assert!(!state.paths_changed && !state.protect_changed);
+    }
+
+    #[test]
+    fn cancel_reverts_only_current_view() {
+        let (_dir, path, mut state) = setup();
+        edit_both(&mut state);
+
+        state.switch_view(ConfigView::Protect);
+        state.cancel_current_view_at(&path);
+
+        assert!(!state.protect_changed);
+        assert_eq!(state.config.protect.len(), 1);
+        assert!(state.paths_changed);
+        assert_eq!(state.config.paths[0].action, PathAction::WatchTopLevel);
+    }
+
+    #[test]
+    fn reload_keeps_unsaved_list() {
+        let (_dir, path, mut state) = setup();
+        state.add_pattern("*.bundle");
+
+        // External edit to the file: drop the watch path.
+        let (mut file, _) = load_config_from(&path);
+        file.paths.clear();
+        file.save_to_file(&path).unwrap();
+
+        state.reload_unchanged_at(&path);
+        assert!(state.config.paths.is_empty(), "unchanged list is reloaded");
+        assert!(state.config.protect.iter().any(|p| p.raw == "*.bundle"));
+        assert!(state.protect_changed);
     }
 }

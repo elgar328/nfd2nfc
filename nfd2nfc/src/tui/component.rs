@@ -27,12 +27,17 @@ pub enum Action {
     NextTab,
     PreviousTab,
     SelectTab(Tab),
-    ShowToast { message: String, is_error: bool },
+    ShowToast {
+        message: String,
+        is_error: bool,
+    },
     StartWatcher,
     StopWatcher,
     RestartWatcher,
-    ConfigSaved,
-    ReloadConfig,
+    /// Config was saved; carries a label for what was saved.
+    ConfigSaved(&'static str),
+    /// Discard unsaved changes in the current Config view.
+    CancelConfigChanges,
     Consumed,
 }
 

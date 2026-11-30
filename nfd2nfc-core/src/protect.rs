@@ -49,6 +49,14 @@ impl PatternKind {
             PatternKind::Path => "path",
         }
     }
+
+    /// Capitalized label for the TUI.
+    pub fn label(&self) -> &'static str {
+        match self {
+            PatternKind::Name => "Name",
+            PatternKind::Path => "Path",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

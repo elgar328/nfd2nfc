@@ -8,17 +8,32 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Wrap},
 };
 
-const PATHS_TABLE_WIDTHS: [Constraint; 4] = [
-    Constraint::Length(3),
-    Constraint::Min(20),
-    Constraint::Length(17),
-    Constraint::Length(13),
-];
+/// Spaces between table columns, shared by both Config tables.
+const COLUMN_SPACING: u16 = 3;
+
+const ACTION_HEADER: &str = "Action";
+
+/// Column widths for the watch paths table. The Action column fits the
+/// longest action label present, so short labels do not leave a wide gap.
+fn paths_table_widths(entries: &[PathEntry]) -> [Constraint; 4] {
+    let action_width = entries
+        .iter()
+        .map(|e| e.action.as_str().len())
+        .chain([ACTION_HEADER.len()])
+        .max()
+        .unwrap_or_default() as u16;
+    [
+        Constraint::Length(3),
+        Constraint::Min(20),
+        Constraint::Length(action_width),
+        Constraint::Length(11),
+    ]
+}
 
 const PROTECT_TABLE_WIDTHS: [Constraint; 3] = [
     Constraint::Min(20),
     Constraint::Length(4),
-    Constraint::Length(13),
+    Constraint::Length(11),
 ];
 
 use crate::tui::app::events::MouseState;
@@ -229,7 +244,7 @@ pub fn render(
         items.push(gap());
     }
 
-    if state.has_changes() {
+    if state.current_changed() {
         items.push((
             vec![
                 Span::styled("S", key_style()),
@@ -345,7 +360,9 @@ fn render_paths(
         header_cell("Status"),
     ];
 
-    let table = Table::new(rows, PATHS_TABLE_WIDTHS)
+    let widths = paths_table_widths(&state.config.paths);
+    let table = Table::new(rows, widths)
+        .column_spacing(COLUMN_SPACING)
         .header(Row::new(header_cells).bottom_margin(1))
         .block(Block::default().borders(Borders::NONE))
         .row_highlight_style(Style::default().bg(Color::DarkGray));
@@ -354,10 +371,10 @@ fn render_paths(
 
     // Clicking the Action header cycles the action ('t' key)
     if register {
-        let col_rects = Layout::horizontal(PATHS_TABLE_WIDTHS)
-            .spacing(1)
+        let col_rects = Layout::horizontal(widths)
+            .spacing(COLUMN_SPACING)
             .split(table_area);
-        let action_rect = Rect::new(col_rects[2].x, table_area.y, 6, 1);
+        let action_rect = Rect::new(col_rects[2].x, table_area.y, ACTION_HEADER.len() as u16, 1);
         mouse.add(action_rect, KeyCode::Char('t'));
     }
 
@@ -398,7 +415,7 @@ fn render_protect(state: &mut ConfigState, f: &mut Frame, inner: Rect) {
             };
             Row::new(vec![
                 Cell::from(Line::from(Span::styled(p.raw.clone(), pattern_style))),
-                Cell::from(p.kind.map(|k| k.as_str()).unwrap_or("-")),
+                Cell::from(p.kind.map(|k| k.label()).unwrap_or("-")),
                 Cell::from(format!("{} {}", p.status.symbol(), p.status.as_str()))
                     .style(status_style),
             ])
@@ -412,6 +429,7 @@ fn render_protect(state: &mut ConfigState, f: &mut Frame, inner: Rect) {
     ];
 
     let table = Table::new(rows, PROTECT_TABLE_WIDTHS)
+        .column_spacing(COLUMN_SPACING)
         .header(Row::new(header_cells).bottom_margin(1))
         .block(Block::default().borders(Borders::NONE))
         .row_highlight_style(Style::default().bg(Color::DarkGray));
@@ -468,9 +486,19 @@ mod tests {
         );
         assert!(paths.contains("Action"));
 
+        // Columns are separated by three spaces in both tables.
+        state.config.paths.push(PathEntry::new(
+            std::path::PathBuf::from("/tmp"),
+            PathAction::Watch,
+        ));
+        let paths = draw(&mut state);
+        assert!(paths.contains("Action   Status"), "{}", paths);
+
         state.switch_view(ConfigView::Protect);
         let protect = draw(&mut state);
         assert!(protect.contains("*.app"), "{}", protect);
+        assert!(protect.contains("Type   Status"), "{}", protect);
+        assert!(protect.contains("Name   ✓ Active"), "{}", protect);
         assert!(protect.contains("Restore defaults"));
 
         state.restore_default_patterns();
