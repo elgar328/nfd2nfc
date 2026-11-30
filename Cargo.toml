@@ -10,7 +10,7 @@ clap = { version = "4", features = ["derive"] }
 fern = "0.7"
 libc = "0.2"
 log = "0.4"
-notify = "8.2"
+fsevent-sys = "4.1"
 oslog = "0.2"
 rayon = "1.11"
 toml = "0.9"

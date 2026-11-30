@@ -1,16 +1,16 @@
+use crate::fsevents::{self, Batch, EventStream, Root, Sink};
 use crate::handler;
 use log::{debug, error, info};
 use nfd2nfc_core::config::{self, ActiveEntry, PathAction};
 use nfd2nfc_core::constants::{HEARTBEAT_INTERVAL, HEARTBEAT_PATH, PLIST_PATH};
-use nfd2nfc_core::normalizer::NormalizationTarget;
 use nfd2nfc_core::protect::ProtectRules;
-use notify::{Error as NotifyError, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::spawn;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 /// Maximum number of concurrent file event handler tasks.
 const MAX_CONCURRENT_TASKS: usize = 200;
@@ -27,70 +27,39 @@ fn covered_by_recursive_stream(entry: &ActiveEntry, entries: &[ActiveEntry]) -> 
     })
 }
 
-/// Register watch paths with the notify watcher. Returns (watch_count, top_level_count, exclude_count).
+/// Paths to register with FSEvents.
 ///
 /// A watch entry nested inside another recursive watch (e.g. one that re-includes a
-/// protected location) gets no stream of its own, because the outer stream already
+/// protected location) gets no root of its own, because the outer one already
 /// delivers its events; it still takes part in event filtering.
-fn register_watch_paths(
-    watcher: &mut RecommendedWatcher,
-    entries: &[ActiveEntry],
-) -> (usize, usize, usize) {
-    let mut watch_count = 0usize;
-    let mut top_level_count = 0usize;
-    let mut exclude_count = 0usize;
-
-    for entry in entries {
-        let notify_mode = match entry.action {
-            PathAction::Watch => RecursiveMode::Recursive,
-            PathAction::WatchTopLevel => RecursiveMode::NonRecursive,
-            PathAction::Exclude => {
-                exclude_count += 1;
-                continue;
-            }
-        };
-        let counter = match entry.action {
-            PathAction::Watch => &mut watch_count,
-            _ => &mut top_level_count,
-        };
-        if covered_by_recursive_stream(entry, entries) {
-            debug!(
-                "Path covered by an outer watch stream: {}",
-                entry.canonical.display()
-            );
-            *counter += 1;
-            continue;
-        }
-        match watcher.watch(&entry.canonical, notify_mode) {
-            Ok(()) => {
-                debug!("Watching path: {}", entry.canonical.display());
-                *counter += 1;
-            }
-            Err(e) => error!(
-                "Failed to watch path: {} - {}",
-                entry.canonical.display(),
-                e
-            ),
-        }
-    }
-
-    (watch_count, top_level_count, exclude_count)
+fn watch_roots(entries: &[ActiveEntry]) -> Vec<Root> {
+    entries
+        .iter()
+        .filter(|e| e.action.is_watch() && !covered_by_recursive_stream(e, entries))
+        .map(|e| Root {
+            path: e.canonical.clone(),
+            recursive: e.action == PathAction::Watch,
+        })
+        .collect()
 }
 
-/// Log a summary of the registered watch paths.
-fn log_watch_summary(watch_count: usize, top_level_count: usize, exclude_count: usize) {
-    if watch_count == 0 && top_level_count == 0 && exclude_count == 0 {
+/// Log a summary of the configured paths. `event` is e.g. "started".
+fn log_watch_summary(event: &str, entries: &[ActiveEntry]) {
+    let count = |a: PathAction| entries.iter().filter(|e| e.action == a).count();
+    if entries.is_empty() {
         info!(
-            "nfd2nfc-watcher v{} started. No paths configured.",
-            env!("CARGO_PKG_VERSION")
+            "nfd2nfc-watcher v{} {}. No paths configured.",
+            env!("CARGO_PKG_VERSION"),
+            event
         );
     } else {
         info!(
-            "nfd2nfc-watcher v{} started. Paths: {} watch, {} top-level, {} excluded.",
+            "nfd2nfc-watcher v{} {}. Paths: {} watch, {} top-level, {} excluded.",
             env!("CARGO_PKG_VERSION"),
-            watch_count,
-            top_level_count,
-            exclude_count
+            event,
+            count(PathAction::Watch),
+            count(PathAction::WatchTopLevel),
+            count(PathAction::Exclude)
         );
     }
 }
@@ -133,41 +102,45 @@ fn spawn_binary_watchdog() {
     });
 }
 
-pub async fn start_watcher(
-    rt_handle: tokio::runtime::Handle,
-    entries: Vec<ActiveEntry>,
-    rules: ProtectRules,
-) {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+/// What the events for one path reported, merged over a debounce window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seen {
+    pub flags: u32,
+}
 
-    let mut watcher = match RecommendedWatcher::new(
-        move |res: Result<Event, NotifyError>| {
-            let tx = tx.clone();
-            let rt_handle = rt_handle.clone();
-            rt_handle.spawn(async move {
-                if let Err(e) = tx.send(res).await {
-                    error!("Failed to send file event: {}", e);
-                }
-            });
-        },
-        notify::Config::default(),
-    ) {
-        Ok(w) => {
-            debug!("File system event watcher initialized.");
-            w
+/// Merge a batch into the pending map. Flags of the same path are OR-ed, so a later
+/// event never hides what an earlier one reported.
+pub(crate) fn merge_batch(pending: &mut HashMap<PathBuf, Seen>, batch: Batch) {
+    for event in batch {
+        if event.has(fsevents::DROPPED | fsevents::ROOT_CHANGED) {
+            continue;
+        }
+        pending.entry(event.path).or_default().flags |= event.flags;
+    }
+}
+
+pub async fn start_watcher(entries: Vec<ActiveEntry>, rules: ProtectRules) {
+    let (tx, mut rx) = mpsc::channel(fsevents::CHANNEL_CAPACITY);
+    let sink = Sink {
+        tx,
+        overflow: Arc::new(AtomicBool::new(false)),
+    };
+
+    let roots = watch_roots(&entries);
+    let _stream = match EventStream::start(&roots, sink.clone()) {
+        Ok(stream) => {
+            debug!("File system event stream started.");
+            stream
         }
         Err(e) => {
             error!(
-                "Failed to initialize file system event watcher: {}. Exiting normally (exit code 0).",
+                "Failed to start file system event stream: {}. Exiting normally (exit code 0).",
                 e
             );
             std::process::exit(0);
         }
     };
-
-    let (watch_count, top_level_count, exclude_count) =
-        register_watch_paths(&mut watcher, &entries);
-    log_watch_summary(watch_count, top_level_count, exclude_count);
+    log_watch_summary("started", &entries);
     spawn_heartbeat_task();
     spawn_binary_watchdog();
 
@@ -175,45 +148,26 @@ pub async fn start_watcher(
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS));
 
     // Process events with debouncing to deduplicate rapid events on the same path.
-    let mut pending: HashMap<PathBuf, Event> = HashMap::new();
+    let mut pending: HashMap<PathBuf, Seen> = HashMap::new();
     let mut debounce_timer = tokio::time::interval(DEBOUNCE_DURATION);
 
     loop {
         tokio::select! {
-            Some(res) = rx.recv() => {
-                match res {
-                    Ok(event) => {
-                        let event_path = match event.paths.first() {
-                            Some(path) => path,
-                            None => continue,
-                        };
-
-                        let file_name = match event_path.file_name().and_then(|s| s.to_str()) {
-                            Some(name) => name,
-                            None => continue,
-                        };
-                        // Early filter: skip files already in NFC (cheap, rejects most events)
-                        if !NormalizationTarget::NFC.needs_conversion(file_name) {
-                            continue;
-                        }
-
-                        // Path rules and protect patterns. Protected items are skipped silently.
-                        if !config::should_convert(event_path, &entries, &rules) {
-                            continue;
-                        }
-
-                        // Same path overwrites previous event (deduplication).
-                        pending.insert(event_path.clone(), event);
-                    }
-                    Err(e) => error!("FS watcher error: {}", e),
-                }
-            }
+            Some(batch) = rx.recv() => merge_batch(&mut pending, batch),
             _ = debounce_timer.tick() => {
-                for (_path, event) in pending.drain() {
+                for (path, _seen) in pending.drain() {
+                    let needs = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !nfd2nfc_core::is_nfc(n));
+                    // Path rules and protect patterns. Protected items are skipped silently.
+                    if !needs || !config::should_convert(&path, &entries, &rules) {
+                        continue;
+                    }
                     let sem_clone = semaphore.clone();
                     spawn(async move {
                         let _permit = sem_clone.acquire_owned().await.unwrap();
-                        handler::handle_event(event).await;
+                        handler::handle_event(path).await;
                     });
                 }
             }

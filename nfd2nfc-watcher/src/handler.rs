@@ -1,59 +1,73 @@
 use log::{error, info};
-use nfd2nfc_core::normalizer::{NormalizationTarget, get_actual_file_name};
+use nfd2nfc_core::normalizer::{
+    NormalizationTarget, RenameOutcome, get_actual_file_name, rename_checked,
+};
 use nfd2nfc_core::utils::abbreviate_home_path;
-use notify::Event;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-async fn get_actual_name(path: &Path) -> Option<String> {
+/// What happened to one event path.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Handled {
+    /// Renamed; the item now lives here.
+    Renamed(PathBuf),
+    /// The name was already NFC, or the rename was not done.
+    Unchanged,
+    /// The item no longer exists.
+    Gone,
+}
+
+async fn get_actual_name(path: &Path) -> Result<String, Handled> {
     let p = path.to_path_buf();
     match tokio::task::spawn_blocking(move || get_actual_file_name(&p)).await {
-        Ok(Ok(name)) => Some(name),
-        Ok(Err(ref e)) => {
-            if !e.is_not_found() {
-                error!(
-                    "Failed to get file name: {} — {}",
-                    abbreviate_home_path(path),
-                    e
-                );
-            }
-            None
+        Ok(Ok(name)) => Ok(name),
+        Ok(Err(e)) if e.is_not_found() => Err(Handled::Gone),
+        Ok(Err(e)) => {
+            error!(
+                "Failed to get file name: {} — {}",
+                abbreviate_home_path(path),
+                e
+            );
+            Err(Handled::Unchanged)
         }
         Err(e) => {
             error!("Task join error: {}", e);
-            None
+            Err(Handled::Unchanged)
         }
     }
 }
 
-pub async fn handle_event(event: Event) {
-    let path = match event.paths.first() {
-        Some(p) => p,
-        None => return,
-    };
-
-    let actual_name = match get_actual_name(path).await {
-        Some(name) => name,
-        None => return,
+/// Convert the name at `path` to NFC if it is stored in another form.
+pub async fn handle_event(path: PathBuf) -> Handled {
+    let actual_name = match get_actual_name(&path).await {
+        Ok(name) => name,
+        Err(handled) => return handled,
     };
 
     let target = NormalizationTarget::NFC;
     if !target.needs_conversion(&actual_name) {
-        return;
+        return Handled::Unchanged;
     }
 
-    let nfc_file_name = target.convert(&actual_name);
-    let new_path = path.with_file_name(&nfc_file_name);
+    let nfc_name = target.convert(&actual_name);
+    let actual_path = path.with_file_name(&actual_name);
+    let outcome = tokio::task::spawn_blocking(move || rename_checked(&actual_path, &nfc_name))
+        .await
+        .unwrap_or_else(|e| RenameOutcome::Failed(std::io::Error::other(e.to_string())));
 
-    match tokio::fs::rename(path, &new_path).await {
-        Ok(()) => info!("NFD→NFC: {}", abbreviate_home_path(&new_path)),
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                error!(
-                    "Failed to convert {} to NFC: {}",
-                    abbreviate_home_path(&new_path),
-                    e
-                );
-            }
+    match outcome {
+        RenameOutcome::Renamed(new_path) => {
+            info!("NFD→NFC: {}", abbreviate_home_path(&new_path));
+            Handled::Renamed(new_path)
+        }
+        RenameOutcome::Gone => Handled::Gone,
+        RenameOutcome::Skipped(_) => Handled::Unchanged,
+        RenameOutcome::Failed(e) => {
+            error!(
+                "Failed to convert {} to NFC: {}",
+                abbreviate_home_path(&path),
+                e
+            );
+            Handled::Unchanged
         }
     }
 }

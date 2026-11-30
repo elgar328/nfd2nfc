@@ -1,0 +1,439 @@
+//! A minimal FSEvents stream.
+//!
+//! Used instead of the `notify` crate because it needs things `notify` drops or hides:
+//! - dropped-event notices whose path lies outside the watched roots (FSEvents may
+//!   report `/` or a common ancestor);
+//! - `OwnEvent` (via `MarkSelf`), to ignore the events caused by our own renames;
+//! - the item-is-directory flag on renames, and event ids to pair rename halves.
+//!
+//! The run-loop structure follows `notify`'s FSEvents backend. The run-loop
+//! scheduling API is deprecated since macOS 13 in favour of dispatch queues, which
+//! `fsevent-sys` does not bind; it still works and is used on purpose.
+
+use fsevent_sys as fs;
+use fsevent_sys::core_foundation as cf;
+use log::error;
+use std::ffi::{CString, OsStr, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use tokio::sync::mpsc;
+
+pub use fs::{
+    kFSEventStreamEventFlagItemCloned as CLONED, kFSEventStreamEventFlagItemCreated as CREATED,
+    kFSEventStreamEventFlagItemIsDir as IS_DIR, kFSEventStreamEventFlagItemRenamed as RENAMED,
+    kFSEventStreamEventFlagKernelDropped as KERNEL_DROPPED,
+    kFSEventStreamEventFlagMustScanSubDirs as MUST_SCAN_SUBDIRS,
+    kFSEventStreamEventFlagOwnEvent as OWN_EVENT,
+    kFSEventStreamEventFlagRootChanged as ROOT_CHANGED,
+    kFSEventStreamEventFlagUserDropped as USER_DROPPED,
+};
+
+/// Any of these means events were lost and the reported path must be rescanned.
+pub const DROPPED: u32 = MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED;
+
+/// Seconds FSEvents may wait to batch events (the first one is sent at once).
+const LATENCY: f64 = 0.05;
+
+/// Batches buffered between the callback and the event loop.
+pub const CHANNEL_CAPACITY: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawEvent {
+    pub path: PathBuf,
+    pub flags: u32,
+    pub id: u64,
+}
+
+impl RawEvent {
+    pub fn has(&self, flag: u32) -> bool {
+        self.flags & flag != 0
+    }
+}
+
+pub type Batch = Vec<RawEvent>;
+
+/// A path to watch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub path: PathBuf,
+    /// Whether events below the direct children are wanted.
+    pub recursive: bool,
+}
+
+/// Where the callback delivers events.
+#[derive(Clone)]
+pub struct Sink {
+    pub tx: mpsc::Sender<Batch>,
+    /// Set when a batch had to be thrown away because the channel was full.
+    pub overflow: Arc<AtomicBool>,
+}
+
+/// Decide in the callback whether an event is worth sending on.
+///
+/// Dropped-event notices always pass. Our own events are dropped unless they also
+/// report a creation (a coalesced record may mix ours with someone else's). Other
+/// events must lie inside a root (only one level deep for non-recursive roots) and
+/// be either an NFD name or a folder that appeared.
+pub fn keep(path: &Path, flags: u32, roots: &[Root]) -> bool {
+    if flags & (DROPPED | ROOT_CHANGED) != 0 {
+        return true;
+    }
+    if flags & OWN_EVENT != 0 && flags & (CREATED | CLONED) == 0 {
+        return false;
+    }
+    let inside = roots.iter().any(|r| {
+        if r.recursive {
+            path.starts_with(&r.path)
+        } else {
+            path == r.path || path.parent() == Some(r.path.as_path())
+        }
+    });
+    if !inside {
+        return false;
+    }
+    let arrival = flags & IS_DIR != 0 && flags & (CREATED | RENAMED | CLONED) != 0;
+    arrival || name_needs_conversion(path)
+}
+
+fn name_needs_conversion(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.is_ascii() && !nfd2nfc_core::is_nfc(n))
+}
+
+struct Context {
+    sink: Sink,
+    roots: Vec<Root>,
+}
+
+extern "C" fn release_context(info: *const c_void) {
+    // SAFETY: `info` is the Box created in `start`, released exactly once by FSEvents
+    // when the stream is released, after the last callback.
+    unsafe { drop(Box::from_raw(info as *mut Context)) };
+}
+
+extern "C" fn callback(
+    _stream: fs::FSEventStreamRef,
+    info: *mut c_void,
+    num_events: usize,
+    event_paths: *mut c_void,
+    event_flags: *const fs::FSEventStreamEventFlags,
+    event_ids: *const fs::FSEventStreamEventId,
+) {
+    // SAFETY: FSEvents passes `num_events` C strings, flags and ids, and the context
+    // pointer given at creation, which lives until `release_context`.
+    let (ctx, paths, flags, ids) = unsafe {
+        (
+            &*(info as *const Context),
+            std::slice::from_raw_parts(event_paths as *const *const libc::c_char, num_events),
+            std::slice::from_raw_parts(event_flags, num_events),
+            std::slice::from_raw_parts(event_ids, num_events),
+        )
+    };
+    let mut batch = Vec::new();
+    for i in 0..num_events {
+        // SAFETY: each path is a NUL-terminated C string owned by FSEvents.
+        let bytes = unsafe { std::ffi::CStr::from_ptr(paths[i]) }.to_bytes();
+        let path = Path::new(OsStr::from_bytes(bytes));
+        if keep(path, flags[i], &ctx.roots) {
+            batch.push(RawEvent {
+                path: path.to_path_buf(),
+                flags: flags[i],
+                id: ids[i],
+            });
+        }
+    }
+    if !batch.is_empty() && ctx.sink.tx.try_send(batch).is_err() {
+        // Never block here: a slow callback makes FSEvents drop events.
+        ctx.sink.overflow.store(true, Ordering::Release);
+    }
+}
+
+unsafe extern "C" {
+    fn CFRunLoopIsWaiting(runloop: cf::CFRunLoopRef) -> cf::Boolean;
+    fn CFStringCreateWithBytes(
+        alloc: cf::CFAllocatorRef,
+        bytes: *const u8,
+        num_bytes: cf::CFIndex,
+        encoding: cf::CFStringEncoding,
+        is_external: cf::Boolean,
+    ) -> cf::CFStringRef;
+}
+
+/// Raw pointer that may cross threads (Core Foundation objects are thread-safe to pass).
+struct SendPtr(cf::CFRef);
+// SAFETY: see above; the run loop and stream are only used as documented.
+unsafe impl Send for SendPtr {}
+
+/// A running FSEvents stream. Dropping it stops the stream.
+pub struct EventStream {
+    runloop: SendPtr,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EventStream {
+    /// Start watching `roots`. Returns `None` when there is nothing to watch.
+    pub fn start(roots: &[Root], sink: Sink) -> std::io::Result<Option<EventStream>> {
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SendPtr, String>>();
+        let roots = roots.to_vec();
+
+        let thread = thread::Builder::new()
+            .name("nfd2nfc-fsevents".to_string())
+            .spawn(move || run_stream(roots, sink, ready_tx))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(runloop)) => Ok(Some(EventStream {
+                runloop,
+                thread: Some(thread),
+            })),
+            Ok(Err(msg)) => {
+                let _ = thread.join();
+                Err(std::io::Error::other(msg))
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(std::io::Error::other("FSEvents thread ended unexpectedly"))
+            }
+        }
+    }
+}
+
+/// Build the CFArray of root paths. Roots that cannot be expressed are skipped.
+fn paths_array(roots: &[Root]) -> cf::CFMutableArrayRef {
+    // SAFETY: plain Core Foundation calls; every created string is released after
+    // being added (the array retains it).
+    unsafe {
+        let array =
+            cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 0, &cf::kCFTypeArrayCallBacks);
+        for root in roots {
+            let bytes = root.path.as_os_str().as_bytes();
+            if CString::new(bytes).is_err() {
+                error!("Cannot watch path with a NUL byte: {}", root.path.display());
+                continue;
+            }
+            let s = CFStringCreateWithBytes(
+                cf::kCFAllocatorDefault,
+                bytes.as_ptr(),
+                bytes.len() as cf::CFIndex,
+                cf::kCFStringEncodingUTF8,
+                0,
+            );
+            if s.is_null() {
+                error!(
+                    "Cannot watch path that is not UTF-8: {}",
+                    root.path.display()
+                );
+                continue;
+            }
+            cf::CFArrayAppendValue(array, s);
+            cf::CFRelease(s);
+        }
+        array
+    }
+}
+
+fn run_stream(
+    roots: Vec<Root>,
+    sink: Sink,
+    ready: std::sync::mpsc::Sender<Result<SendPtr, String>>,
+) {
+    let paths = paths_array(&roots);
+    // SAFETY: `paths` was just created.
+    if unsafe { cf::CFArrayGetCount(paths) } == 0 {
+        unsafe { cf::CFRelease(paths) };
+        let _ = ready.send(Err("no watchable paths".to_string()));
+        return;
+    }
+    let info = Box::into_raw(Box::new(Context { sink, roots }));
+    let context = fs::FSEventStreamContext {
+        version: 0,
+        info: info as *mut c_void,
+        retain: None,
+        release: Some(release_context),
+        copy_description: None,
+    };
+    let flags = fs::kFSEventStreamCreateFlagFileEvents
+        | fs::kFSEventStreamCreateFlagNoDefer
+        | fs::kFSEventStreamCreateFlagMarkSelf
+        | fs::kFSEventStreamCreateFlagWatchRoot;
+
+    // SAFETY: arguments are valid; FSEvents copies the context and the paths.
+    let stream = unsafe {
+        fs::FSEventStreamCreate(
+            cf::kCFAllocatorDefault,
+            callback,
+            &context,
+            paths,
+            fs::kFSEventStreamEventIdSinceNow,
+            LATENCY,
+            flags,
+        )
+    };
+    // SAFETY: the stream holds its own reference to the paths.
+    unsafe { cf::CFRelease(paths) };
+    if stream.is_null() {
+        // The context was never handed over, so free it here.
+        // SAFETY: `info` came from Box::into_raw above and was not released.
+        unsafe { drop(Box::from_raw(info)) };
+        let _ = ready.send(Err("FSEventStreamCreate failed".to_string()));
+        return;
+    }
+
+    // SAFETY: the stream is scheduled on this thread's run loop and only touched here.
+    unsafe {
+        let runloop = cf::CFRunLoopGetCurrent();
+        fs::FSEventStreamScheduleWithRunLoop(stream, runloop, cf::kCFRunLoopDefaultMode);
+        if fs::FSEventStreamStart(stream) == 0 {
+            fs::FSEventStreamInvalidate(stream);
+            fs::FSEventStreamRelease(stream);
+            let _ = ready.send(Err("FSEventStreamStart failed".to_string()));
+            return;
+        }
+        let _ = ready.send(Ok(SendPtr(runloop)));
+
+        // Returns when `EventStream::drop` stops the run loop.
+        cf::CFRunLoopRun();
+
+        // Deliver what is still waiting out the latency before stopping.
+        fs::FSEventStreamFlushSync(stream);
+        fs::FSEventStreamStop(stream);
+        fs::FSEventStreamInvalidate(stream);
+        // Frees the context through `release_context` once no callback is running.
+        fs::FSEventStreamRelease(stream);
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        let runloop = self.runloop.0;
+        // SAFETY: the run loop belongs to the stream thread, which is still alive
+        // (joined below). Stopping before it waits would be lost, so wait for that.
+        unsafe {
+            while CFRunLoopIsWaiting(runloop) == 0 {
+                thread::yield_now();
+            }
+            cf::CFRunLoopStop(runloop);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn root(p: &str, recursive: bool) -> Root {
+        Root {
+            path: PathBuf::from(p),
+            recursive,
+        }
+    }
+
+    #[test]
+    fn filter_rules() {
+        let roots = [root("/w", true), root("/t", false)];
+        let nfd = "\u{1100}\u{1161}";
+        let f = |p: &str, flags: u32| keep(Path::new(p), flags, &roots);
+
+        // Dropped events pass from anywhere.
+        assert!(f("/", MUST_SCAN_SUBDIRS));
+        assert!(f("/Users", KERNEL_DROPPED));
+        // NFD names inside roots; top-level roots only one level deep.
+        assert!(f(&format!("/w/a/{nfd}"), CREATED));
+        assert!(f(&format!("/t/{nfd}"), CREATED));
+        assert!(!f(&format!("/t/a/{nfd}"), CREATED));
+        assert!(!f(&format!("/elsewhere/{nfd}"), CREATED));
+        // NFC files are not sent; folders that appear are.
+        assert!(!f("/w/a.txt", CREATED));
+        assert!(f("/w/folder", CREATED | IS_DIR));
+        assert!(f("/w/folder", RENAMED | IS_DIR));
+        // Our own renames are dropped, unless the record also reports a creation.
+        assert!(!f(&format!("/w/{nfd}"), RENAMED | OWN_EVENT));
+        assert!(f("/w/folder", CREATED | IS_DIR | OWN_EVENT));
+    }
+
+    /// Collect events until `pred` holds or the timeout passes.
+    fn wait_for(
+        rx: &mut mpsc::Receiver<Batch>,
+        timeout: Duration,
+        pred: impl Fn(&RawEvent) -> bool,
+    ) -> Option<RawEvent> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    if let Some(e) = batch.into_iter().find(|e| pred(e)) {
+                        return Some(e);
+                    }
+                }
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn delivers_foreign_events_and_marks_own_ones() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let sink = Sink {
+            tx,
+            overflow: Arc::new(AtomicBool::new(false)),
+        };
+        let stream = EventStream::start(
+            &[Root {
+                path: dir.clone(),
+                recursive: true,
+            }],
+            sink,
+        )
+        .unwrap()
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+
+        // Created by another process: delivered.
+        let nfd_file = dir.join("\u{1100}\u{1161}.txt");
+        Command::new("touch").arg(&nfd_file).status().unwrap();
+        let e = wait_for(&mut rx, Duration::from_secs(5), |e| e.path == nfd_file)
+            .expect("foreign event");
+        assert!(!e.has(OWN_EVENT));
+
+        // A folder moved in by another process: delivered with the folder flag.
+        let outside = tempfile::TempDir::new().unwrap();
+        let moved_src = outside.path().join("moved");
+        std::fs::create_dir(&moved_src).unwrap();
+        let moved = dir.join("moved");
+        Command::new("mv")
+            .arg(&moved_src)
+            .arg(&moved)
+            .status()
+            .unwrap();
+        let e =
+            wait_for(&mut rx, Duration::from_secs(5), |e| e.path == moved).expect("folder event");
+        assert!(e.has(IS_DIR));
+
+        // Renamed by this process: filtered out in the callback.
+        let own_src = dir.join("\u{1100}\u{1161}2.txt");
+        Command::new("touch").arg(&own_src).status().unwrap();
+        wait_for(&mut rx, Duration::from_secs(5), |e| e.path == own_src).expect("foreign create");
+        let own_dst = dir.join("\u{AC00}2.txt");
+        std::fs::rename(&own_src, &own_dst).unwrap();
+        let own = wait_for(&mut rx, Duration::from_secs(1), |e| {
+            e.path == own_src && !e.has(CREATED)
+        });
+        assert!(own.is_none(), "own rename should be filtered: {own:?}");
+
+        drop(stream);
+    }
+}

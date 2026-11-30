@@ -1,3 +1,4 @@
+mod fsevents;
 mod handler;
 mod watcher;
 use log::{debug, warn};
@@ -43,8 +44,7 @@ async fn main() {
     }
     debug!("Heartbeat file initialized: {}", HEARTBEAT_PATH.display());
 
-    let rt_handle = tokio::runtime::Handle::current();
-    watcher::start_watcher(rt_handle, active, rules).await;
+    watcher::start_watcher(active, rules).await;
 }
 
 /// Check Full Disk Access by attempting to access FDA-protected paths.
