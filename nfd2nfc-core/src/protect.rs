@@ -10,7 +10,6 @@
 
 use crate::constants::HOME_DIR;
 use crate::utils::{expand_tilde, prefer_firmlink_path};
-use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -174,26 +173,39 @@ fn expand_pattern_path(s: &str) -> PathBuf {
 /// Canonicalize the longest existing ancestor of `path` and append the remaining
 /// components, so that a pattern for a path that does not exist yet still matches
 /// canonical paths once it is created. Returns (resolved path, whether it exists).
+///
+/// Components are handled one at a time: `.` is dropped and `..` removes the last
+/// component of the path built so far, which is canonical while it exists (so a
+/// `..` after a symlink goes to the parent of its target, as the kernel would).
 pub(crate) fn resolve_path(path: &Path) -> (PathBuf, bool) {
     if let Ok(c) = fs::canonicalize(path) {
         return (prefer_firmlink_path(c), true);
     }
-    let mut rest: Vec<OsString> = Vec::new();
-    let mut cur = path.to_path_buf();
-    while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
-        rest.push(name);
-        if !cur.pop() {
-            break;
-        }
-        if let Ok(resolved) = fs::canonicalize(&cur) {
-            let mut resolved = prefer_firmlink_path(resolved);
-            for r in rest.iter().rev() {
-                resolved.push(r);
+    let mut out = PathBuf::new();
+    // Whether `out` exists; it is then canonical.
+    let mut exists = true;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+                if !exists {
+                    exists = fs::symlink_metadata(&out).is_ok();
+                }
             }
-            return (resolved, false);
+            Component::Normal(name) => {
+                out.push(name);
+                if exists {
+                    match fs::canonicalize(&out) {
+                        Ok(c) => out = c,
+                        Err(_) => exists = false,
+                    }
+                }
+            }
         }
     }
-    (path.to_path_buf(), false)
+    (prefer_firmlink_path(out), exists)
 }
 
 /// Split a path into normalized components (root and `.` components are dropped).
@@ -212,13 +224,14 @@ fn wildcard_match(pat: &[char], name: &[char]) -> bool {
     let mut star: Option<usize> = None;
     let mut mark = 0usize;
     while i < name.len() {
-        if p < pat.len() && (pat[p] == '?' || pat[p] == name[i]) {
-            p += 1;
-            i += 1;
-        } else if p < pat.len() && pat[p] == '*' {
+        // `*` first: a literal `*` in the name must not use up the pattern's `*`.
+        if p < pat.len() && pat[p] == '*' {
             star = Some(p);
             mark = i;
             p += 1;
+        } else if p < pat.len() && (pat[p] == '?' || pat[p] == name[i]) {
+            p += 1;
+            i += 1;
         } else if let Some(sp) = star {
             p = sp + 1;
             mark += 1;
@@ -659,6 +672,21 @@ mod tests {
         assert!(m("*", ""));
         assert!(m("a*b*c", "aXXbYYc"));
         assert!(!m("a*b*c", "aXXbYY"));
+        // A literal `*` in the name is an ordinary character.
+        assert!(m("*.app", "*Foo.app"));
+        assert!(m("*.app", "**.app"));
+        assert!(m("a*b", "a*xb"));
+        assert!(m("*", "*"));
+        assert!(!m("a?c", "a*"));
+    }
+
+    #[test]
+    fn name_with_literal_star_is_protected() {
+        let r = rules(&["*.app"]);
+        assert_eq!(
+            r.check(Path::new("/w"), Path::new("/w/*Foo.app/Contents")),
+            Some("*.app")
+        );
     }
 
     // --- check ---
@@ -769,6 +797,28 @@ mod tests {
                 Path::new("/private/tmp/nfd2nfc-test-does-not-exist/x/y")
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn missing_path_resolves_dot_dot() {
+        assert_eq!(
+            resolve_path(Path::new("/nonexistent-nfd2nfc-xyz/a/../b")),
+            (PathBuf::from("/nonexistent-nfd2nfc-xyz/b"), false)
+        );
+        assert_eq!(
+            resolve_path(Path::new("/nonexistent-nfd2nfc-xyz/./a/..")),
+            (PathBuf::from("/nonexistent-nfd2nfc-xyz"), false)
+        );
+        // Going back up into existing folders resolves them again.
+        let tmp = fs::canonicalize("/tmp").unwrap();
+        assert_eq!(
+            resolve_path(Path::new("/nonexistent-nfd2nfc-xyz/../tmp/nfd2nfc-missing")),
+            (tmp.join("nfd2nfc-missing"), false)
+        );
+        assert_eq!(
+            resolve_path(Path::new("/nonexistent-nfd2nfc-xyz/../tmp")),
+            (tmp, true)
         );
     }
 
