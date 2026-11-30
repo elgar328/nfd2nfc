@@ -368,8 +368,10 @@ struct Active {
     protect: ProtectRules,
     roots: Vec<Root>,
     stream: Option<EventStream>,
-    /// Text of the config file last read, applied or not.
-    seen_text: Option<String>,
+    /// Text and hash of the config file last read, applied or not. The hash tells a
+    /// read error (`CONFIG_HASH_INVALID`) from a missing file (`CONFIG_HASH_NONE`),
+    /// which both have no text.
+    seen: (Option<String>, String),
     /// Bumped whenever a config is applied. Background results carry the epoch they
     /// started from, so a result computed from an older state is never applied over
     /// a newer one.
@@ -421,10 +423,10 @@ fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
             ctx.config_changed.notify_one();
         }
         Background::Reloaded(loaded, _) => {
-            if loaded.text == active.seen_text {
+            if (&loaded.text, &loaded.hash) == (&active.seen.0, &active.seen.1) {
                 return;
             }
-            active.seen_text = loaded.text;
+            active.seen = (loaded.text, loaded.hash.clone());
             match loaded.error {
                 Some(e) => warn!("Config not reloaded, keeping the current one: {}", e),
                 None => {
@@ -804,7 +806,7 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         entries,
         roots,
         stream,
-        seen_text: loaded.text,
+        seen: (loaded.text, loaded.hash.clone()),
         epoch: 0,
         applied_hash: loaded.hash.clone(),
         root_inodes,
@@ -964,7 +966,7 @@ mod tests {
             protect: ProtectRules::empty(),
             roots: Vec::new(),
             stream: None,
-            seen_text: None,
+            seen: (None, String::new()),
             epoch,
             applied_hash: String::new(),
             root_inodes: Vec::new(),
@@ -1062,6 +1064,50 @@ mod tests {
         handle_background(&mut active, Background::Revalidated(watching, 3), &ctx);
         assert_eq!(active.entries.len(), 1);
         assert_eq!(active.epoch, 4);
+    }
+
+    #[test]
+    fn deleted_config_is_applied_after_a_read_error() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let sink = test_sink();
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&Config::default()))));
+        let heartbeat = Mutex::new(String::new());
+        let config_changed = Notify::new();
+        let ctx = Apply {
+            queue: &queue,
+            sink: &sink,
+            heartbeat: &heartbeat,
+            config_changed: &config_changed,
+        };
+        let mut active = empty_active(0);
+        apply_config(
+            &mut active,
+            config_of(&[(dir.as_path(), PathAction::Watch)], &[]),
+            &queue,
+            &sink,
+            "test",
+        );
+        let epoch = active.epoch;
+        // The file cannot be read: kept as it is.
+        let unreadable = Loaded {
+            config: Config::default(),
+            text: None,
+            hash: CONFIG_HASH_INVALID.to_string(),
+            error: Some("denied".to_string()),
+        };
+        handle_background(&mut active, Background::Reloaded(unreadable, epoch), &ctx);
+        assert_eq!(active.entries.len(), 1);
+        // Then it is deleted: no paths any more.
+        let missing = Loaded {
+            config: Config::default(),
+            text: None,
+            hash: CONFIG_HASH_NONE.to_string(),
+            error: None,
+        };
+        handle_background(&mut active, Background::Reloaded(missing, epoch), &ctx);
+        assert!(active.entries.is_empty());
+        assert_eq!(active.applied_hash, CONFIG_HASH_NONE);
     }
 
     #[test]
