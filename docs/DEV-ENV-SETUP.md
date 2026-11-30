@@ -24,6 +24,7 @@ After making code changes:
 - **nfd2nfc changes only**: Run `cargo run --bin nfd2nfc` to test immediately.
 - **Watcher changes**: Run `cargo build --release` first, then restart the watcher from the TUI or CLI. If the plist is outdated, the TUI automatically restarts the service.
 - **Config changes**: The watcher applies them by itself; `nfd2nfc status` shows `Config applied: yes` once it has.
+- **Startup scan vs. change history**: After a clean stop the watcher saves `~/Library/Caches/nfd2nfc/resume-state` and the next start replays the FSEvents history instead of scanning. Delete that file to force a full startup scan. The watcher logs `Resuming from the change history…` or `Startup scan of …`.
 - **Scan cost**: `nfd2nfc-watcher --scan-benchmark <DIR> [--background]` walks a folder like the startup scan without renaming anything and prints the time and CPU used. `--background` runs at the same priority as the watcher's startup scan.
 
 ## Switching Back to Homebrew (dev → brew)

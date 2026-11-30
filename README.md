@@ -31,7 +31,7 @@ macOS stores filenames in NFD, while Windows and Linux use NFC. This mismatch ca
 ## Features
 
 - **Real-time monitoring** — Converts NFD filenames to NFC as soon as they appear
-- **Doesn't miss files** — Folders moved, copied, or extracted into a watched directory are converted with everything inside them, names created while the watcher was off are converted when it starts, and folders are rescanned if macOS drops file system events
+- **Doesn't miss files** — Folders moved, copied, or extracted into a watched directory are converted with everything inside them, names created while the watcher was off are converted when it starts, and folders are rescanned if macOS drops file system events. After a clean stop, the next start reads only what changed from macOS's change history instead of walking every watched folder, and falls back to a full check whenever that is not certain
 - **Live config** — Changes to the config take effect without restarting the watcher
 - **Flexible watch paths** — Watch folders with or without their subfolders, and exclude the ones you don't want
 - **Protect patterns** — Never rename items inside apps, photo libraries, hidden folders, and system locations
