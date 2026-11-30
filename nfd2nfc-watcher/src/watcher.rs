@@ -573,6 +573,9 @@ fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
         // Checked against a config that has been replaced since: drop it.
         Background::Revalidated(_, _, epoch) if epoch != active.epoch => {}
         Background::Revalidated(config, inodes, _) => {
+            // Without a rule change, a watch folder may still have been replaced.
+            rescan_replaced_folders(active, &inodes, ctx.queue);
+            active.root_inodes = inodes.clone();
             let entries: HashSet<ActiveEntry> = config.active_entries().into_iter().collect();
             let current: HashSet<ActiveEntry> = active.entries.iter().cloned().collect();
             let protect = config.watch_protect_rules();
@@ -589,6 +592,33 @@ fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
                 );
             }
         }
+    }
+}
+
+/// Rescan entries that are kept but whose folder is another one now (same path, new
+/// inode): changes in the new folder were not reported to the old one's stream.
+/// Their inodes may only be recorded with a scan, since the resume fingerprint
+/// would otherwise accept the new folder as already covered.
+fn rescan_replaced_folders(active: &Active, inodes: &RootInodes, queue: &ScanQueue) {
+    for (entry, ino) in inodes {
+        let replaced = *ino != 0
+            && active
+                .root_inodes
+                .iter()
+                .any(|(old, old_ino)| old == entry && old_ino != ino);
+        if !replaced {
+            continue;
+        }
+        let job = match entry.action {
+            PathAction::Watch => ScanJob::Tree(entry.canonical.clone()),
+            PathAction::WatchTopLevel => ScanJob::Children(entry.canonical.clone()),
+            PathAction::Exclude => continue,
+        };
+        debug!(
+            "Watch folder replaced: {}",
+            nfd2nfc_core::utils::abbreviate_home_path(&entry.canonical)
+        );
+        queue.request(job, Kind::Rescan);
     }
 }
 
@@ -794,6 +824,7 @@ fn apply_config(
     }
 
     log_watch_summary(event, &entries);
+    rescan_replaced_folders(active, &root_inodes, queue);
     active.root_inodes = root_inodes;
     active.config = config;
     active.entries = entries;
@@ -900,6 +931,12 @@ async fn save_on_stop(
     }
     let deadline = Instant::now() + resume::DRAIN_TIMEOUT;
     loop {
+        // Events were lost: there is no point in waiting.
+        if sink.overflow.load(Ordering::Acquire) {
+            debug!("Not saving the change history position: events were dropped.");
+            resume::discard();
+            return;
+        }
         let (_, rules) = h.queue.rules().snapshot();
         while let Ok(batch) = rx.try_recv() {
             if !merge_batch(pending, batch).is_empty() {
@@ -1273,6 +1310,58 @@ mod tests {
         );
         assert_eq!(active.entries.len(), 1);
         assert_eq!(active.epoch, 4);
+    }
+
+    #[test]
+    fn replaced_watch_folder_is_rescanned_before_its_inode_is_kept() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let w = dir.join("w");
+        std::fs::create_dir(&w).unwrap();
+        let sink = test_sink();
+        let mut active = empty_active(0);
+        let config = config_of(&[(w.as_path(), PathAction::Watch)], &[]);
+        jobs_after_apply(&mut active, config.clone(), &sink);
+        let old = active.root_inodes.clone();
+
+        // Same config, folder replaced.
+        std::fs::rename(&w, dir.join("old")).unwrap();
+        std::fs::create_dir(&w).unwrap();
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
+        let heartbeat = Mutex::new(String::new());
+        let config_changed = Notify::new();
+        let ctx = Apply {
+            queue: &queue,
+            sink: &sink,
+            heartbeat: &heartbeat,
+            config_changed: &config_changed,
+        };
+        let inodes = with_inodes(&config.active_entries());
+        let epoch = active.epoch;
+        handle_background(
+            &mut active,
+            Background::Revalidated(config.clone(), inodes.clone(), epoch),
+            &ctx,
+        );
+        assert_ne!(active.root_inodes, old);
+        assert_eq!(active.root_inodes, inodes);
+        assert_eq!(
+            queue.pending_jobs(),
+            vec![format!("{:?}", ScanJob::Tree(w.clone()))]
+        );
+
+        // Nothing replaced: nothing to do.
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
+        let ctx = Apply {
+            queue: &queue,
+            ..ctx
+        };
+        handle_background(
+            &mut active,
+            Background::Revalidated(config, inodes, epoch),
+            &ctx,
+        );
+        assert!(queue.pending_jobs().is_empty());
     }
 
     #[test]
