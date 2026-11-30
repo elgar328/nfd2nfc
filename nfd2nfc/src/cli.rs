@@ -526,7 +526,14 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
     };
     let mut results = Vec::new();
     for raw in paths {
-        let path = resolve_check_path(raw);
+        let mut path = resolve_check_path(raw);
+        // Judge the name as stored (the watcher sees that), not as typed: the volume
+        // finds an NFD name typed in NFC and the other way round.
+        if path.file_name().is_some()
+            && let Ok(stored) = get_actual_file_name(&path)
+        {
+            path.set_file_name(stored);
+        }
         let nfd = path
             .file_name()
             .and_then(|n| n.to_str())
