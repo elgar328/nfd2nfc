@@ -164,6 +164,11 @@ pub enum SkipReason {
     TargetExists,
     /// HFS+ always stores names decomposed, so the rename would change nothing.
     Hfs,
+    /// Case-sensitive APFS keeps a name in the form it was created in: renaming it to
+    /// another Unicode form of the same name changes nothing.
+    CaseSensitive,
+    /// The volume reported success but kept the old form of the name (e.g. exFAT, FAT).
+    NotKept,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -171,6 +176,10 @@ impl std::fmt::Display for SkipReason {
         f.write_str(match self {
             SkipReason::TargetExists => "a different item already has the converted name",
             SkipReason::Hfs => "HFS+ volumes always store names decomposed",
+            SkipReason::CaseSensitive => {
+                "case-sensitive APFS volumes keep names in the form they were created in"
+            }
+            SkipReason::NotKept => "the volume kept the decomposed name",
         })
     }
 }
@@ -185,27 +194,53 @@ pub enum RenameOutcome {
     Failed(std::io::Error),
 }
 
-/// Volumes already looked up, by device number: whether they are HFS+.
-static HFS_DEVICES: Lazy<Mutex<HashMap<u64, bool>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-
-/// Whether the volume holding `dir` (device `dev`) is HFS+. Warns once per volume.
-fn is_hfs(dev: u64, dir: &Path) -> bool {
-    let mut cache = HFS_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&hfs) = cache.get(&dev) {
-        return hfs;
-    }
-    let hfs = statfs_type(dir).is_some_and(|t| t == "hfs");
-    if hfs {
-        warn!(
-            "{} is on an HFS+ volume, which always stores names decomposed. Names on this volume are not converted.",
-            crate::utils::abbreviate_home_path(dir)
-        );
-    }
-    cache.insert(dev, hfs);
-    hfs
+/// A mounted volume, as told apart by the cache: device numbers can be reused by
+/// the next volume mounted, so the type and mount point are part of the key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VolumeKey {
+    dev: u64,
+    fstype: String,
+    mount: PathBuf,
 }
 
-fn statfs_type(dir: &Path) -> Option<String> {
+/// What renaming does on a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeKind {
+    Normal,
+    Hfs,
+    CaseSensitive,
+    /// A rename reported success but the volume kept the old name.
+    NotKept,
+}
+
+impl VolumeKind {
+    fn skip_reason(self) -> Option<SkipReason> {
+        match self {
+            VolumeKind::Normal => None,
+            VolumeKind::Hfs => Some(SkipReason::Hfs),
+            VolumeKind::CaseSensitive => Some(SkipReason::CaseSensitive),
+            VolumeKind::NotKept => Some(SkipReason::NotKept),
+        }
+    }
+}
+
+/// Volumes already looked up.
+static VOLUMES: Lazy<Mutex<HashMap<VolumeKey, VolumeKind>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// The volume holding `dir` (on device `dev`), or `None` if it cannot be told.
+struct Volume {
+    key: VolumeKey,
+    /// Mounted from this computer (not over the network).
+    local: bool,
+}
+
+fn volume_of(dev: u64, dir: &Path) -> Option<Volume> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: statfs is a plain C struct filled by the call.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -213,18 +248,107 @@ fn statfs_type(dir: &Path) -> Option<String> {
     if unsafe { libc::statfs(c_dir.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    // SAFETY: f_fstypename is NUL-terminated by the kernel.
-    let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) };
-    Some(name.to_string_lossy().into_owned())
+    // SAFETY: both names are NUL-terminated by the kernel.
+    let (fstype, mount) = unsafe {
+        (
+            CStr::from_ptr(st.f_fstypename.as_ptr()),
+            CStr::from_ptr(st.f_mntonname.as_ptr()),
+        )
+    };
+    Some(Volume {
+        key: VolumeKey {
+            dev,
+            fstype: fstype.to_string_lossy().into_owned(),
+            mount: PathBuf::from(std::ffi::OsStr::from_bytes(mount.to_bytes())),
+        },
+        local: st.f_flags & libc::MNT_LOCAL as u32 != 0,
+    })
+}
+
+fn is_case_sensitive(dir: &Path) -> bool {
+    let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: c_dir is a valid C string.
+    unsafe { libc::pathconf(c_dir.as_ptr(), libc::_PC_CASE_SENSITIVE) == 1 }
+}
+
+fn warn_volume(volume: &VolumeKey, kind: VolumeKind) {
+    let what = match kind {
+        VolumeKind::Normal => return,
+        VolumeKind::Hfs => "an HFS+ volume, which always stores names decomposed",
+        VolumeKind::CaseSensitive => {
+            "a case-sensitive APFS volume, which keeps names in the form they were created in"
+        }
+        VolumeKind::NotKept => "a volume that kept decomposed names when they were renamed",
+    };
+    warn!(
+        "{} ({}) is {}. Names on this volume are not converted.",
+        crate::utils::abbreviate_home_path(&volume.mount),
+        volume.fstype,
+        what
+    );
+}
+
+/// What renaming does on `volume`, looked up once per volume.
+fn volume_kind(volume: &Volume, dir: &Path) -> VolumeKind {
+    let mut cache = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&kind) = cache.get(&volume.key) {
+        return kind;
+    }
+    let kind = match volume.key.fstype.as_str() {
+        "hfs" => VolumeKind::Hfs,
+        "apfs" if is_case_sensitive(dir) => VolumeKind::CaseSensitive,
+        _ => VolumeKind::Normal,
+    };
+    warn_volume(&volume.key, kind);
+    cache.insert(volume.key.clone(), kind);
+    kind
+}
+
+/// Remember that `volume` keeps old names. Only for local volumes other than APFS:
+/// on APFS a mismatch means someone else renamed the item in between, and over the
+/// network it may be a stale client cache.
+fn learn_not_kept(volume: &Volume) {
+    if !volume.local || volume.key.fstype == "apfs" {
+        return;
+    }
+    let mut cache = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.insert(volume.key.clone(), VolumeKind::NotKept) != Some(VolumeKind::NotKept) {
+        warn_volume(&volume.key, VolumeKind::NotKept);
+    }
+}
+
+/// Whether the volume now stores `new_name` (rather than `old_name`) in `dir`, or
+/// `None` if that cannot be told. APFS reports stored names through getattrlist;
+/// other file systems (exFAT, FAT) may echo the name that was looked up, so their
+/// directory listing is read instead.
+fn name_kept(dir: &Path, old_name: &std::ffi::OsStr, new_name: &str, apfs: bool) -> Option<bool> {
+    if apfs {
+        return get_actual_file_name(&dir.join(new_name))
+            .ok()
+            .map(|n| n == new_name);
+    }
+    let mut old_seen = false;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if name.as_bytes() == new_name.as_bytes() {
+            return Some(true);
+        }
+        old_seen |= name == old_name;
+    }
+    old_seen.then_some(false)
 }
 
 /// Rename `path` to `new_name` in the same directory, unless that would overwrite a
-/// different item or do nothing (HFS+).
+/// different item or do nothing (HFS+, case-sensitive APFS, volumes found to keep
+/// old names). After a rename the stored name is checked, because some volumes
+/// report success without changing it.
 ///
 /// On APFS, names that differ only in Unicode normalization refer to the same item,
 /// so the target lookup finds `path` itself and the rename goes ahead.
 pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
-    let Some(dir) = path.parent() else {
+    let (Some(dir), Some(old_name)) = (path.parent(), path.file_name()) else {
         return RenameOutcome::Gone;
     };
     let new_path = dir.join(new_name);
@@ -233,8 +357,12 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RenameOutcome::Gone,
         Err(e) => return RenameOutcome::Failed(e),
     };
-    if is_hfs(source.dev(), dir) {
-        return RenameOutcome::Skipped(SkipReason::Hfs);
+    let volume = volume_of(source.dev(), dir);
+    if let Some(reason) = volume
+        .as_ref()
+        .and_then(|v| volume_kind(v, dir).skip_reason())
+    {
+        return RenameOutcome::Skipped(reason);
     }
     if let Ok(target) = fs::symlink_metadata(&new_path)
         && (target.dev(), target.ino()) != (source.dev(), source.ino())
@@ -242,7 +370,16 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
         return RenameOutcome::Skipped(SkipReason::TargetExists);
     }
     match fs::rename(path, &new_path) {
-        Ok(()) => RenameOutcome::Renamed(new_path),
+        Ok(()) => {
+            let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
+            if name_kept(dir, old_name, new_name, apfs) == Some(false) {
+                if let Some(v) = &volume {
+                    learn_not_kept(v);
+                }
+                return RenameOutcome::Skipped(SkipReason::NotKept);
+            }
+            RenameOutcome::Renamed(new_path)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => RenameOutcome::Gone,
         Err(e) => RenameOutcome::Failed(e),
     }
@@ -256,6 +393,15 @@ pub fn normalize_single_file(
     target_path: &Path,
     target: NormalizationTarget,
 ) -> Result<Option<ConversionResult>, NormalizerError> {
+    // `dir/..` or `.` name no item of their own: work on the folder they lead to.
+    let resolved;
+    let target_path = if target_path.file_name().is_none() {
+        resolved = fs::canonicalize(target_path)
+            .map_err(|e| NormalizerError::OpenError(target_path.display().to_string(), e))?;
+        resolved.as_path()
+    } else {
+        target_path
+    };
     let actual_name = get_actual_file_name(target_path)?;
 
     if !target.needs_conversion(&actual_name) {
@@ -455,6 +601,81 @@ mod tests {
         let path = dir.join(&nfd_name);
         File::create(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn volume_of_temp_dir_is_normal() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        let dev = fs::metadata(&dir).unwrap().dev();
+        let volume = volume_of(dev, &dir).expect("statfs works");
+        assert_eq!(volume.key.fstype, "apfs");
+        assert!(volume.local);
+        assert_eq!(volume_kind(&volume, &dir), VolumeKind::Normal);
+        // A relative path with no folder part is the current folder.
+        assert!(volume_of(dev, Path::new("")).is_some());
+    }
+
+    #[test]
+    fn name_mode_parent_component_renames_that_folder() {
+        let temp = TempDir::new().unwrap();
+        let nfd_dir = temp.path().join("폴더".nfd().collect::<String>());
+        fs::create_dir(&nfd_dir).unwrap();
+        let sub = nfd_dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let result = normalize_single_file(&sub.join(".."), NormalizationTarget::NFC)
+            .unwrap()
+            .expect("renamed");
+        assert_eq!(result.to.file_name().unwrap(), "폴더");
+        let names: Vec<String> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["폴더".to_string()]);
+    }
+
+    /// Manual check on other file systems: set `NFD2NFC_VOLUME_DIRS` to writable
+    /// folders on mounted volumes (colon separated) and run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn rename_on_other_volumes() {
+        let Ok(dirs) = std::env::var("NFD2NFC_VOLUME_DIRS") else {
+            return;
+        };
+        for dir in dirs.split(':').map(PathBuf::from) {
+            for (kind, is_dir) in [("file", false), ("folder", true)] {
+                let name = format!("볼륨{kind}");
+                let nfd_name: String = name.nfd().collect();
+                let path = dir.join(&nfd_name);
+                let clean = || {
+                    for p in [dir.join(&name), path.clone()] {
+                        let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));
+                    }
+                };
+                clean();
+                if is_dir {
+                    fs::create_dir(&path).unwrap();
+                } else {
+                    File::create(&path).unwrap();
+                }
+                let outcome = rename_checked(&path, &name);
+                let stored = get_actual_file_name(&dir.join(&name)).unwrap();
+                let listed = fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .find(|n| n.nfc().collect::<String>() == name)
+                    .unwrap();
+                println!(
+                    "{} {kind}: {:?}, getattrlist NFC: {}, readdir NFC: {}",
+                    dir.display(),
+                    outcome,
+                    is_nfc(&stored),
+                    is_nfc(&listed)
+                );
+                clean();
+            }
+        }
     }
 
     #[test]
