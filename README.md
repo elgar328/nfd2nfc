@@ -147,7 +147,7 @@ Update:           up to date
 
 nfd2nfc solves the root cause of filenames breaking across operating systems — macOS storing them in NFD. However, other software (browsers, email services, cloud storage, messaging apps, archive tools, etc.) may independently convert filenames to NFD when transferring files. This is application-level behavior outside the scope of nfd2nfc.
 
-Names are converted only on volumes that store them as renamed. HFS+ always stores names decomposed, and case-sensitive APFS, exFAT, FAT and UDF keep the form a name was created in, so names on those volumes are left as they are (logged once per volume).
+Names are converted only on volumes that store them as renamed. HFS+ always stores names decomposed, case-sensitive APFS keeps the form a name was created in, and exFAT, FAT and UDF show names decomposed on macOS whatever they store, so names on those volumes are left as they are (logged once per volume).
 
 ## Installation
 

@@ -167,7 +167,8 @@ pub enum SkipReason {
     /// Case-sensitive APFS keeps a name in the form it was created in: renaming it to
     /// another Unicode form of the same name changes nothing.
     CaseSensitive,
-    /// The volume reported success but kept the old form of the name (e.g. exFAT, FAT).
+    /// The volume reported success but still shows the old form of the name (exFAT,
+    /// FAT and UDF show names decomposed on macOS whatever is stored).
     NotKept,
 }
 
@@ -179,7 +180,7 @@ impl std::fmt::Display for SkipReason {
             SkipReason::CaseSensitive => {
                 "case-sensitive APFS volumes keep names in the form they were created in"
             }
-            SkipReason::NotKept => "the volume kept the decomposed name",
+            SkipReason::NotKept => "the volume still shows the name decomposed after renaming",
         })
     }
 }
@@ -275,7 +276,7 @@ fn warn_volume(volume: &VolumeKey, kind: VolumeKind) {
         VolumeKind::CaseSensitive => {
             "a case-sensitive APFS volume, which keeps names in the form they were created in"
         }
-        VolumeKind::NotKept => "a volume that kept decomposed names when they were renamed",
+        VolumeKind::NotKept => "a volume that still shows names decomposed after renaming",
     };
     warn!(
         "{} ({}) is {}. Names on this volume are not converted.",
@@ -285,19 +286,29 @@ fn warn_volume(volume: &VolumeKey, kind: VolumeKind) {
     );
 }
 
-/// What renaming does on `volume`, looked up once per volume.
+/// What renaming does on `volume`, looked up once per volume. APFS is asked every
+/// time (cheap): a disk image mounted at the same place can get the same key with
+/// other settings.
 fn volume_kind(volume: &Volume, dir: &Path) -> VolumeKind {
+    let apfs = (volume.key.fstype == "apfs").then(|| {
+        if is_case_sensitive(dir) {
+            VolumeKind::CaseSensitive
+        } else {
+            VolumeKind::Normal
+        }
+    });
     let mut cache = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&kind) = cache.get(&volume.key) {
-        return kind;
-    }
-    let kind = match volume.key.fstype.as_str() {
-        "hfs" => VolumeKind::Hfs,
-        "apfs" if is_case_sensitive(dir) => VolumeKind::CaseSensitive,
-        _ => VolumeKind::Normal,
+    let cached = cache.get(&volume.key).copied();
+    let kind = match (apfs, cached) {
+        (Some(kind), _) => kind,
+        (None, Some(kind)) => return kind,
+        (None, None) if volume.key.fstype == "hfs" => VolumeKind::Hfs,
+        (None, None) => VolumeKind::Normal,
     };
-    warn_volume(&volume.key, kind);
-    cache.insert(volume.key.clone(), kind);
+    if cached != Some(kind) {
+        warn_volume(&volume.key, kind);
+        cache.insert(volume.key.clone(), kind);
+    }
     kind
 }
 
