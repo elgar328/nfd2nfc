@@ -9,7 +9,7 @@
 //! patterns that match its ancestors.
 
 use crate::constants::HOME_DIR;
-use crate::utils::expand_tilde;
+use crate::utils::{expand_tilde, prefer_firmlink_path};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -176,7 +176,7 @@ fn expand_pattern_path(s: &str) -> PathBuf {
 /// canonical paths once it is created. Returns (resolved path, whether it exists).
 pub(crate) fn resolve_path(path: &Path) -> (PathBuf, bool) {
     if let Ok(c) = fs::canonicalize(path) {
-        return (c, true);
+        return (prefer_firmlink_path(c), true);
     }
     let mut rest: Vec<OsString> = Vec::new();
     let mut cur = path.to_path_buf();
@@ -185,7 +185,8 @@ pub(crate) fn resolve_path(path: &Path) -> (PathBuf, bool) {
         if !cur.pop() {
             break;
         }
-        if let Ok(mut resolved) = fs::canonicalize(&cur) {
+        if let Ok(resolved) = fs::canonicalize(&cur) {
+            let mut resolved = prefer_firmlink_path(resolved);
             for r in rest.iter().rev() {
                 resolved.push(r);
             }
@@ -241,6 +242,8 @@ pub struct ProtectPattern {
     pub status: PatternStatus,
     /// Normalized comparison key: one element for names, path components for paths.
     key: Vec<String>,
+    /// The path a path pattern stands for (existing part resolved).
+    resolved: Option<PathBuf>,
     /// Stable display order key (independent of filesystem state).
     sort_key: String,
 }
@@ -260,6 +263,7 @@ impl ProtectPattern {
             kind,
             status,
             key: Vec::new(),
+            resolved: None,
         };
         pattern.refresh();
         pattern
@@ -278,6 +282,7 @@ impl ProtectPattern {
                 let expanded = expand_pattern_path(&cleaned);
                 let (resolved, exists) = resolve_path(&expanded);
                 self.key = path_key(&resolved);
+                self.resolved = Some(resolved);
                 self.sort_key = norm(&expanded.to_string_lossy());
                 self.status = if exists {
                     PatternStatus::Active
@@ -349,7 +354,17 @@ pub fn sort_patterns(patterns: &mut [ProtectPattern]) {
 #[derive(Debug, Clone, Default)]
 pub struct ProtectRules {
     names: Vec<(String, Vec<char>)>,
-    paths: Vec<(String, Vec<String>)>,
+    paths: Vec<PathRule>,
+}
+
+#[derive(Debug, Clone)]
+struct PathRule {
+    /// Pattern (or exclude path) as written by the user.
+    raw: String,
+    /// Normalized components, as built by `path_key`.
+    key: Vec<String>,
+    /// The path the rule stands for.
+    resolved: PathBuf,
 }
 
 impl ProtectRules {
@@ -366,11 +381,32 @@ impl ProtectRules {
                         rules.names.push((p.raw.clone(), k.chars().collect()));
                     }
                 }
-                Some(PatternKind::Path) => rules.paths.push((p.raw.clone(), p.key.clone())),
+                Some(PatternKind::Path) => rules.paths.push(PathRule {
+                    raw: p.raw.clone(),
+                    key: p.key.clone(),
+                    resolved: p.resolved.clone().unwrap_or_default(),
+                }),
                 None => {}
             }
         }
         rules
+    }
+
+    /// Add folders that work like path patterns: `(raw, absolute path)` pairs, used
+    /// for exclude entries whose folder does not exist (so they keep applying when
+    /// it is created). Not validated as patterns: any absolute path is fine.
+    pub fn with_excluded_paths(
+        mut self,
+        paths: impl IntoIterator<Item = (String, PathBuf)>,
+    ) -> Self {
+        for (raw, resolved) in paths {
+            self.paths.push(PathRule {
+                raw,
+                key: path_key(&resolved),
+                resolved,
+            });
+        }
+        self
     }
 
     /// Rules that protect nothing (used when protection is turned off).
@@ -432,14 +468,15 @@ impl ProtectRules {
     pub(crate) fn path_match_exact(&self, root_key: &[String], key: &[String]) -> Option<&str> {
         self.paths
             .iter()
-            .find(|(_, p)| p.len() > root_key.len() && p.starts_with(root_key) && p == key)
+            .map(|r| (&r.raw, &r.key))
+            .find(|(_, p)| p.len() > root_key.len() && p.starts_with(root_key) && *p == key)
             .map(|(raw, _)| raw.as_str())
     }
 
     /// Whether a path pattern strictly inside `root_key` lies strictly below `key`,
     /// i.e. whether items below `key` may still need path-pattern checks.
     pub(crate) fn path_patterns_below(&self, root_key: &[String], key: &[String]) -> bool {
-        self.paths.iter().any(|(_, p)| {
+        self.paths.iter().map(|r| &r.key).any(|p| {
             p.len() > root_key.len()
                 && p.len() > key.len()
                 && p.starts_with(root_key)
@@ -454,11 +491,7 @@ impl ProtectRules {
             .names
             .iter()
             .map(|(_, k)| format!("n:{}", k.iter().collect::<String>()))
-            .chain(
-                self.paths
-                    .iter()
-                    .map(|(_, k)| format!("p:/{}", k.join("/"))),
-            )
+            .chain(self.paths.iter().map(|r| format!("p:/{}", r.key.join("/"))))
             .collect();
         keys.sort();
         keys.dedup();
@@ -467,13 +500,23 @@ impl ProtectRules {
 
     /// Whether any rule in `self` is missing from `newer` (something became unprotected).
     pub fn loses_any(&self, newer: &ProtectRules) -> bool {
+        self.loses_name(newer) || !self.lost_paths(newer).is_empty()
+    }
+
+    /// Whether a name rule in `self` is missing from `newer`.
+    pub fn loses_name(&self, newer: &ProtectRules) -> bool {
         self.names
             .iter()
             .any(|(_, k)| !newer.names.iter().any(|(_, n)| n == k))
-            || self
-                .paths
-                .iter()
-                .any(|(_, k)| !newer.paths.iter().any(|(_, n)| n == k))
+    }
+
+    /// Paths of the path rules in `self` that are missing from `newer`.
+    pub fn lost_paths(&self, newer: &ProtectRules) -> Vec<PathBuf> {
+        self.paths
+            .iter()
+            .filter(|r| !newer.paths.iter().any(|n| n.key == r.key))
+            .map(|r| r.resolved.clone())
+            .collect()
     }
 }
 
@@ -526,6 +569,33 @@ mod tests {
         assert!(!old.loses_any(&rules(&["*.APP", "/opt", ".*"])));
         assert!(old.loses_any(&rules(&["*.app"])));
         assert!(old.loses_any(&rules(&["/opt"])));
+    }
+
+    #[test]
+    fn lost_paths_and_names() {
+        let old = rules(&["*.app", "/opt", "/nonexistent-nfd2nfc/x"])
+            .with_excluded_paths([("/w/ex".to_string(), PathBuf::from("/w/ex"))]);
+        let new = rules(&["*.APP", "/opt"]);
+        assert!(!old.loses_name(&new));
+        assert!(old.loses_name(&rules(&["/opt"])));
+        let mut lost = old.lost_paths(&new);
+        lost.sort();
+        assert_eq!(
+            lost,
+            vec![
+                PathBuf::from("/nonexistent-nfd2nfc/x"),
+                PathBuf::from("/w/ex")
+            ]
+        );
+        assert!(new.lost_paths(&old).is_empty());
+        // An excluded path works like a path pattern, wildcard characters included.
+        let ex = ProtectRules::empty()
+            .with_excluded_paths([("/w/a?b".to_string(), PathBuf::from("/w/a?b"))]);
+        assert_eq!(
+            ex.check(Path::new("/w"), Path::new("/w/a?b/c")),
+            Some("/w/a?b")
+        );
+        assert_eq!(ex.check(Path::new("/w"), Path::new("/w/axb/c")), None);
     }
 
     fn rules(patterns: &[&str]) -> ProtectRules {

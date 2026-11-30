@@ -230,6 +230,19 @@ impl ScanQueue {
             .all(|l| l.pending.is_empty() && l.running.is_none())
     }
 
+    /// Waiting jobs of both lanes, as `Debug` text (for tests).
+    #[cfg(test)]
+    pub(crate) fn pending_jobs(&self) -> Vec<String> {
+        let state = self.lock();
+        let mut jobs: Vec<String> = state
+            .lanes
+            .iter()
+            .flat_map(|l| l.pending.iter().map(|p| format!("{:?}", p.job)))
+            .collect();
+        jobs.sort();
+        jobs
+    }
+
     /// Whether a scan failed or reported errors during this run, so some names may
     /// not have been checked.
     pub fn dirty(&self) -> bool {

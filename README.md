@@ -69,7 +69,7 @@ When entries overlap, the more specific (deeper) one wins. A configured director
 
 Matching ignores letter case and Unicode normalization. Patterns only apply inside a watched directory or conversion target, so you can still watch a folder inside a protected location, for example iCloud Drive inside `~/Library`. The defaults protect `~/Library`, macOS system folders, hidden items, app bundles, and media libraries. Press `r` to restore them.
 
-`exclude` only limits what the watcher monitors, while protect patterns also apply to manual conversion.
+`exclude` only limits what the watcher monitors, while protect patterns also apply to manual conversion. An exclude path keeps applying while its folder does not exist, so a folder created there later is left alone too.
 
 Changes apply right away, whether they are made in the TUI, with the CLI, or by editing the config file. When a change starts covering new places, those are scanned. If the file cannot be read, the watcher keeps the previous config. Run `nfd2nfc config check <path>` to see what the watcher does with a path and which rule decides it.
 

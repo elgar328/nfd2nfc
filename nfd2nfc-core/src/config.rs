@@ -1,6 +1,6 @@
 use crate::constants::CONFIG_PATH;
 use crate::protect::{self, ProtectPattern, ProtectRules};
-use crate::utils::expand_tilde;
+use crate::utils::{expand_tilde, prefer_firmlink_path};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
@@ -108,6 +108,10 @@ pub struct PathEntry {
     pub status: PathStatus,
     /// Index of the less specific entry whose rule this entry changes.
     pub overrides: Option<usize>,
+    /// Absolute path the entry stands for while it has no canonical path (its folder
+    /// does not exist), resolved as far as it exists.
+    #[serde(skip)]
+    pub missing_path: Option<PathBuf>,
 }
 
 impl PathEntry {
@@ -118,14 +122,27 @@ impl PathEntry {
 
     fn from_raw(raw: String, action: PathAction) -> Self {
         let (canonical, status) = validate_path(&raw);
+        let missing_path = missing_path(&raw, canonical.as_deref());
         Self {
             raw,
             action,
             canonical,
             status,
             overrides: None,
+            missing_path,
         }
     }
+}
+
+/// See [`PathEntry::missing_path`]. Relative paths stand for nothing.
+fn missing_path(raw: &str, canonical: Option<&Path>) -> Option<PathBuf> {
+    if canonical.is_some() {
+        return None;
+    }
+    let expanded = expand_tilde(raw.trim());
+    expanded
+        .is_absolute()
+        .then(|| protect::resolve_path(&expanded).0)
 }
 
 /// Active entry summary for watcher event filtering.
@@ -201,7 +218,7 @@ pub(crate) fn validate_path(path_str: &str) -> (Option<PathBuf>, PathStatus) {
 
     let expanded = expand_tilde(trimmed);
     let canonical = match fs::canonicalize(&expanded) {
-        Ok(p) => p,
+        Ok(p) => prefer_firmlink_path(p),
         Err(e) => return (None, io_error_to_status(&e)),
     };
 
@@ -456,10 +473,17 @@ pub fn explain(path: &Path, config: &Config) -> Decision {
     match effective_entry(path, &entries) {
         Some(e) if e.action == PathAction::Exclude => Decision::Excluded { entry: index_of(e) },
         Some(e) => {
-            if let Some(pattern) = config.protect_rules().check(&e.canonical, path) {
-                Decision::Protected {
-                    entry: index_of(e),
-                    pattern: pattern.to_string(),
+            if let Some(pattern) = config.watch_protect_rules().check(&e.canonical, path) {
+                let missing = config
+                    .missing_excludes()
+                    .find(|(_, x, _)| x.raw == pattern)
+                    .map(|(i, _, _)| i);
+                match missing {
+                    Some(i) => Decision::Excluded { entry: i },
+                    None => Decision::Protected {
+                        entry: index_of(e),
+                        pattern: pattern.to_string(),
+                    },
                 }
             } else if let Some(c) = contained {
                 Decision::ContainsWatchPath { entry: index_of(c) }
@@ -692,6 +716,7 @@ impl Config {
 
         for entry in &mut self.paths {
             let (canonical, status) = validate_path(&entry.raw);
+            entry.missing_path = missing_path(&entry.raw, canonical.as_deref());
             entry.canonical = canonical;
             entry.status = status;
             entry.overrides = None;
@@ -739,6 +764,24 @@ impl Config {
     /// Compiled protect rules for this config.
     pub fn protect_rules(&self) -> ProtectRules {
         ProtectRules::new(&self.protect)
+    }
+
+    /// Protect rules the watcher works with: the patterns, plus exclude entries whose
+    /// folder does not exist, so that they still apply when it appears (until the
+    /// entries are checked again). Uses paths resolved earlier; no file system access.
+    pub fn watch_protect_rules(&self) -> ProtectRules {
+        self.protect_rules()
+            .with_excluded_paths(self.missing_excludes().map(|(_, e, p)| (e.raw.clone(), p)))
+    }
+
+    /// Exclude entries without a folder, with their index and the path they stand for.
+    fn missing_excludes(&self) -> impl Iterator<Item = (usize, &PathEntry, PathBuf)> {
+        self.paths.iter().enumerate().filter_map(|(i, e)| {
+            if e.action != PathAction::Exclude || e.canonical.is_some() {
+                return None;
+            }
+            e.missing_path.clone().map(|p| (i, e, p))
+        })
     }
 
     /// Index of an existing entry for the same directory as `raw`, if any.
@@ -831,6 +874,7 @@ mod tests {
             canonical: Some(PathBuf::from(canonical)),
             status: PathStatus::Active,
             overrides: None,
+            missing_path: None,
         }
     }
 
@@ -841,6 +885,7 @@ mod tests {
             canonical: None,
             status: PathStatus::NotFound,
             overrides: None,
+            missing_path: None,
         }
     }
 
@@ -1051,6 +1096,75 @@ mod tests {
                 "{dir}"
             );
         }
+    }
+
+    #[test]
+    fn watch_protect_rules_cover_missing_excludes() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let gone = root.join("gone");
+        let odd = root.join("a?b");
+        let mut config = Config {
+            paths: vec![
+                PathEntry::new(root.clone(), Watch),
+                PathEntry::new(gone.clone(), Exclude),
+                PathEntry::new(odd.clone(), Exclude),
+            ],
+            protect: Vec::new(),
+        };
+        config.refresh_statuses();
+        let entries = config.active_entries();
+        assert_eq!(entries.len(), 1);
+        let watch = config.watch_protect_rules();
+        // Created after the last check: still excluded, its own name included.
+        for p in [gone.clone(), gone.join("x"), odd.join("y")] {
+            assert!(!should_convert(&p, &entries, &watch), "{}", p.display());
+        }
+        assert!(should_convert(&root.join("axb"), &entries, &watch));
+        // Manual conversion does not use exclude entries.
+        assert!(should_convert(
+            &gone.join("x"),
+            &entries,
+            &config.protect_rules()
+        ));
+        let gone_idx = config
+            .paths
+            .iter()
+            .position(|e| e.raw == gone.to_string_lossy())
+            .unwrap();
+        assert_eq!(
+            explain(&gone.join("x"), &config),
+            Decision::Excluded { entry: gone_idx }
+        );
+        // The fingerprint does not depend on anything but the config.
+        let fp = || {
+            crate::scan::rules_fingerprint(
+                &crate::scan::with_inodes(&config.active_entries()),
+                &config.watch_protect_rules(),
+            )
+        };
+        assert_eq!(fp(), fp());
+    }
+
+    #[test]
+    fn relative_missing_exclude_protects_nothing() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let mut config = Config {
+            paths: vec![
+                PathEntry::new(root.clone(), Watch),
+                PathEntry::new(PathBuf::from("Downloads"), Exclude),
+            ],
+            protect: Vec::new(),
+        };
+        config.refresh_statuses();
+        let entries = config.active_entries();
+        let watch = config.watch_protect_rules();
+        assert!(should_convert(
+            &root.join("Downloads").join("x"),
+            &entries,
+            &watch
+        ));
     }
 
     #[test]

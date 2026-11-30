@@ -446,7 +446,7 @@ fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
         Background::Revalidated(config, _) => {
             let entries: HashSet<ActiveEntry> = config.active_entries().into_iter().collect();
             let current: HashSet<ActiveEntry> = active.entries.iter().cloned().collect();
-            let protect = config.protect_rules();
+            let protect = config.watch_protect_rules();
             let protect_changed =
                 active.protect.loses_any(&protect) || protect.loses_any(&active.protect);
             if entries != current || protect_changed {
@@ -530,7 +530,7 @@ fn abort_replay(
 /// new rules, and scan only where the rules changed.
 fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &Sink, event: &str) {
     let entries = config.active_entries();
-    let protect = config.protect_rules();
+    let protect = config.watch_protect_rules();
     let roots = watch_roots(&entries);
     let mut replay_cut = false;
     if roots != active.roots {
@@ -565,7 +565,19 @@ fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &S
         .collect();
     changed.sort();
     changed.dedup();
-    let unprotected = active.protect.loses_any(&protect);
+    // A name rule that went away may matter anywhere; a path rule only at its path
+    // (an exclude whose folder comes and goes must not cost a full rescan).
+    let unprotected_names = active.protect.loses_name(&protect);
+    let unprotected_paths: Vec<PathBuf> = active
+        .protect
+        .lost_paths(&protect)
+        .into_iter()
+        .filter(|p| {
+            entries
+                .iter()
+                .any(|e| e.action.is_watch() && p != &e.canonical && p.starts_with(&e.canonical))
+        })
+        .collect();
 
     queue
         .rules()
@@ -579,9 +591,14 @@ fn apply_config(active: &mut Active, config: Config, queue: &ScanQueue, sink: &S
             queue.request(ScanJob::Name(a), Kind::Config);
         }
     }
-    if unprotected {
+    if unprotected_names {
         for job in rules.startup_jobs() {
             queue.request(job, Kind::Config);
+        }
+    } else {
+        for dir in unprotected_paths {
+            queue.request(ScanJob::Tree(dir.clone()), Kind::Config);
+            queue.request(ScanJob::Name(dir), Kind::Config);
         }
     }
 
@@ -729,7 +746,7 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     let entries = config.active_entries();
     let roots = watch_roots(&entries);
     let root_inodes = with_inodes(&entries);
-    let protect = config.protect_rules();
+    let protect = config.watch_protect_rules();
 
     // Resume from the last run's change history when nothing is uncertain.
     let saved = resume::take();
@@ -932,15 +949,90 @@ mod tests {
         }
     }
 
+    fn test_sink() -> Sink {
+        let (tx, _rx) = mpsc::channel(8);
+        Sink {
+            tx,
+            overflow: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn empty_active(epoch: u64) -> Active {
+        Active {
+            config: Config::default(),
+            entries: Vec::new(),
+            protect: ProtectRules::empty(),
+            roots: Vec::new(),
+            stream: None,
+            seen_text: None,
+            epoch,
+            applied_hash: String::new(),
+            root_inodes: Vec::new(),
+            replay: None,
+            coverage_ok: false,
+            last_full_scan: 0,
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn config_of(paths: &[(&Path, PathAction)], protect: &[&str]) -> Config {
+        let mut config = Config {
+            paths: paths
+                .iter()
+                .map(|(p, a)| config::PathEntry::new(p.to_path_buf(), *a))
+                .collect(),
+            protect: protect
+                .iter()
+                .map(|p| nfd2nfc_core::protect::ProtectPattern::new(p))
+                .collect(),
+        };
+        config.refresh_statuses();
+        config
+    }
+
+    /// Apply `config` on top of `active` with a fresh queue; returns the jobs it asked for.
+    fn jobs_after_apply(active: &mut Active, config: Config, sink: &Sink) -> Vec<String> {
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::from_parts(
+            active.entries.clone(),
+            active.protect.clone(),
+        ))));
+        apply_config(active, config, &queue, sink, "test");
+        queue.pending_jobs()
+    }
+
+    #[test]
+    fn exclude_folder_coming_and_going_needs_no_full_rescan() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let ex = root.join("ex");
+        let sink = test_sink();
+        let mut active = empty_active(0);
+        let paths = [
+            (root.as_path(), PathAction::Watch),
+            (ex.as_path(), PathAction::Exclude),
+        ];
+        jobs_after_apply(&mut active, config_of(&paths, &["*.foo"]), &sink);
+        let root_job = format!("{:?}", ScanJob::Tree(root.clone()));
+
+        std::fs::create_dir(&ex).unwrap();
+        let jobs = jobs_after_apply(&mut active, config_of(&paths, &["*.foo"]), &sink);
+        assert!(!jobs.contains(&root_job), "{jobs:?}");
+        assert!(jobs.contains(&format!("{:?}", ScanJob::Tree(ex.clone()))));
+
+        std::fs::remove_dir(&ex).unwrap();
+        let jobs = jobs_after_apply(&mut active, config_of(&paths, &["*.foo"]), &sink);
+        assert!(!jobs.contains(&root_job), "{jobs:?}");
+
+        // Losing a name pattern still rescans every watch folder.
+        let jobs = jobs_after_apply(&mut active, config_of(&paths, &[]), &sink);
+        assert!(jobs.contains(&root_job), "{jobs:?}");
+    }
+
     #[test]
     fn stale_background_results_are_not_applied() {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = std::fs::canonicalize(temp.path()).unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let sink = Sink {
-            tx,
-            overflow: Arc::new(AtomicBool::new(false)),
-        };
+        let sink = test_sink();
         let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&Config::default()))));
         let heartbeat = Mutex::new(String::new());
         let config_changed = Notify::new();
@@ -950,21 +1042,7 @@ mod tests {
             heartbeat: &heartbeat,
             config_changed: &config_changed,
         };
-        let mut active = Active {
-            config: Config::default(),
-            entries: Vec::new(),
-            protect: ProtectRules::empty(),
-            roots: Vec::new(),
-            stream: None,
-            seen_text: None,
-            epoch: 3,
-            applied_hash: String::new(),
-            root_inodes: Vec::new(),
-            replay: None,
-            coverage_ok: false,
-            last_full_scan: 0,
-            dirty: Arc::new(AtomicBool::new(false)),
-        };
+        let mut active = empty_active(3);
         let mut watching = Config {
             paths: vec![config::PathEntry::new(dir.clone(), PathAction::Watch)],
             protect: Vec::new(),

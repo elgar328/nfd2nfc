@@ -9,6 +9,27 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+/// The same item without the `/System/Volumes/Data` prefix, if that path leads to it
+/// (firmlinks such as `/Users`). File system events report the short form.
+pub fn prefer_firmlink_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(rest) = path.strip_prefix("/System/Volumes/Data") else {
+        return path;
+    };
+    if rest.as_os_str().is_empty() {
+        return path;
+    }
+    let short = Path::new("/").join(rest);
+    let same = match (
+        std::fs::symlink_metadata(&path),
+        std::fs::symlink_metadata(&short),
+    ) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    if same { short } else { path }
+}
+
 pub fn abbreviate_home_path(path: &Path) -> String {
     if let Ok(rest) = path.strip_prefix(&*HOME_DIR) {
         format!("~/{}", rest.display())
@@ -70,6 +91,23 @@ impl HeartbeatInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmlinked_paths_use_the_short_form() {
+        let data = PathBuf::from("/System/Volumes/Data/private/tmp");
+        if data.exists() {
+            assert_eq!(prefer_firmlink_path(data), PathBuf::from("/private/tmp"));
+        }
+        // `/usr` on the data volume is not the system `/usr`.
+        let usr = PathBuf::from("/System/Volumes/Data/usr");
+        assert_eq!(prefer_firmlink_path(usr.clone()), usr);
+        let missing = PathBuf::from("/System/Volumes/Data/nonexistent-nfd2nfc");
+        assert_eq!(prefer_firmlink_path(missing.clone()), missing);
+        assert_eq!(
+            prefer_firmlink_path(PathBuf::from("/Users")),
+            PathBuf::from("/Users")
+        );
+    }
 
     #[test]
     fn heartbeat_round_trip() {

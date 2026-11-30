@@ -40,7 +40,7 @@ pub struct ScanRules {
 
 impl ScanRules {
     pub fn new(config: &Config) -> Self {
-        Self::from_parts(config.active_entries(), config.protect_rules())
+        Self::from_parts(config.active_entries(), config.watch_protect_rules())
     }
 
     pub fn from_parts(entries: Vec<ActiveEntry>, protect: ProtectRules) -> Self {
