@@ -490,7 +490,88 @@ fn cmd_config(action: ConfigAction) -> Result<(), Box<dyn std::error::Error>> {
             json,
         } => cmd_config_remove(index, dry_run, json),
         ConfigAction::Protect { action } => cmd_config_protect(action),
+        ConfigAction::Check { paths, json } => cmd_config_check(&paths, json),
     }
+}
+
+/// Describe an entry as `#<n> <action> <path>` (numbered like `config list`).
+fn entry_label(config: &Config, index: usize) -> String {
+    let e = &config.paths[index];
+    format!(
+        "#{} {} {}",
+        index + 1,
+        e.action.config_str(),
+        abbreviate_path_str(&e.raw)
+    )
+}
+
+fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use nfd2nfc_core::config::{Decision, explain, resolve_check_path};
+
+    let config = load_config_for_read();
+    let mut results = Vec::new();
+    for raw in paths {
+        let path = resolve_check_path(raw);
+        let nfd = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !nfd2nfc_core::is_nfc(n));
+        let decision = explain(&path, &config);
+        if json {
+            let (kind, entry, pattern) = match &decision {
+                Decision::Convert { entry } => ("convert", Some(*entry), None),
+                Decision::Protected { entry, pattern } => {
+                    ("protected", Some(*entry), Some(pattern.clone()))
+                }
+                Decision::Excluded { entry } => ("excluded", Some(*entry), None),
+                Decision::ContainsWatchPath { entry } => {
+                    ("contains_watch_path", Some(*entry), None)
+                }
+                Decision::NotWatched => ("not_watched", None, None),
+            };
+            results.push(json!({
+                "path": abbreviate_home_path(&path),
+                "decision": kind,
+                "entry_index": entry.map(|i| i + 1),
+                "entry_path": entry.map(|i| config.paths[i].raw.clone()),
+                "pattern": pattern,
+                "nfd": nfd,
+            }));
+        } else {
+            let text = match &decision {
+                Decision::Convert { entry } if nfd => {
+                    format!(
+                        "will be converted (name is NFD; {})",
+                        entry_label(&config, *entry)
+                    )
+                }
+                Decision::Convert { entry } => {
+                    format!(
+                        "watched, name is already NFC ({})",
+                        entry_label(&config, *entry)
+                    )
+                }
+                Decision::Protected { entry, pattern } => format!(
+                    "protected by \"{}\" (inside {})",
+                    pattern,
+                    entry_label(&config, *entry)
+                ),
+                Decision::Excluded { entry } => {
+                    format!("excluded ({})", entry_label(&config, *entry))
+                }
+                Decision::ContainsWatchPath { entry } => format!(
+                    "not renamed: it is or contains a configured path ({})",
+                    entry_label(&config, *entry)
+                ),
+                Decision::NotWatched => "not watched".to_string(),
+            };
+            println!("{}: {}", abbreviate_home_path(&path), text);
+        }
+    }
+    if json {
+        println!("{}", serde_json::Value::Array(results));
+    }
+    Ok(())
 }
 
 /// Load the config for a command that reads it. A load error is reported as a warning.

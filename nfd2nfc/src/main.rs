@@ -127,6 +127,15 @@ enum ConfigAction {
         #[command(subcommand)]
         action: ProtectAction,
     },
+    /// Show what the watcher does with each path, and which rule decides it
+    Check {
+        /// Paths to check (they do not need to exist)
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

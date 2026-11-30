@@ -392,6 +392,80 @@ pub fn should_convert(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules
     }
 }
 
+/// What the watcher does with one path, and which rule decides it.
+/// Entry indexes refer to `Config::paths`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Converted when its name is NFD.
+    Convert { entry: usize },
+    /// Never renamed because of a protect pattern.
+    Protected { entry: usize, pattern: String },
+    /// Not watched because of an exclude entry.
+    Excluded { entry: usize },
+    /// Kept because it is an entry's folder or contains one.
+    ContainsWatchPath { entry: usize },
+    /// Not covered by any entry.
+    NotWatched,
+}
+
+/// Explain the watcher's decision for `path` (absolute, as returned by
+/// [`resolve_check_path`]). Uses the same rules as [`should_convert`].
+pub fn explain(path: &Path, config: &Config) -> Decision {
+    let indexed = config.active_entries_indexed();
+    let entries: Vec<ActiveEntry> = indexed.iter().map(|(_, e)| e.clone()).collect();
+    let index_of = |e: &ActiveEntry| {
+        indexed
+            .iter()
+            .find(|(_, x)| x == e)
+            .map(|(i, _)| *i)
+            .unwrap_or_default()
+    };
+    // The nearest entry folder at or below `path`, if any.
+    let contained = entries
+        .iter()
+        .filter(|e| e.canonical.starts_with(path))
+        .min_by_key(|e| e.canonical.as_os_str().len());
+
+    match effective_entry(path, &entries) {
+        Some(e) if e.action == PathAction::Exclude => Decision::Excluded { entry: index_of(e) },
+        Some(e) => {
+            if let Some(pattern) = config.protect_rules().check(&e.canonical, path) {
+                Decision::Protected {
+                    entry: index_of(e),
+                    pattern: pattern.to_string(),
+                }
+            } else if let Some(c) = contained {
+                Decision::ContainsWatchPath { entry: index_of(c) }
+            } else {
+                Decision::Convert { entry: index_of(e) }
+            }
+        }
+        None => match contained {
+            Some(c) => Decision::ContainsWatchPath { entry: index_of(c) },
+            None => Decision::NotWatched,
+        },
+    }
+}
+
+/// Turn user input into the absolute path the watcher would see: `~` expanded,
+/// relative paths taken from the current directory, and the existing part of the
+/// parent folder resolved through symlinks (the last component is kept as typed,
+/// so a symlink is judged by its own name).
+pub fn resolve_check_path(raw: &str) -> PathBuf {
+    let expanded = expand_tilde(raw.trim());
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(&expanded))
+            .unwrap_or(expanded)
+    };
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => protect::resolve_path(parent).0.join(name),
+        _ => absolute,
+    }
+}
+
 // === Loading, migration and saving ===
 
 /// Build the model from a current-version file.
@@ -950,6 +1024,78 @@ mod tests {
                 "{dir}"
             );
         }
+    }
+
+    #[test]
+    fn explains_decisions() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let ex = root.join("ex");
+        let nested = root.join("a").join("inner");
+        fs::create_dir_all(&ex).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        let mut config = Config {
+            paths: vec![
+                PathEntry::new(root.clone(), Watch),
+                PathEntry::new(ex.clone(), Exclude),
+                // An exclude inside a watch stays active (it overrides the watch).
+                PathEntry::new(nested.clone(), Exclude),
+            ],
+            protect: vec![ProtectPattern::new(".*")],
+        };
+        config.refresh_statuses();
+        let idx = |p: &Path| {
+            config
+                .paths
+                .iter()
+                .position(|e| e.canonical.as_deref() == Some(p))
+                .unwrap()
+        };
+
+        assert_eq!(
+            explain(&root.join("doc.txt"), &config),
+            Decision::Convert { entry: idx(&root) }
+        );
+        assert_eq!(
+            explain(&root.join(".git"), &config),
+            Decision::Protected {
+                entry: idx(&root),
+                pattern: ".*".into()
+            }
+        );
+        assert_eq!(
+            explain(&ex.join("x"), &config),
+            Decision::Excluded { entry: idx(&ex) }
+        );
+        assert_eq!(
+            explain(&root.join("a"), &config),
+            Decision::ContainsWatchPath {
+                entry: idx(&nested)
+            }
+        );
+        assert_eq!(
+            explain(Path::new("/nonexistent/x"), &config),
+            Decision::NotWatched
+        );
+    }
+
+    #[test]
+    fn check_paths_keep_the_last_component() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, root.join("link")).unwrap();
+        let raw = temp.path().join("link");
+        assert_eq!(
+            resolve_check_path(&raw.to_string_lossy()),
+            root.join("link")
+        );
+        assert_eq!(
+            resolve_check_path(&temp.path().join("missing/x").to_string_lossy()),
+            root.join("missing/x")
+        );
     }
 
     #[test]
