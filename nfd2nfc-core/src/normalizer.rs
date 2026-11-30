@@ -3,7 +3,7 @@ use crate::protect::ProtectRules;
 use log::warn;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -184,7 +184,7 @@ impl std::fmt::Display for SkipReason {
             SkipReason::CaseSensitive => {
                 "case-sensitive APFS volumes keep names in the form they were created in"
             }
-            SkipReason::NotKept => "the volume still shows the name decomposed after renaming",
+            SkipReason::NotKept => "the volume shows names decomposed on macOS whatever it stores",
         })
     }
 }
@@ -274,20 +274,23 @@ fn is_case_sensitive(dir: &Path) -> bool {
 }
 
 fn warn_volume(volume: &VolumeKey, kind: VolumeKind) {
-    let what = match kind {
-        VolumeKind::Normal => return,
-        VolumeKind::Hfs => "an HFS+ volume, which always stores names decomposed",
-        VolumeKind::CaseSensitive => {
-            "a case-sensitive APFS volume, which keeps names in the form they were created in"
-        }
-        VolumeKind::NotKept => "a volume that still shows names decomposed after renaming",
-    };
-    warn!(
-        "{} ({}) is {}. Names on this volume are not converted.",
-        crate::utils::abbreviate_home_path(&volume.mount),
-        volume.fstype,
-        what
-    );
+    let mount = crate::utils::abbreviate_home_path(&volume.mount);
+    let fstype = &volume.fstype;
+    match kind {
+        VolumeKind::Normal => {}
+        VolumeKind::Hfs => warn!(
+            "{mount} ({fstype}) is an HFS+ volume, which always stores names decomposed. \
+             Names on this volume are not converted."
+        ),
+        VolumeKind::CaseSensitive => warn!(
+            "{mount} ({fstype}) is a case-sensitive APFS volume, which keeps names in the \
+             form they were created in. Names on this volume are not converted."
+        ),
+        VolumeKind::NotKept => warn!(
+            "{mount} ({fstype}) shows names decomposed on macOS whatever it stores, so names \
+             on it are left as they are."
+        ),
+    }
 }
 
 /// What renaming does on `volume`, looked up once per volume. APFS is asked every
@@ -315,6 +318,10 @@ fn volume_kind(volume: &Volume, dir: &Path) -> VolumeKind {
     }
     kind
 }
+
+/// Volumes other than APFS where a rename to NFC was seen to keep the new name, so
+/// their directory listing is not read again after each rename.
+static VERIFIED_KEPT: Lazy<Mutex<HashSet<VolumeKey>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 
 /// Remember that `volume` keeps old names. Only for local volumes other than APFS:
 /// on APFS a mismatch means someone else renamed the item in between, and over the
@@ -353,10 +360,11 @@ fn name_kept(dir: &Path, old_name: &std::ffi::OsStr, new_name: &str, apfs: bool)
 /// Rename `path` to `new_name` in the same directory, unless that would overwrite a
 /// different item or do nothing (HFS+, case-sensitive APFS, volumes found to keep
 /// old names). After a rename the stored name is checked, because some volumes
-/// report success without changing it.
+/// report success without changing it: always on APFS (cheap), and elsewhere until
+/// a rename to NFC is seen to stick on that volume.
 ///
 /// On APFS, names that differ only in Unicode normalization refer to the same item,
-/// so the target lookup finds `path` itself and the rename goes ahead.
+/// and the kernel's exclusive rename lets the item take another form of its name.
 pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     let (Some(dir), Some(old_name)) = (path.parent(), path.file_name()) else {
         return RenameOutcome::Gone;
@@ -380,24 +388,83 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     {
         return RenameOutcome::Skipped(reason);
     }
-    if let Ok(target) = fs::symlink_metadata(&new_path)
-        && (target.dev(), target.ino()) != (source.dev(), source.ino())
-    {
-        return RenameOutcome::Skipped(SkipReason::TargetExists);
+    match rename_no_replace(path, &new_path, &source) {
+        Ok(()) => {}
+        Err(Refused::TargetExists) => return RenameOutcome::Skipped(SkipReason::TargetExists),
+        Err(Refused::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return RenameOutcome::Gone;
+        }
+        Err(Refused::Io(e)) => return RenameOutcome::Failed(e),
     }
-    match fs::rename(path, &new_path) {
-        Ok(()) => {
-            let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
-            if name_kept(dir, old_name, new_name, apfs) == Some(false) {
+    let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
+    // Other volumes are checked until one rename to NFC is seen to stick.
+    let nfc = is_nfc(new_name);
+    let verified = !apfs
+        && nfc
+        && volume.as_ref().is_some_and(|v| {
+            VERIFIED_KEPT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&v.key)
+        });
+    if !verified {
+        match name_kept(dir, old_name, new_name, apfs) {
+            Some(false) => {
                 if let Some(v) = &volume {
                     learn_not_kept(v);
                 }
                 return RenameOutcome::Skipped(SkipReason::NotKept);
             }
-            RenameOutcome::Renamed(new_path)
+            Some(true) if !apfs && nfc => {
+                if let Some(v) = &volume {
+                    VERIFIED_KEPT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(v.key.clone());
+                }
+            }
+            _ => {}
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RenameOutcome::Gone,
-        Err(e) => RenameOutcome::Failed(e),
+    }
+    RenameOutcome::Renamed(new_path)
+}
+
+enum Refused {
+    /// A different item has the new name.
+    TargetExists,
+    Io(std::io::Error),
+}
+
+/// Rename `from` to `to` without replacing a different item. The kernel refuses
+/// atomically with `RENAME_EXCL`; where a file system does not support it, the
+/// target is checked first (a small window remains there).
+fn rename_no_replace(from: &Path, to: &Path, source: &fs::Metadata) -> Result<(), Refused> {
+    let same_item = || {
+        fs::symlink_metadata(to).is_ok_and(|t| (t.dev(), t.ino()) == (source.dev(), source.ino()))
+    };
+    let (Ok(c_from), Ok(c_to)) = (
+        CString::new(from.as_os_str().as_bytes()),
+        CString::new(to.as_os_str().as_bytes()),
+    ) else {
+        return Err(Refused::Io(std::io::ErrorKind::InvalidInput.into()));
+    };
+    // SAFETY: both are valid C strings.
+    if unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        // The new name finds the item itself (another form of the same name on a
+        // volume that compares names loosely): a plain rename changes its form.
+        Some(libc::EEXIST) if same_item() => fs::rename(from, to).map_err(Refused::Io),
+        Some(libc::EEXIST) => Err(Refused::TargetExists),
+        Some(libc::ENOTSUP | libc::EINVAL) => {
+            if fs::symlink_metadata(to).is_ok() && !same_item() {
+                return Err(Refused::TargetExists);
+            }
+            fs::rename(from, to).map_err(Refused::Io)
+        }
+        _ => Err(Refused::Io(err)),
     }
 }
 
