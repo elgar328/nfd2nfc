@@ -17,11 +17,13 @@ use std::ffi::{CString, OsStr, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc;
 
 pub use fs::{
+    kFSEventStreamEventFlagEventIdsWrapped as IDS_WRAPPED,
+    kFSEventStreamEventFlagHistoryDone as HISTORY_DONE,
     kFSEventStreamEventFlagItemCloned as CLONED, kFSEventStreamEventFlagItemCreated as CREATED,
     kFSEventStreamEventFlagItemIsDir as IS_DIR, kFSEventStreamEventFlagItemRenamed as RENAMED,
     kFSEventStreamEventFlagKernelDropped as KERNEL_DROPPED,
@@ -45,6 +47,8 @@ pub struct RawEvent {
     pub path: PathBuf,
     pub flags: u32,
     pub id: u64,
+    /// Replayed from the change history (delivered before `HistoryDone`).
+    pub historical: bool,
 }
 
 impl RawEvent {
@@ -104,9 +108,28 @@ fn name_needs_conversion(path: &Path) -> bool {
         .is_some_and(|n| !n.is_ascii() && !nfd2nfc_core::is_nfc(n))
 }
 
+/// What one stream has delivered so far. Each stream has its own.
+#[derive(Debug, Default)]
+pub struct StreamProgress {
+    /// Highest id of a path event that has been handed to the event loop (or
+    /// filtered out). Every change up to it has been delivered.
+    pub latest_id: AtomicU64,
+    /// Events received while replaying history, before filtering.
+    pub raw_events: AtomicU64,
+    /// The history replay has finished.
+    pub history_done: AtomicBool,
+    /// FSEvents reported that event ids wrapped around.
+    pub ids_wrapped: AtomicBool,
+    /// Still replaying history (events are historical).
+    history_active: AtomicBool,
+    /// The stream was given up: ignore everything it still delivers.
+    abandoned: AtomicBool,
+}
+
 struct Context {
     sink: Sink,
     roots: Vec<Root>,
+    progress: Arc<StreamProgress>,
 }
 
 extern "C" fn release_context(info: *const c_void) {
@@ -133,8 +156,30 @@ extern "C" fn callback(
             std::slice::from_raw_parts(event_ids, num_events),
         )
     };
+    let progress = &ctx.progress;
+    if progress.abandoned.load(Ordering::Acquire) {
+        return;
+    }
+    if progress.history_active.load(Ordering::Acquire) {
+        progress
+            .raw_events
+            .fetch_add(num_events as u64, Ordering::AcqRel);
+    }
     let mut batch = Vec::new();
+    let mut max_id = 0u64;
     for i in 0..num_events {
+        if flags[i] & IDS_WRAPPED != 0 {
+            progress.ids_wrapped.store(true, Ordering::Release);
+        }
+        if flags[i] & HISTORY_DONE != 0 {
+            progress.history_active.store(false, Ordering::Release);
+            progress.history_done.store(true, Ordering::Release);
+            continue;
+        }
+        // Only real path events count towards the resume point.
+        if flags[i] & (IDS_WRAPPED | ROOT_CHANGED) == 0 {
+            max_id = max_id.max(ids[i]);
+        }
         // SAFETY: each path is a NUL-terminated C string owned by FSEvents.
         let bytes = unsafe { std::ffi::CStr::from_ptr(paths[i]) }.to_bytes();
         let path = Path::new(OsStr::from_bytes(bytes));
@@ -143,6 +188,7 @@ extern "C" fn callback(
                 path: path.to_path_buf(),
                 flags: flags[i],
                 id: ids[i],
+                historical: progress.history_active.load(Ordering::Acquire),
             });
         }
     }
@@ -150,10 +196,17 @@ extern "C" fn callback(
         // Never block here: a slow callback makes FSEvents drop events.
         ctx.sink.overflow.store(true, Ordering::Release);
     }
+    // Only after the batch is in the channel: the event loop sees the events no
+    // later than it sees their ids.
+    if max_id > 0 {
+        progress.latest_id.fetch_max(max_id, Ordering::AcqRel);
+    }
 }
 
 unsafe extern "C" {
     fn CFRunLoopIsWaiting(runloop: cf::CFRunLoopRef) -> cf::Boolean;
+    fn FSEventsCopyUUIDForDevice(dev: libc::dev_t) -> cf::CFRef;
+    fn CFUUIDCreateString(alloc: cf::CFAllocatorRef, uuid: cf::CFRef) -> cf::CFStringRef;
     fn CFStringCreateWithBytes(
         alloc: cf::CFAllocatorRef,
         bytes: *const u8,
@@ -168,29 +221,89 @@ struct SendPtr(cf::CFRef);
 // SAFETY: see above; the run loop and stream are only used as documented.
 unsafe impl Send for SendPtr {}
 
+/// The most recent event id, system-wide.
+pub fn current_event_id() -> u64 {
+    // SAFETY: plain call without arguments.
+    unsafe { fs::FSEventsGetCurrentEventId() }
+}
+
+/// The FSEvents database id of the volume `dev`, or `None` if the volume keeps no
+/// change history.
+pub fn volume_uuid(dev: u64) -> Option<String> {
+    // SAFETY: Core Foundation calls; every object created here is released.
+    unsafe {
+        let uuid = FSEventsCopyUUIDForDevice(dev as libc::dev_t);
+        if uuid.is_null() {
+            return None;
+        }
+        let s = CFUUIDCreateString(cf::kCFAllocatorDefault, uuid);
+        cf::CFRelease(uuid);
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = [0 as libc::c_char; 64];
+        let ok = cf::CFStringGetCString(
+            s,
+            buf.as_mut_ptr(),
+            buf.len() as cf::CFIndex,
+            cf::kCFStringEncodingUTF8,
+        );
+        cf::CFRelease(s);
+        if !ok {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
 /// A running FSEvents stream. Dropping it stops the stream.
 pub struct EventStream {
     runloop: SendPtr,
     thread: Option<JoinHandle<()>>,
+    progress: Arc<StreamProgress>,
 }
 
 impl EventStream {
     /// Start watching `roots`. Returns `None` when there is nothing to watch.
-    pub fn start(roots: &[Root], sink: Sink) -> std::io::Result<Option<EventStream>> {
+    ///
+    /// With `since`, the change history after that id is replayed first (events
+    /// marked `historical`), then live events follow. `prev_latest` carries the
+    /// resume point over from the stream this one replaces.
+    pub fn start(
+        roots: &[Root],
+        sink: Sink,
+        since: Option<u64>,
+        prev_latest: u64,
+    ) -> std::io::Result<Option<EventStream>> {
         if roots.is_empty() {
             return Ok(None);
         }
+        let progress = Arc::new(StreamProgress::default());
+        let initial = match since {
+            Some(id) => {
+                progress.history_active.store(true, Ordering::Release);
+                id
+            }
+            None => current_event_id().max(prev_latest),
+        };
+        progress.latest_id.store(initial, Ordering::Release);
+
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SendPtr, String>>();
         let roots = roots.to_vec();
-
+        let thread_progress = progress.clone();
         let thread = thread::Builder::new()
             .name("nfd2nfc-fsevents".to_string())
-            .spawn(move || run_stream(roots, sink, ready_tx))?;
+            .spawn(move || run_stream(roots, sink, thread_progress, since, ready_tx))?;
 
         match ready_rx.recv() {
             Ok(Ok(runloop)) => Ok(Some(EventStream {
                 runloop,
                 thread: Some(thread),
+                progress,
             })),
             Ok(Err(msg)) => {
                 let _ = thread.join();
@@ -201,6 +314,19 @@ impl EventStream {
                 Err(std::io::Error::other("FSEvents thread ended unexpectedly"))
             }
         }
+    }
+
+    pub fn progress(&self) -> &Arc<StreamProgress> {
+        &self.progress
+    }
+
+    /// Give the stream up: it delivers nothing more, is not flushed, and is torn
+    /// down on its own thread so the caller never waits for a long history.
+    pub fn abandon(self) {
+        self.progress.abandoned.store(true, Ordering::Release);
+        let _ = thread::Builder::new()
+            .name("nfd2nfc-fsevents-drop".to_string())
+            .spawn(move || drop(self));
     }
 }
 
@@ -241,6 +367,8 @@ fn paths_array(roots: &[Root]) -> cf::CFMutableArrayRef {
 fn run_stream(
     roots: Vec<Root>,
     sink: Sink,
+    progress: Arc<StreamProgress>,
+    since: Option<u64>,
     ready: std::sync::mpsc::Sender<Result<SendPtr, String>>,
 ) {
     let paths = paths_array(&roots);
@@ -250,7 +378,11 @@ fn run_stream(
         let _ = ready.send(Err("no watchable paths".to_string()));
         return;
     }
-    let info = Box::into_raw(Box::new(Context { sink, roots }));
+    let info = Box::into_raw(Box::new(Context {
+        sink,
+        roots,
+        progress: progress.clone(),
+    }));
     let context = fs::FSEventStreamContext {
         version: 0,
         info: info as *mut c_void,
@@ -258,10 +390,14 @@ fn run_stream(
         release: Some(release_context),
         copy_description: None,
     };
-    let flags = fs::kFSEventStreamCreateFlagFileEvents
+    let mut flags = fs::kFSEventStreamCreateFlagFileEvents
         | fs::kFSEventStreamCreateFlagNoDefer
         | fs::kFSEventStreamCreateFlagMarkSelf
         | fs::kFSEventStreamCreateFlagWatchRoot;
+    if since.is_some() {
+        // Without it, history stored around the resume point may be skipped.
+        flags |= fs::kFSEventStreamCreateFlagFullHistory;
+    }
 
     // SAFETY: arguments are valid; FSEvents copies the context and the paths.
     let stream = unsafe {
@@ -270,7 +406,7 @@ fn run_stream(
             callback,
             &context,
             paths,
-            fs::kFSEventStreamEventIdSinceNow,
+            since.unwrap_or(fs::kFSEventStreamEventIdSinceNow),
             LATENCY,
             flags,
         )
@@ -300,8 +436,11 @@ fn run_stream(
         // Returns when `EventStream::drop` stops the run loop.
         cf::CFRunLoopRun();
 
-        // Deliver what is still waiting out the latency before stopping.
-        fs::FSEventStreamFlushSync(stream);
+        // Deliver what is still waiting out the latency before stopping, unless the
+        // stream was given up (it may still hold a long history).
+        if !progress.abandoned.load(Ordering::Acquire) {
+            fs::FSEventStreamFlushSync(stream);
+        }
         fs::FSEventStreamStop(stream);
         fs::FSEventStreamInvalidate(stream);
         // Frees the context through `release_context` once no callback is running.
@@ -316,7 +455,7 @@ impl Drop for EventStream {
         // (joined below). Stopping before it waits would be lost, so wait for that.
         unsafe {
             while CFRunLoopIsWaiting(runloop) == 0 {
-                thread::yield_now();
+                thread::sleep(std::time::Duration::from_millis(1));
             }
             cf::CFRunLoopStop(runloop);
         }
@@ -397,6 +536,8 @@ mod tests {
                 recursive: true,
             }],
             sink,
+            None,
+            0,
         )
         .unwrap()
         .unwrap();
@@ -435,5 +576,46 @@ mod tests {
         assert!(own.is_none(), "own rename should be filtered: {own:?}");
 
         drop(stream);
+    }
+
+    #[test]
+    fn replays_history_since_an_event_id() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let since = current_event_id();
+        // Made by another process while "the watcher is off".
+        let nfd_file = dir.join("\u{1100}\u{1161}.txt");
+        Command::new("touch").arg(&nfd_file).status().unwrap();
+        thread::sleep(Duration::from_millis(500));
+
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let sink = Sink {
+            tx,
+            overflow: Arc::new(AtomicBool::new(false)),
+        };
+        let stream = EventStream::start(
+            &[Root {
+                path: dir.clone(),
+                recursive: true,
+            }],
+            sink,
+            Some(since),
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        let e = wait_for(&mut rx, Duration::from_secs(5), |e| e.path == nfd_file)
+            .expect("replayed file event");
+        assert!(e.historical);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stream.progress().history_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(stream.progress().history_done.load(Ordering::Acquire));
+        assert!(stream.progress().latest_id.load(Ordering::Acquire) >= since);
+
+        let dev = std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(&dir).unwrap());
+        assert!(volume_uuid(dev as u64).is_some());
+        stream.abandon();
     }
 }

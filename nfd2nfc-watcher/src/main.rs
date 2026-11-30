@@ -1,5 +1,6 @@
 mod fsevents;
 mod handler;
+mod resume;
 mod scanner;
 mod watcher;
 use log::{debug, warn};

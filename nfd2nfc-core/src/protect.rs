@@ -447,6 +447,24 @@ impl ProtectRules {
         })
     }
 
+    /// The compiled rules as sorted normalized keys (`n:` names, `p:` paths), for
+    /// telling whether two sets of rules protect the same things.
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .names
+            .iter()
+            .map(|(_, k)| format!("n:{}", k.iter().collect::<String>()))
+            .chain(
+                self.paths
+                    .iter()
+                    .map(|(_, k)| format!("p:/{}", k.join("/"))),
+            )
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
     /// Whether any rule in `self` is missing from `newer` (something became unprotected).
     pub fn loses_any(&self, newer: &ProtectRules) -> bool {
         self.names

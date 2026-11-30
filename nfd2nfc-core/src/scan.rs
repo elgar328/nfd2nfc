@@ -79,6 +79,32 @@ fn job_for_entry(e: &ActiveEntry) -> Option<ScanJob> {
     }
 }
 
+/// Fingerprint of the rules a watcher applies: entries with the inode of their
+/// folder, and the protect keys. Two configs with the same text can still differ
+/// here (a watch path that appeared, a symlink retargeted, a folder replaced).
+pub fn rules_fingerprint(entries: &[(ActiveEntry, u64)], protect: &ProtectRules) -> String {
+    let mut parts: Vec<String> = entries
+        .iter()
+        .map(|(e, ino)| format!("e:{}:{:?}:{}", e.canonical.display(), e.action, ino))
+        .collect();
+    parts.sort();
+    parts.extend(protect.keys());
+    crate::utils::config_hash(&parts.join("\n"))
+}
+
+/// Entries with the inode of their folder (0 if it cannot be read).
+pub fn with_inodes(entries: &[ActiveEntry]) -> Vec<(ActiveEntry, u64)> {
+    entries
+        .iter()
+        .map(|e| {
+            let ino = fs::symlink_metadata(&e.canonical)
+                .map(|m| m.ino())
+                .unwrap_or(0);
+            (e.clone(), ino)
+        })
+        .collect()
+}
+
 /// Scan rules shared with the scan threads, swapped as a whole when the config changes.
 #[derive(Debug)]
 pub struct RulesCell {
@@ -433,7 +459,13 @@ fn walk(
                         continue;
                     }
                     Ok(meta) if meta.file_type().is_dir() => {}
-                    _ => continue,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            state.stats.error(&path, &e);
+                        }
+                        continue;
+                    }
                 }
                 state.stack.push(Frame {
                     dir: path,
@@ -478,7 +510,15 @@ fn read_candidates(dir: &Path, stats: &mut ScanStats) -> Option<Vec<Candidate>> 
     };
     let mut out = Vec::new();
     for entry in read {
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    stats.error(dir, &e);
+                }
+                continue;
+            }
+        };
         stats.entries += 1;
         let os_name = entry.file_name();
         let Some(name) = os_name.to_str() else {
@@ -815,6 +855,35 @@ mod tests {
             &NoControl,
         );
         assert_eq!(nfd_names(&later).len(), 1);
+    }
+
+    #[test]
+    fn fingerprint_tracks_inodes_actions_and_patterns() {
+        let entry = |p: &str, a| ActiveEntry {
+            canonical: PathBuf::from(p),
+            action: a,
+        };
+        let protect = |ps: &[&str]| {
+            let ps: Vec<ProtectPattern> = ps.iter().map(|p| ProtectPattern::new(p)).collect();
+            ProtectRules::new(&ps)
+        };
+        let base = rules_fingerprint(&[(entry("/w", Watch), 1)], &protect(&["*.app"]));
+        assert_eq!(
+            base,
+            rules_fingerprint(&[(entry("/w", Watch), 1)], &protect(&["*.APP"]))
+        );
+        assert_ne!(
+            base,
+            rules_fingerprint(&[(entry("/w", Watch), 2)], &protect(&["*.app"]))
+        );
+        assert_ne!(
+            base,
+            rules_fingerprint(&[(entry("/w", WatchTopLevel), 1)], &protect(&["*.app"]))
+        );
+        assert_ne!(
+            base,
+            rules_fingerprint(&[(entry("/w", Watch), 1)], &protect(&[".*"]))
+        );
     }
 
     #[test]

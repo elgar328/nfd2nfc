@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 pub enum Handled {
     /// Renamed; the item now lives here.
     Renamed(PathBuf),
-    /// The name was already NFC, or the rename was not done.
-    Unchanged,
+    /// The name was already NFC, or the rename was not done. `failed` when that was
+    /// because of an error (the change may still be pending).
+    Unchanged { failed: bool },
     /// The item no longer exists.
     Gone,
 }
@@ -27,11 +28,11 @@ async fn get_actual_name(path: &Path) -> Result<String, Handled> {
                 abbreviate_home_path(path),
                 e
             );
-            Err(Handled::Unchanged)
+            Err(Handled::Unchanged { failed: true })
         }
         Err(e) => {
             error!("Task join error: {}", e);
-            Err(Handled::Unchanged)
+            Err(Handled::Unchanged { failed: true })
         }
     }
 }
@@ -45,7 +46,7 @@ pub async fn handle_event(path: PathBuf) -> Handled {
 
     let target = NormalizationTarget::NFC;
     if !target.needs_conversion(&actual_name) {
-        return Handled::Unchanged;
+        return Handled::Unchanged { failed: false };
     }
 
     let nfc_name = target.convert(&actual_name);
@@ -60,14 +61,14 @@ pub async fn handle_event(path: PathBuf) -> Handled {
             Handled::Renamed(new_path)
         }
         RenameOutcome::Gone => Handled::Gone,
-        RenameOutcome::Skipped(_) => Handled::Unchanged,
+        RenameOutcome::Skipped(_) => Handled::Unchanged { failed: false },
         RenameOutcome::Failed(e) => {
             error!(
                 "Failed to convert {} to NFC: {}",
                 abbreviate_home_path(&path),
                 e
             );
-            Handled::Unchanged
+            Handled::Unchanged { failed: true }
         }
     }
 }

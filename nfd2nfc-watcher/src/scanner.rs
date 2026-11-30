@@ -20,7 +20,7 @@ use nfd2nfc_core::utils::abbreviate_home_path;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -117,6 +117,8 @@ struct Inner {
     rules: Arc<RulesCell>,
     /// Jobs waiting or running in the fast lane, read without the lock.
     fast_busy: AtomicUsize,
+    /// A scan failed or hit errors during this run.
+    dirty: AtomicBool,
     on_startup_done: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -155,6 +157,7 @@ impl ScanQueue {
                 wake: [Condvar::new(), Condvar::new()],
                 rules,
                 fast_busy: AtomicUsize::new(0),
+                dirty: AtomicBool::new(false),
                 on_startup_done: Mutex::new(None),
             }),
         }
@@ -216,6 +219,21 @@ impl ScanQueue {
             }
         }
         self.request(ScanJob::Tree(dir), Kind::Arrival);
+    }
+
+    /// No job is waiting or running in either lane.
+    pub fn is_idle(&self) -> bool {
+        let state = self.lock();
+        state
+            .lanes
+            .iter()
+            .all(|l| l.pending.is_empty() && l.running.is_none())
+    }
+
+    /// Whether a scan failed or reported errors during this run, so some names may
+    /// not have been checked.
+    pub fn dirty(&self) -> bool {
+        self.inner.dirty.load(Ordering::Acquire)
     }
 
     /// Call `f` once when all startup jobs are done.
@@ -305,6 +323,9 @@ impl ScanQueue {
         let mut startup_done = false;
         match outcome {
             Ok(result) => {
+                if result.stats.errors > 0 {
+                    self.inner.dirty.store(true, Ordering::Release);
+                }
                 let finished = result.resume.is_none();
                 if finished {
                     log_result(kind, dir, &result.stats);
@@ -338,6 +359,7 @@ impl ScanQueue {
                 }
             }
             Err(_) => {
+                self.inner.dirty.store(true, Ordering::Release);
                 error!("Scan of {} failed unexpectedly", abbreviate_home_path(dir));
                 // Folders the slow lane skipped for this job must not be lost.
                 if lane == FAST
