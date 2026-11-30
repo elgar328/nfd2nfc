@@ -37,7 +37,9 @@ async fn main() {
     Lazy::force(&HOME_DIR);
 
     // Load the configuration file. On error, use empty config (no watch paths);
-    // the file is checked again whenever it changes.
+    // the file is checked again whenever it changes. Its stamp is taken first, so a
+    // change made while it is read is noticed.
+    let stamp = watcher::config_stamp();
     let loaded = watcher::load_config_file(&CONFIG_PATH);
     if let Some(e) = &loaded.error {
         warn!("Config load issue: {}", e);
@@ -54,7 +56,7 @@ async fn main() {
     }
     debug!("Heartbeat file initialized: {}", HEARTBEAT_PATH.display());
 
-    watcher::start_watcher(loaded).await;
+    watcher::start_watcher(loaded, stamp).await;
 }
 
 /// Development aid: walk `dir` like a startup scan without renaming anything and

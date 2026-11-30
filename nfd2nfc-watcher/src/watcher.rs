@@ -77,24 +77,30 @@ pub(crate) fn write_heartbeat(text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, &*HEARTBEAT_PATH)
 }
 
+pub(crate) type ConfigStamp = Option<(std::time::SystemTime, u64, u64)>;
+
 /// File identity used to notice config changes cheaply: (mtime, length, inode).
-fn config_stamp() -> Option<(std::time::SystemTime, u64, u64)> {
+pub(crate) fn config_stamp() -> ConfigStamp {
     // Follows symlinks, so a linked config is watched through its target.
     let meta = std::fs::metadata(&*CONFIG_PATH).ok()?;
     Some((meta.modified().ok()?, meta.len(), meta.ino()))
 }
 
-/// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval and
-/// notify `config_changed` when the config file looks different.
 /// Set when the watcher starts stopping: the heartbeat stops at once, so a restart
 /// never mistakes the stopping process for the new one.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
-fn spawn_heartbeat_task(heartbeat: Arc<Mutex<String>>, config_changed: Arc<Notify>) {
+/// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval and
+/// notify `config_changed` when the config file looks different from `stamp` (taken
+/// before the applied config was read, so no change in between is missed).
+fn spawn_heartbeat_task(
+    heartbeat: Arc<Mutex<String>>,
+    config_changed: Arc<Notify>,
+    mut stamp: ConfigStamp,
+) {
     let heartbeat_dir = HEARTBEAT_PATH.parent().map(Path::to_path_buf);
     spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-        let mut stamp = config_stamp();
         loop {
             interval.tick().await;
             if STOPPING.load(Ordering::Acquire) {
@@ -141,69 +147,29 @@ fn spawn_binary_watchdog() {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Seen {
     pub flags: u32,
-    /// The folder was renamed or moved within the same watch rule, so its contents
-    /// were already handled where they came from.
-    pub moved_within: bool,
-}
-
-/// Whether a folder moved from `old` to `new` stayed under the same watch rule and
-/// out of protected places, so its contents need no scan.
-fn moved_within_rule(old: &Path, new: &Path, rules: &ScanRules) -> bool {
-    let (Some(a), Some(b)) = (rules.governing(old), rules.governing(new)) else {
-        return false;
-    };
-    a == b
-        && a.action == PathAction::Watch
-        && rules.protect().check(&a.canonical, old).is_none()
-        && rules.protect().check(&a.canonical, new).is_none()
 }
 
 /// What `merge_batch` found besides the merged paths.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Merged {
-    /// Paths of dropped-event notices.
-    pub dropped: Vec<PathBuf>,
-    /// A folder rename was paired, so a scan was left out.
-    pub paired: bool,
+    /// Paths to rescan: dropped-event notices, and watch roots that were moved,
+    /// replaced or deleted (changes below them may have gone unreported).
+    pub rescan: Vec<PathBuf>,
 }
 
 /// Merge a batch into the pending map.
 ///
 /// Flags of the same path are OR-ed, so a later event never hides what an earlier
-/// one reported. A folder rename shows up as two consecutive events (old path, then
-/// new path); when both lie under the same rule the new path is marked as moved.
-/// Replayed history is never paired: its order is not the order things happened.
-pub(crate) fn merge_batch(
-    pending: &mut HashMap<PathBuf, Seen>,
-    batch: Batch,
-    rules: &ScanRules,
-) -> Merged {
+/// one reported. Every folder that was renamed, created or cloned is scanned later,
+/// wherever it came from.
+pub(crate) fn merge_batch(pending: &mut HashMap<PathBuf, Seen>, batch: Batch) -> Merged {
     let mut merged = Merged::default();
-    let is_dir_rename =
-        |e: &fsevents::RawEvent| e.has(fsevents::RENAMED) && e.has(fsevents::IS_DIR);
-    for (i, event) in batch.iter().enumerate() {
-        if event.has(fsevents::DROPPED) {
-            merged.dropped.push(event.path.clone());
+    for event in batch {
+        if event.has(fsevents::DROPPED | fsevents::ROOT_CHANGED) {
+            merged.rescan.push(event.path);
             continue;
         }
-        if event.has(fsevents::ROOT_CHANGED) {
-            continue;
-        }
-        let moved_within = i > 0 && {
-            let prev = &batch[i - 1];
-            !prev.historical
-                && !event.historical
-                && is_dir_rename(prev)
-                && is_dir_rename(event)
-                && prev.id + 1 == event.id
-                && std::fs::symlink_metadata(&prev.path).is_err()
-                && std::fs::symlink_metadata(&event.path).is_ok()
-                && moved_within_rule(&prev.path, &event.path, rules)
-        };
-        let seen = pending.entry(event.path.clone()).or_default();
-        seen.flags |= event.flags;
-        seen.moved_within |= moved_within;
-        merged.paired |= moved_within;
+        pending.entry(event.path).or_default().flags |= event.flags;
     }
     merged
 }
@@ -213,6 +179,15 @@ pub(crate) fn merge_batch(
 fn mark_dirty(dirty: &AtomicBool, reason: &str) {
     if !dirty.swap(true, Ordering::AcqRel) {
         debug!("The next start will scan in full: {}", reason);
+    }
+}
+
+/// Clears the flag when dropped, also when the task panics.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -251,15 +226,12 @@ fn process_path(path: PathBuf, seen: Seen, rules: &ScanRules, h: &Handling) {
     let queue = &h.queue;
     let flags = seen.flags;
     let arrived = flags & fsevents::IS_DIR != 0
-        && flags & (fsevents::CREATED | fsevents::RENAMED | fsevents::CLONED) != 0
-        && !seen.moved_within;
+        && flags & (fsevents::CREATED | fsevents::RENAMED | fsevents::CLONED) != 0;
     let created_only =
         flags & fsevents::CREATED != 0 && flags & (fsevents::RENAMED | fsevents::CLONED) == 0;
-    // Its contents are scanned only where a recursive watch rule applies inside it.
-    let scan_inside = arrived
-        && rules
-            .governing(&path)
-            .is_some_and(|e| e.action == PathAction::Watch);
+    // Its contents are scanned where a watch rule applies inside it (a top-level
+    // entry's own folder, replaced at the same path, gets its direct items scanned).
+    let scan_inside = arrived && rules.governing(&path).is_some_and(|e| e.action.is_watch());
 
     let needs = name_needs_conversion(&path);
     if needs && config::kept_for_entry(&path, rules.entries(), rules.protect()) {
@@ -273,7 +245,13 @@ fn process_path(path: PathBuf, seen: Seen, rules: &ScanRules, h: &Handling) {
         spawn(async move {
             let _in_flight = in_flight;
             let _permit = sem.acquire_owned().await.unwrap();
-            let handled = handler::handle_event(path.clone()).await;
+            // The rules may have changed while this task waited for its turn.
+            let (_, now) = queue.rules().snapshot();
+            let handled = if config::should_convert(&path, now.entries(), now.protect()) {
+                handler::handle_event(path.clone()).await
+            } else {
+                Handled::Unchanged { failed: false }
+            };
             if let Handled::Unchanged { failed: true } = handled {
                 mark_dirty(&dirty, "a name could not be converted");
             }
@@ -708,13 +686,17 @@ async fn save_on_stop(
     loop {
         let (_, rules) = h.queue.rules().snapshot();
         while let Ok(batch) = rx.try_recv() {
-            let merged = merge_batch(pending, batch, &rules);
-            if merged.paired || !merged.dropped.is_empty() {
+            if !merge_batch(pending, batch).rescan.is_empty() {
                 mark_dirty(&h.dirty, "events arrived while stopping");
             }
         }
         for (path, seen) in pending.drain() {
             process_path(path, seen, &rules, h);
+        }
+        if active.dirty.load(Ordering::Acquire) || h.queue.dirty() {
+            debug!("Not saving the change history position: something went wrong.");
+            resume::discard();
+            return;
         }
         if let Some(state) = resume_state(active, h, rx, pending, sink) {
             match resume::save(&state) {
@@ -735,7 +717,8 @@ async fn save_on_stop(
     }
 }
 
-pub async fn start_watcher(loaded: Loaded) {
+/// Run the watcher with `loaded`, read after `stamp` was taken.
+pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     let (tx, mut rx) = mpsc::channel(fsevents::CHANNEL_CAPACITY);
     let sink = Sink {
         tx,
@@ -794,7 +777,7 @@ pub async fn start_watcher(loaded: Loaded) {
 
     let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
     let config_changed = Arc::new(Notify::new());
-    spawn_heartbeat_task(heartbeat.clone(), config_changed.clone());
+    spawn_heartbeat_task(heartbeat.clone(), config_changed.clone(), stamp);
     spawn_binary_watchdog();
 
     let queue = ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config))));
@@ -838,6 +821,9 @@ pub async fn start_watcher(loaded: Loaded) {
     let mut revalidate_timer = tokio::time::interval(REVALIDATE_INTERVAL);
     revalidate_timer.tick().await;
     let mut revalidate_now = false;
+    // One revalidation at a time; a request made while one runs is done right after.
+    let revalidating = Arc::new(AtomicBool::new(false));
+    let mut revalidate_again = false;
 
     let handling = Handling {
         queue: queue.clone(),
@@ -856,11 +842,7 @@ pub async fn start_watcher(loaded: Loaded) {
             Some(batch) = rx.recv() => {
                 let (_, rules) = queue.rules().snapshot();
                 revalidate_now |= batch.iter().any(|e| e.has(fsevents::ROOT_CHANGED));
-                let merged = merge_batch(&mut pending, batch, &rules);
-                if merged.paired {
-                    mark_dirty(&active.dirty, "a folder rename was not scanned");
-                }
-                for path in merged.dropped {
+                for path in merge_batch(&mut pending, batch).rescan {
                     for job in rescan_jobs(Some(&path), &rules) {
                         queue.request(job, Kind::Rescan);
                     }
@@ -893,15 +875,28 @@ pub async fn start_watcher(loaded: Loaded) {
                 });
             }
             _ = revalidate_timer.tick() => {
-                let tx = bg_tx.clone();
-                let epoch = active.epoch;
-                let mut config = active.config.clone();
-                tokio::task::spawn_blocking(move || {
-                    config.refresh_statuses();
-                    let _ = tx.blocking_send(Background::Revalidated(config, epoch));
-                });
+                if revalidating.swap(true, Ordering::AcqRel) {
+                    revalidate_again = true;
+                } else {
+                    let tx = bg_tx.clone();
+                    let epoch = active.epoch;
+                    let mut config = active.config.clone();
+                    let busy = ClearOnDrop(revalidating.clone());
+                    tokio::task::spawn_blocking(move || {
+                        config.refresh_statuses();
+                        // Cleared before the result is sent, so the next one can start
+                        // as soon as this result is seen.
+                        drop(busy);
+                        let _ = tx.blocking_send(Background::Revalidated(config, epoch));
+                    });
+                }
             }
             Some(result) = bg_rx.recv() => {
+                if matches!(result, Background::Revalidated(..))
+                    && std::mem::take(&mut revalidate_again)
+                {
+                    revalidate_timer.reset_immediately();
+                }
                 let ctx = Apply {
                     queue: &queue,
                     sink: &sink,
@@ -925,7 +920,7 @@ pub async fn start_watcher(loaded: Loaded) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsevents::{CREATED, IS_DIR, MUST_SCAN_SUBDIRS, RENAMED, RawEvent};
+    use crate::fsevents::{CREATED, IS_DIR, MUST_SCAN_SUBDIRS, RENAMED, ROOT_CHANGED, RawEvent};
     use nfd2nfc_core::protect::ProtectRules;
 
     fn ev(path: &Path, flags: u32, id: u64) -> RawEvent {
@@ -1008,73 +1003,24 @@ mod tests {
     }
 
     #[test]
-    fn merges_flags_and_pairs_renames() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let root = std::fs::canonicalize(temp.path()).unwrap();
-        let new = root.join("new");
-        std::fs::create_dir(&new).unwrap();
-        let old = root.join("old");
-        let outside_old = PathBuf::from("/nonexistent-elsewhere/old");
-        let rules = ScanRules::from_parts(
-            vec![ActiveEntry {
-                canonical: root.clone(),
-                action: PathAction::Watch,
-            }],
-            ProtectRules::empty(),
-        );
-
+    fn merges_flags_and_collects_rescans() {
+        let new = PathBuf::from("/w/new");
+        let old = PathBuf::from("/w/old");
         let mut pending = HashMap::new();
-        let dropped = merge_batch(
+        let merged = merge_batch(
             &mut pending,
             vec![
                 ev(&new, CREATED, 1),
                 ev(&new, IS_DIR, 2),
                 ev(Path::new("/"), MUST_SCAN_SUBDIRS, 3),
+                ev(Path::new("/w"), ROOT_CHANGED, 4),
+                ev(&old, RENAMED | IS_DIR, 5),
+                ev(&new, RENAMED | IS_DIR, 6),
             ],
-            &rules,
         );
-        assert_eq!(dropped.dropped, vec![PathBuf::from("/")]);
-        assert!(!dropped.paired);
-        assert_eq!(pending[&new].flags, CREATED | IS_DIR);
-        assert!(!pending[&new].moved_within);
-
-        // Renamed within the watched folder: no scan needed, but the run is marked.
-        let mut pending = HashMap::new();
-        let merged = merge_batch(
-            &mut pending,
-            vec![
-                ev(&old, RENAMED | IS_DIR, 10),
-                ev(&new, RENAMED | IS_DIR, 11),
-            ],
-            &rules,
-        );
-        assert!(pending[&new].moved_within);
-        assert!(merged.paired);
-
-        // Replayed history is never paired (its order is not reliable).
-        let mut pending = HashMap::new();
-        let historical = |p: &Path, id| RawEvent {
-            historical: true,
-            ..ev(p, RENAMED | IS_DIR, id)
-        };
-        let merged = merge_batch(
-            &mut pending,
-            vec![historical(&old, 30), historical(&new, 31)],
-            &rules,
-        );
-        assert!(!pending[&new].moved_within);
-        assert!(!merged.paired);
-
-        // Moved in from outside (its old path is not even watched): scan.
-        let mut pending = HashMap::new();
-        merge_batch(
-            &mut pending,
-            vec![
-                ev(&outside_old, RENAMED | IS_DIR, 20),
-                ev(&new, RENAMED | IS_DIR, 21),
-            ],
-            &rules,
-        );
-        assert!(!pending[&new].moved_within);
+        assert_eq!(merged.rescan, vec![PathBuf::from("/"), PathBuf::from("/w")]);
+        assert_eq!(pending[&new].flags, CREATED | IS_DIR | RENAMED);
+        // Both halves of a rename are kept; the new path gets its scan.
+        assert_eq!(pending[&old].flags, RENAMED | IS_DIR);
     }
 }

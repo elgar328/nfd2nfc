@@ -4,7 +4,7 @@
 //! - dropped-event notices whose path lies outside the watched roots (FSEvents may
 //!   report `/` or a common ancestor);
 //! - `OwnEvent` (via `MarkSelf`), to ignore the events caused by our own renames;
-//! - the item-is-directory flag on renames, and event ids to pair rename halves.
+//! - the item-is-directory flag on renames, and event ids to resume from.
 //!
 //! The run-loop structure follows `notify`'s FSEvents backend. The run-loop
 //! scheduling API is deprecated since macOS 13 in favour of dispatch queues, which
