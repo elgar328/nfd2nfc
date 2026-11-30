@@ -1,3 +1,4 @@
+use crate::dirread::{DirItem, DirRead, read_dir_checked};
 use crate::protect::ProtectRules;
 use log::warn;
 use once_cell::sync::Lazy;
@@ -100,6 +101,9 @@ pub struct DirectoryResult {
     pub errors: Vec<ConversionError>,
     /// Protected items that were left untouched (not renamed, not descended into).
     pub skipped: Vec<PathBuf>,
+    /// Folders whose contents are not downloaded (iCloud); left unread so they stay
+    /// that way.
+    pub not_downloaded: Vec<PathBuf>,
 }
 
 /// Get the actual file name as stored on disk.
@@ -405,9 +409,13 @@ pub fn normalize_single_file(
     target_path: &Path,
     target: NormalizationTarget,
 ) -> Result<Option<ConversionResult>, NormalizerError> {
-    // `dir/..` or `.` name no item of their own: work on the folder they lead to.
+    // `dir/..`, `.` and `link/` or `link/.` name no item of their own: work on the
+    // folder they lead to (not on a symlink's own name).
+    let bytes = target_path.as_os_str().as_bytes();
+    let folder_form =
+        bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." || bytes == b"..";
     let resolved;
-    let target_path = if target_path.file_name().is_none() {
+    let target_path = if target_path.file_name().is_none() || folder_form {
         resolved = fs::canonicalize(target_path)
             .map_err(|e| NormalizerError::OpenError(target_path.display().to_string(), e))?;
         resolved.as_path()
@@ -446,113 +454,150 @@ pub fn normalize_single_file(
 
 /// Outcome of processing a single directory entry.
 enum EntryOutcome {
-    /// Rename result (or nothing to do), plus a subdirectory to recurse into.
+    /// Rename result (or nothing to do), plus a subfolder (path, inode) to walk.
     Processed(
         Result<Option<ConversionResult>, ConversionError>,
-        Option<PathBuf>,
+        Option<(PathBuf, u64)>,
     ),
     /// Skipped because a protect pattern matched (not renamed, not descended).
     Protected(PathBuf),
 }
 
-/// Process a single directory entry: rename if needed, return subdirectory path for recursion.
-fn process_entry(
-    entry: &fs::DirEntry,
+/// What a directory walk is asked to do.
+struct Walk<'a> {
     target: NormalizationTarget,
-    target_folder: &Path,
+    /// Canonical folder the conversion was started on.
+    root: &'a Path,
+    /// Device of `root`: other volumes mounted inside are not entered.
+    device: u64,
     recursive: bool,
-    protect: &ProtectRules,
-) -> EntryOutcome {
-    let path = entry.path();
+    protect: &'a ProtectRules,
+    dry_run: bool,
+}
 
-    let name = match path.file_name() {
-        Some(n) => n,
-        None => return EntryOutcome::Processed(Ok(None), None),
-    };
+/// Process one item: rename it if needed and return a subfolder to walk.
+fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
+    let path = dir.join(&item.name);
 
-    if name == "." || name == ".." {
-        return EntryOutcome::Processed(Ok(None), None);
-    }
-
-    if protect.check(target_folder, &path).is_some() {
+    if walk.protect.check(walk.root, &path).is_some() {
         return EntryOutcome::Protected(path);
     }
 
-    let original_name = name.to_string_lossy();
+    // A name that is not valid UTF-8 is never renamed (it has no normalization form).
+    let original_name = item.name.to_str();
 
-    let (result, new_path) = if target.needs_conversion(&original_name) {
-        let new_name = target.convert(&original_name);
-        match rename_checked(&path, &new_name) {
-            RenameOutcome::Renamed(renamed_path) => (
-                Ok(Some(ConversionResult {
-                    from: path.clone(),
-                    to: renamed_path.clone(),
-                })),
-                renamed_path,
-            ),
-            RenameOutcome::Gone => return EntryOutcome::Processed(Ok(None), None),
-            RenameOutcome::Skipped(reason) => (
-                Err(ConversionError {
-                    path: path.clone(),
-                    error: reason.to_string(),
-                }),
-                path,
-            ),
-            RenameOutcome::Failed(e) => (
-                Err(ConversionError {
-                    path: path.clone(),
-                    error: e.to_string(),
-                }),
-                path,
-            ),
+    let (result, new_path) = match original_name {
+        Some(name) if walk.target.needs_conversion(name) => {
+            let new_name = walk.target.convert(name);
+            if walk.dry_run {
+                (
+                    Ok(Some(ConversionResult {
+                        from: path.clone(),
+                        to: path.with_file_name(&new_name),
+                    })),
+                    path,
+                )
+            } else {
+                match rename_checked(&path, &new_name) {
+                    RenameOutcome::Renamed(renamed_path) => (
+                        Ok(Some(ConversionResult {
+                            from: path.clone(),
+                            to: renamed_path.clone(),
+                        })),
+                        renamed_path,
+                    ),
+                    RenameOutcome::Gone => return EntryOutcome::Processed(Ok(None), None),
+                    RenameOutcome::Skipped(reason) => (
+                        Err(ConversionError {
+                            path: path.clone(),
+                            error: reason.to_string(),
+                        }),
+                        path,
+                    ),
+                    RenameOutcome::Failed(e) => (
+                        Err(ConversionError {
+                            path: path.clone(),
+                            error: e.to_string(),
+                        }),
+                        path,
+                    ),
+                }
+            }
         }
-    } else {
-        (Ok(None), path)
+        _ => (Ok(None), path),
     };
 
-    // Check if we should recurse into this directory
-    if !(recursive && new_path.is_dir()) {
+    // Walk real folders on the same volume (symlinks are not folders here).
+    if !(walk.recursive && item.is_dir) {
         return EntryOutcome::Processed(result, None);
     }
-    let metadata = match fs::symlink_metadata(&new_path) {
-        Ok(m) => m,
-        Err(_) => return EntryOutcome::Processed(result, None),
-    };
-    if metadata.file_type().is_symlink() || !is_same_filesystem(target_folder, &new_path) {
-        return EntryOutcome::Processed(result, None);
+    match fs::symlink_metadata(&new_path) {
+        Ok(m) if m.file_type().is_dir() && m.dev() == walk.device => {
+            EntryOutcome::Processed(result, Some((new_path, m.ino())))
+        }
+        _ => EntryOutcome::Processed(result, None),
     }
-    EntryOutcome::Processed(result, Some(new_path))
 }
 
 /// Normalize filenames in a directory to the target normalization form.
 ///
 /// If `recursive` is true, subdirectories are also processed.
-/// Symlinks and directories on different filesystems are skipped.
+/// Symlinks and directories on different filesystems are skipped. A folder is read
+/// only if it is still the one that was found (not replaced by a symlink or by
+/// another folder meanwhile), and folders whose contents are not downloaded are not
+/// read at all; they are reported in `not_downloaded`.
 /// Items matching `protect` (judged relative to `target_folder`) are neither renamed
 /// nor descended into; they are reported in `skipped`. Pass `ProtectRules::empty()`
 /// to disable protection.
+/// With `dry_run`, nothing is renamed and `converted` lists what would be.
 pub fn normalize_directory(
     target_folder: &Path,
     recursive: bool,
     target: NormalizationTarget,
     protect: &ProtectRules,
+    dry_run: bool,
 ) -> Result<DirectoryResult, NormalizerError> {
     let mut converted = Vec::new();
     let mut errors = Vec::new();
     let mut skipped = Vec::new();
+    let mut not_downloaded = Vec::new();
 
     // Walk from the canonical path so that path patterns (stored canonically) match
     // even for relative or symlinked targets.
-    let root = fs::canonicalize(target_folder)
-        .map_err(|e| NormalizerError::ReadDirError(target_folder.display().to_string(), e))?;
-    let target_folder = root.as_path();
+    let read_error = |e| NormalizerError::ReadDirError(target_folder.display().to_string(), e);
+    let root =
+        crate::utils::prefer_firmlink_path(fs::canonicalize(target_folder).map_err(read_error)?);
+    let root_meta = fs::symlink_metadata(&root).map_err(read_error)?;
+    let walk = Walk {
+        target,
+        root: &root,
+        device: root_meta.dev(),
+        recursive,
+        protect,
+        dry_run,
+    };
 
     let mut queue = VecDeque::new();
-    queue.push_back(target_folder.to_path_buf());
+    queue.push_back((root.clone(), root_meta.ino()));
 
-    while let Some(current_dir) = queue.pop_front() {
-        let entries: Vec<_> = match fs::read_dir(&current_dir) {
-            Ok(entries) => entries.filter_map(|entry| entry.ok()).collect(),
+    while let Some((current_dir, ino)) = queue.pop_front() {
+        #[cfg(test)]
+        tests::before_read(&current_dir);
+        let items = match read_dir_checked(&current_dir, walk.device, ino) {
+            Ok(DirRead::Items(items)) => items,
+            Ok(DirRead::Dataless) => {
+                not_downloaded.push(current_dir);
+                continue;
+            }
+            // Moved, removed or replaced since it was found: not ours to read.
+            Ok(DirRead::Changed) => {
+                if current_dir == root {
+                    return Err(read_error(std::io::Error::from(
+                        std::io::ErrorKind::NotFound,
+                    )));
+                }
+                continue;
+            }
             Err(e) => {
                 errors.push(ConversionError {
                     path: current_dir,
@@ -561,10 +606,9 @@ pub fn normalize_directory(
                 continue;
             }
         };
-
-        let results: Vec<_> = entries
+        let results: Vec<_> = items
             .par_iter()
-            .map(|entry| process_entry(entry, target, target_folder, recursive, protect))
+            .map(|item| process_entry(&current_dir, item, &walk))
             .collect();
 
         for outcome in results {
@@ -580,25 +624,20 @@ pub fn normalize_directory(
                 Ok(None) => {}
                 Err(e) => errors.push(e),
             }
-            if recursive && let Some(d) = subdir {
+            if let Some(d) = subdir {
                 queue.push_back(d);
             }
         }
     }
 
     skipped.sort();
+    not_downloaded.sort();
     Ok(DirectoryResult {
         converted,
         errors,
         skipped,
+        not_downloaded,
     })
-}
-
-/// Check if two paths are on the same filesystem.
-fn is_same_filesystem(original_path: &Path, new_path: &Path) -> bool {
-    let original_dev = fs::metadata(original_path).map(|m| m.dev()).unwrap_or(0);
-    let new_dev = fs::metadata(new_path).map(|m| m.dev()).unwrap_or(0);
-    original_dev == new_dev
 }
 
 #[cfg(test)]
@@ -606,6 +645,111 @@ mod tests {
     use super::*;
     use std::fs::File;
     use tempfile::TempDir;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+    thread_local! {
+        static BEFORE_READ: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by `normalize_directory` right before it reads a folder.
+    pub(super) fn before_read(dir: &Path) {
+        BEFORE_READ.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(dir);
+            }
+        });
+    }
+
+    fn set_before_read(hook: Option<Hook>) {
+        BEFORE_READ.with(|h| *h.borrow_mut() = hook);
+    }
+
+    fn nfd(s: &str) -> String {
+        s.nfd().collect()
+    }
+
+    /// A folder replaced by a symlink after it was found is not read.
+    #[test]
+    fn directory_walk_does_not_follow_swapped_folder() {
+        let (t, o) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = fs::canonicalize(t.path()).unwrap();
+        let outside = fs::canonicalize(o.path()).unwrap();
+        create_nfd_file(&outside, "밖.txt");
+        let a = root.join("a");
+        fs::create_dir(&a).unwrap();
+        create_nfd_file(&a, "안.txt");
+        let (a2, outside2) = (a.clone(), outside.clone());
+        set_before_read(Some(Box::new(move |dir| {
+            if dir == a2 {
+                fs::rename(&a2, a2.with_file_name("moved")).unwrap();
+                std::os::unix::fs::symlink(&outside2, &a2).unwrap();
+            }
+        })));
+        let result = normalize_directory(
+            &root,
+            true,
+            NormalizationTarget::NFC,
+            &ProtectRules::empty(),
+            false,
+        );
+        set_before_read(None);
+        assert!(result.unwrap().converted.is_empty());
+        assert_eq!(nfd_names_under(&outside), 1);
+    }
+
+    /// A dry run lists exactly what the conversion then renames.
+    #[test]
+    fn dry_run_lists_what_is_converted() {
+        let t = TempDir::new().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        build_protect_tree(&root);
+        let sub = root.join(nfd("폴더")).join(nfd("안쪽"));
+        fs::create_dir_all(&sub).unwrap();
+        create_nfd_file(&sub, "깊은.txt");
+        std::os::unix::fs::symlink(&sub, root.join(nfd("링크"))).unwrap();
+        let rules = protect_rules(&["*.app", ".*"]);
+        let run = |dry_run| {
+            let r = normalize_directory(&root, true, NormalizationTarget::NFC, &rules, dry_run)
+                .unwrap();
+            // A dry run does not rename parents, so compare in NFC.
+            let mut v: Vec<String> = r
+                .converted
+                .into_iter()
+                .map(|c| c.to.to_string_lossy().nfc().collect())
+                .collect();
+            v.sort();
+            (v, r.skipped)
+        };
+        let planned = run(true);
+        let before = nfd_names_under(&root);
+        let done = run(false);
+        assert!(nfd_names_under(&root) < before);
+        assert_eq!(planned, done);
+        assert_eq!(planned.0.len(), 6);
+    }
+
+    /// `link/` and `link/.` mean the folder the link points to, never a sibling
+    /// that happens to have the target's name.
+    #[test]
+    fn name_mode_trailing_slash_follows_the_link() {
+        let t = TempDir::new().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let target = root.join("a").join(nfd("폴더"));
+        fs::create_dir_all(&target).unwrap();
+        let sibling = root.join(nfd("폴더"));
+        fs::create_dir(&sibling).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for form in ["link/", "link/."] {
+            let r = normalize_single_file(&root.join(form), NormalizationTarget::NFC)
+                .unwrap()
+                .expect("renamed");
+            assert_eq!(r.to, root.join("a").join("폴더"));
+            // Back to NFD for the next form.
+            fs::rename(&r.to, &target).unwrap();
+            assert_eq!(nfd_names_under(&root), 2, "{form}");
+        }
+    }
 
     /// Create a file with NFD filename in the given directory.
     fn create_nfd_file(dir: &Path, name: &str) -> PathBuf {
@@ -776,6 +920,7 @@ mod tests {
             true,
             NormalizationTarget::NFC,
             &ProtectRules::empty(),
+            false,
         )
         .unwrap();
 
@@ -851,7 +996,8 @@ mod tests {
 
         let rules = protect_rules(&["*.app", ".*"]);
         let result =
-            normalize_directory(temp.path(), true, NormalizationTarget::NFC, &rules).unwrap();
+            normalize_directory(temp.path(), true, NormalizationTarget::NFC, &rules, false)
+                .unwrap();
 
         // 일반 folder and its file converted; protected items untouched.
         assert_eq!(result.converted.len(), 2);
@@ -871,6 +1017,7 @@ mod tests {
             true,
             NormalizationTarget::NFC,
             &ProtectRules::empty(),
+            false,
         )
         .unwrap();
         assert!(result.skipped.is_empty());
@@ -891,7 +1038,7 @@ mod tests {
         // Walk via a non-canonical path (`<tmp>/keep/..`) to mimic relative/symlinked targets.
         let indirect = temp.path().join("keep").join("..");
         let result =
-            normalize_directory(&indirect, true, NormalizationTarget::NFC, &rules).unwrap();
+            normalize_directory(&indirect, true, NormalizationTarget::NFC, &rules, false).unwrap();
         assert_eq!(result.skipped.len(), 1);
         assert_eq!(nfd_names_under(&keep), 1);
     }

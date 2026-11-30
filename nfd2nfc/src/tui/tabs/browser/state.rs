@@ -174,8 +174,9 @@ impl BrowserState {
         }
     }
 
-    /// Convert the selected item. Returns the number of protected items skipped.
-    pub fn convert_selected(&mut self) -> Result<usize, String> {
+    /// Convert the selected item. Returns the number of protected items skipped and
+    /// of folders left alone because their contents are not downloaded.
+    pub fn convert_selected(&mut self) -> Result<(usize, usize), String> {
         let entry = match self.dir_browser.selected_entry().cloned() {
             Some(e) => e,
             None => return Err("No item selected".to_string()),
@@ -191,16 +192,16 @@ impl BrowserState {
             path.clone()
         };
 
-        let mut skipped = 0;
+        let mut skipped = (0, 0);
         if self.mode == BrowserMode::NameOnly || !path.is_dir() {
             normalize_single_file(path, target).map_err(|e| e.to_string())?;
         } else {
             let recursive = self.mode == BrowserMode::Recursive;
             let empty = ProtectRules::empty();
             let rules = if self.protect { &self.rules } else { &empty };
-            let result =
-                normalize_directory(path, recursive, target, rules).map_err(|e| e.to_string())?;
-            skipped = result.skipped.len();
+            let result = normalize_directory(path, recursive, target, rules, false)
+                .map_err(|e| e.to_string())?;
+            skipped = (result.skipped.len(), result.not_downloaded.len());
         }
 
         // Refresh after conversion

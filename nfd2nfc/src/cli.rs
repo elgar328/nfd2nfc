@@ -1,7 +1,6 @@
-use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
 use serde_json::json;
@@ -1191,13 +1190,43 @@ fn cmd_convert(
     }
 }
 
-fn print_skipped(skipped: &[String]) {
-    if skipped.is_empty() {
-        return;
+fn print_skipped(skipped: &[String], not_downloaded: &[String]) {
+    if !skipped.is_empty() {
+        println!("Skipped {} protected items:", skipped.len());
+        for p in skipped {
+            println!("  {}", p);
+        }
     }
-    println!("Skipped {} protected items:", skipped.len());
-    for p in skipped {
-        println!("  {}", p);
+    if !not_downloaded.is_empty() {
+        println!(
+            "Skipped {} folders that are not downloaded:",
+            not_downloaded.len()
+        );
+        for p in not_downloaded {
+            println!("  {}", p);
+        }
+    }
+}
+
+fn display_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().map(|p| abbreviate_home_path(p)).collect()
+}
+
+fn json_errors(errors: &[normalizer::ConversionError]) -> Vec<serde_json::Value> {
+    errors
+        .iter()
+        .map(|e| {
+            json!({
+                "path": abbreviate_home_path(&e.path),
+                "error": e.error.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn print_errors(errors: &[normalizer::ConversionError]) {
+    for e in errors {
+        eprintln!("  Error: {} — {}", abbreviate_home_path(&e.path), e.error);
     }
 }
 
@@ -1208,46 +1237,33 @@ fn cmd_convert_dry_run(
     rules: &ProtectRules,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut would_convert = Vec::new();
-    let mut skipped = Vec::new();
-
-    match mode {
+    // Folder modes walk exactly as the conversion does, without renaming.
+    let (would_convert, errors, skipped, not_downloaded) = match mode {
         ConvertMode::Name => {
+            let mut would_convert = Vec::new();
             if let Ok(actual_name) = get_actual_file_name(path)
                 && target.needs_conversion(&actual_name)
             {
                 would_convert.push(abbreviate_home_path(path));
             }
+            (would_convert, Vec::new(), Vec::new(), Vec::new())
         }
         ConvertMode::TopLevel | ConvertMode::Recursive => {
             let recursive = matches!(mode, ConvertMode::Recursive);
-            let mut queue = VecDeque::new();
-            queue.push_back(path.to_path_buf());
-
-            while let Some(dir) = queue.pop_front() {
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    for entry in entries.filter_map(|e| e.ok()) {
-                        let entry_path = entry.path();
-
-                        if rules.check(path, &entry_path).is_some() {
-                            skipped.push(abbreviate_home_path(&entry_path));
-                            continue;
-                        }
-
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if target.needs_conversion(&name) {
-                            would_convert.push(abbreviate_home_path(&entry_path));
-                        }
-
-                        if recursive && entry_path.is_dir() && !entry_path.is_symlink() {
-                            queue.push_back(entry_path);
-                        }
-                    }
-                }
-            }
+            let result = normalizer::normalize_directory(path, recursive, target, rules, true)?;
+            let would_convert = result
+                .converted
+                .iter()
+                .map(|r| abbreviate_home_path(&r.from))
+                .collect();
+            (
+                would_convert,
+                result.errors,
+                display_paths(&result.skipped),
+                display_paths(&result.not_downloaded),
+            )
         }
-    }
-    skipped.sort();
+    };
 
     if json {
         println!(
@@ -1256,7 +1272,9 @@ fn cmd_convert_dry_run(
                 "target": target.to_string().to_lowercase(),
                 "would_convert": would_convert,
                 "count": would_convert.len(),
+                "errors": json_errors(&errors),
                 "skipped": skipped,
+                "not_downloaded": not_downloaded,
             })
         );
     } else {
@@ -1272,7 +1290,8 @@ fn cmd_convert_dry_run(
                 println!("  {}", p);
             }
         }
-        print_skipped(&skipped);
+        print_errors(&errors);
+        print_skipped(&skipped, &not_downloaded);
     }
 
     Ok(())
@@ -1299,6 +1318,7 @@ fn cmd_convert_execute(
                         "errors": [],
                         "count": converted.len(),
                         "skipped": [],
+                        "not_downloaded": [],
                     })
                 );
             } else if let Some(r) = &result {
@@ -1311,12 +1331,9 @@ fn cmd_convert_execute(
         }
         ConvertMode::TopLevel | ConvertMode::Recursive => {
             let recursive = matches!(mode, ConvertMode::Recursive);
-            let result = normalizer::normalize_directory(path, recursive, target, rules)?;
-            let skipped: Vec<String> = result
-                .skipped
-                .iter()
-                .map(|p| abbreviate_home_path(p))
-                .collect();
+            let result = normalizer::normalize_directory(path, recursive, target, rules, false)?;
+            let skipped = display_paths(&result.skipped);
+            let not_downloaded = display_paths(&result.not_downloaded);
 
             if json {
                 let converted: Vec<String> = result
@@ -1324,24 +1341,15 @@ fn cmd_convert_execute(
                     .iter()
                     .map(|r| abbreviate_home_path(&r.to))
                     .collect();
-                let errors: Vec<serde_json::Value> = result
-                    .errors
-                    .iter()
-                    .map(|e| {
-                        json!({
-                            "path": abbreviate_home_path(&e.path),
-                            "error": e.error.to_string(),
-                        })
-                    })
-                    .collect();
                 println!(
                     "{}",
                     json!({
                         "target": target.to_string().to_lowercase(),
                         "converted": converted,
-                        "errors": errors,
+                        "errors": json_errors(&result.errors),
                         "count": result.converted.len(),
                         "skipped": skipped,
+                        "not_downloaded": not_downloaded,
                     })
                 );
             } else {
@@ -1359,11 +1367,9 @@ fn cmd_convert_execute(
                         result.converted.len(),
                         result.errors.len()
                     );
-                    for e in &result.errors {
-                        eprintln!("  Error: {} — {}", abbreviate_home_path(&e.path), e.error);
-                    }
+                    print_errors(&result.errors);
                 }
-                print_skipped(&skipped);
+                print_skipped(&skipped, &not_downloaded);
             }
         }
     }

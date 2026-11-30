@@ -48,14 +48,23 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
                 }
             }
             match state.convert_selected() {
-                Ok(skipped) => Some(Action::ShowToast {
-                    message: if skipped > 0 {
-                        format!("Conversion completed ({} protected items skipped)", skipped)
-                    } else {
-                        "Conversion completed".to_string()
-                    },
-                    is_error: false,
-                }),
+                Ok((protected, not_downloaded)) => {
+                    let mut notes = Vec::new();
+                    if protected > 0 {
+                        notes.push(format!("{protected} protected items skipped"));
+                    }
+                    if not_downloaded > 0 {
+                        notes.push(format!("{not_downloaded} folders not downloaded skipped"));
+                    }
+                    Some(Action::ShowToast {
+                        message: if notes.is_empty() {
+                            "Conversion completed".to_string()
+                        } else {
+                            format!("Conversion completed ({})", notes.join(", "))
+                        },
+                        is_error: false,
+                    })
+                }
                 Err(e) => Some(Action::ShowToast {
                     message: format!("Conversion failed: {}", e),
                     is_error: true,
