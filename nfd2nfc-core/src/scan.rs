@@ -224,12 +224,15 @@ struct Frame {
     key: Option<Vec<String>>,
     /// Rules generation the frame was checked against.
     generation: u64,
+    /// Whether folders inside `dir` are walked too (false inside a top-level entry).
+    recursive: bool,
 }
 
 /// State of a walk, so it can stop and continue later.
 #[derive(Debug)]
 pub struct WalkState {
     dir: PathBuf,
+    /// The depth the job asked for. Each frame keeps the depth its rules allow.
     recursive: bool,
     device: u64,
     stack: Vec<Frame>,
@@ -260,7 +263,7 @@ struct Start {
 /// Check, under `rules`, whether the items inside `dir` may be converted.
 fn check_start(dir: &Path, rules: &ScanRules, want_recursive: bool) -> Option<Start> {
     let meta = fs::symlink_metadata(dir).ok()?;
-    if !meta.file_type().is_dir() {
+    if !meta.file_type().is_dir() || meta.st_flags() & SF_DATALESS != 0 {
         return None;
     }
     let entry = rules.governing(dir)?;
@@ -344,9 +347,10 @@ fn start_walk(
             root: Arc::new(start.root),
             key: start.key,
             generation,
+            recursive: start.recursive,
         }],
         dir,
-        recursive: start.recursive,
+        recursive,
         device: start.device,
         stats: ScanStats::default(),
         follow_ups: Vec::new(),
@@ -397,6 +401,8 @@ fn walk(
             None => continue,
         };
         state.stats.dirs += 1;
+        #[cfg(test)]
+        tests::after_read(&frame.dir);
 
         let root_key = frame.key.as_ref().map(|_| path_key(&frame.root));
         for c in candidates {
@@ -425,14 +431,11 @@ fn walk(
             if kept && !opts.dry_run {
                 crate::config::note_kept_folder(&path);
             }
-            if c.needs && !kept {
-                // Rules may have changed while this folder was read.
-                if cell.generation() != frame.generation {
-                    (generation, rules) = cell.snapshot();
-                    if !recheck(&mut frame, &state, &rules, generation) {
-                        break;
-                    }
-                }
+            // The checks above may use rules that were replaced while this folder
+            // was read, so the current rules have the final say before a rename.
+            // Folders pushed below carry the frame's generation and are checked
+            // again when they are taken from the stack.
+            if c.needs && !kept && allowed_now(&path, cell) {
                 match convert(&path, &c.name, opts, &mut state.stats) {
                     Converted::Renamed(new) => path = new,
                     Converted::Kept => {}
@@ -440,7 +443,7 @@ fn walk(
                 }
             }
 
-            if c.is_dir && !state.recursive {
+            if c.is_dir && !frame.recursive {
                 // Inside a top-level entry, an outer watch rule may apply again
                 // further down; that folder gets its own walk.
                 if rules
@@ -472,6 +475,7 @@ fn walk(
                     root: frame.root.clone(),
                     key: child_key,
                     generation: frame.generation,
+                    recursive: frame.recursive,
                 });
             }
         }
@@ -492,10 +496,17 @@ fn recheck(frame: &mut Frame, state: &WalkState, rules: &ScanRules, generation: 
             frame.root = Arc::new(start.root);
             frame.key = start.key;
             frame.generation = generation;
+            frame.recursive = start.recursive;
             true
         }
         _ => false,
     }
+}
+
+/// Whether the rules in effect right now allow renaming `path`.
+fn allowed_now(path: &Path, cell: &RulesCell) -> bool {
+    let (_, rules) = cell.snapshot();
+    crate::config::should_convert(path, &rules.entries, &rules.protect)
 }
 
 /// Read a folder and keep only folders and items whose names need conversion.
@@ -593,6 +604,138 @@ mod tests {
 
     fn nfd(s: &str) -> String {
         s.nfd().collect()
+    }
+
+    type Hook = Box<dyn FnOnce(&Path)>;
+    thread_local! {
+        static AFTER_READ: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by the walker right after it reads a folder; runs the hook set by
+    /// [`on_first_read`] once.
+    pub(super) fn after_read(dir: &Path) {
+        if let Some(hook) = AFTER_READ.with(|h| h.borrow_mut().take()) {
+            hook(dir);
+        }
+    }
+
+    fn on_first_read(hook: impl FnOnce(&Path) + 'static) {
+        AFTER_READ.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    struct YieldOnce(std::cell::Cell<bool>);
+    impl YieldOnce {
+        fn new() -> Self {
+            Self(std::cell::Cell::new(false))
+        }
+    }
+    impl WalkControl for YieldOnce {
+        fn should_yield(&self) -> bool {
+            !self.0.replace(true)
+        }
+    }
+
+    fn entries(list: &[(&Path, PathAction)]) -> Vec<ActiveEntry> {
+        list.iter()
+            .map(|(p, a)| ActiveEntry {
+                canonical: p.to_path_buf(),
+                action: *a,
+            })
+            .collect()
+    }
+
+    fn protect(patterns: &[&str]) -> ProtectRules {
+        let ps: Vec<ProtectPattern> = patterns.iter().map(|p| ProtectPattern::new(p)).collect();
+        ProtectRules::new(&ps)
+    }
+
+    #[test]
+    fn rules_swapped_while_reading_a_folder() {
+        let (_t, root) = temp_root();
+        touch(&root, &nfd("보호.prot"));
+        let keep = mkdir(&root.join("sub").join("keep"));
+        touch(&keep, &nfd("지킴.txt"));
+        let ex = mkdir(&root.join(nfd("제외")));
+        touch(&ex, &nfd("안.txt"));
+        touch(&root, &nfd("일반.txt"));
+        touch(&root.join("sub"), &nfd("하위.txt"));
+        let cell = Arc::new(rules(&[(&root, Watch)], &[]));
+
+        // New rules arrive right after the root folder is read.
+        let swap = cell.clone();
+        let (root2, keep2, ex2) = (root.clone(), keep.clone(), ex.clone());
+        on_first_read(move |_| {
+            let keep_pattern = keep2.display().to_string();
+            swap.replace(ScanRules::from_parts(
+                entries(&[(&root2, Watch), (&ex2, Exclude)]),
+                protect(&["*.prot", keep_pattern.as_str()]),
+            ));
+        });
+        run_all(ScanJob::Tree(root.clone()), &cell, ScanOptions::default());
+
+        // Left as NFD: the name pattern, the path pattern below the folder, and the
+        // new exclude with its own name. Everything else is converted.
+        let mut left = nfd_names(&root);
+        left.sort();
+        let mut expected = vec![
+            nfd("보호.prot"),
+            format!("sub/keep/{}", nfd("지킴.txt")),
+            nfd("제외"),
+            format!("{}/{}", nfd("제외"), nfd("안.txt")),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn watch_to_top_level_while_paused() {
+        let (_t, root) = temp_root();
+        touch(&mkdir(&root.join("a")), &nfd("깊은.txt"));
+        touch(&root, &nfd("위.txt"));
+        let cell = rules(&[(&root, Watch)], &[]);
+        let first = run(
+            ScanJob::Tree(root.clone()),
+            &cell,
+            ScanOptions::default(),
+            &YieldOnce::new(),
+        );
+        cell.replace(ScanRules::from_parts(
+            entries(&[(&root, WatchTopLevel)]),
+            ProtectRules::empty(),
+        ));
+        run(
+            ScanJob::Resume(first.resume.expect("walk yields")),
+            &cell,
+            ScanOptions::default(),
+            &NoControl,
+        );
+        // A top-level entry does not reach deeper.
+        assert_eq!(nfd_names(&root), vec![format!("a/{}", nfd("깊은.txt"))]);
+    }
+
+    #[test]
+    fn top_level_to_watch_while_paused() {
+        let (_t, root) = temp_root();
+        touch(&mkdir(&root.join("a")), &nfd("깊은.txt"));
+        let cell = rules(&[(&root, WatchTopLevel)], &[]);
+        let first = run(
+            ScanJob::Tree(root.clone()),
+            &cell,
+            ScanOptions::default(),
+            &YieldOnce::new(),
+        );
+        cell.replace(ScanRules::from_parts(
+            entries(&[(&root, Watch)]),
+            ProtectRules::empty(),
+        ));
+        run(
+            ScanJob::Resume(first.resume.expect("walk yields")),
+            &cell,
+            ScanOptions::default(),
+            &NoControl,
+        );
+        // The tree job goes deep again.
+        assert!(nfd_names(&root).is_empty());
     }
 
     /// Canonical temp root (`/var` is a symlink to `/private/var`).
@@ -791,14 +934,7 @@ mod tests {
             touch(&d, &nfd("한글.txt"));
         }
         let cell = rules(&[(&root, Watch)], &[]);
-
-        struct YieldOnce(std::cell::Cell<bool>);
-        impl WalkControl for YieldOnce {
-            fn should_yield(&self) -> bool {
-                !self.0.replace(true)
-            }
-        }
-        let ctl = YieldOnce(std::cell::Cell::new(false));
+        let ctl = YieldOnce::new();
         let first = run(
             ScanJob::Tree(root.clone()),
             &cell,
@@ -825,29 +961,16 @@ mod tests {
         let cell = rules(&[(&root, Watch)], &[]);
 
         // Excluding `later` while the walk is paused keeps it untouched.
-        struct YieldOnce(std::cell::Cell<bool>);
-        impl WalkControl for YieldOnce {
-            fn should_yield(&self) -> bool {
-                !self.0.replace(true)
-            }
-        }
         let first = run(
             ScanJob::Tree(root.clone()),
             &cell,
             ScanOptions::default(),
-            &YieldOnce(std::cell::Cell::new(false)),
+            &YieldOnce::new(),
         );
-        let excluded = vec![
-            ActiveEntry {
-                canonical: root.clone(),
-                action: Watch,
-            },
-            ActiveEntry {
-                canonical: later.clone(),
-                action: Exclude,
-            },
-        ];
-        cell.replace(ScanRules::from_parts(excluded, ProtectRules::empty()));
+        cell.replace(ScanRules::from_parts(
+            entries(&[(&root, Watch), (&later, Exclude)]),
+            ProtectRules::empty(),
+        ));
         run(
             ScanJob::Resume(first.resume.unwrap()),
             &cell,
