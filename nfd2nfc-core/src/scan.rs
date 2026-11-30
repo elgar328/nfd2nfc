@@ -297,17 +297,50 @@ fn check_start(dir: &Path, rules: &ScanRules, want_recursive: bool) -> Option<St
     })
 }
 
+/// `path` as stored on disk: its folder resolved through symlinks and its own name
+/// as the volume keeps it (the last component is not followed). Entries are
+/// compared byte by byte, while a job path may come from config text in another
+/// letter case or Unicode form. `None` if it does not exist.
+fn stored_path(path: &Path) -> Option<PathBuf> {
+    fs::symlink_metadata(path).ok()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = crate::utils::prefer_firmlink_path(fs::canonicalize(parent).ok()?);
+    match path.file_name() {
+        Some(_) => {
+            let name = crate::normalizer::get_actual_file_name(path).ok()?;
+            Some(parent.join(name))
+        }
+        // `/` or ending in `..`: the folder itself.
+        None => Some(crate::utils::prefer_firmlink_path(
+            fs::canonicalize(path).ok()?,
+        )),
+    }
+}
+
 /// Run one job. Renames go through `rename_checked`, so nothing is overwritten.
 pub fn run(job: ScanJob, cell: &RulesCell, opts: ScanOptions, ctl: &dyn WalkControl) -> RunResult {
     let (generation, rules) = cell.snapshot();
+    let job = match job {
+        ScanJob::Resume(state) => ScanJob::Resume(state),
+        other => {
+            let Some(path) = stored_path(other.dir()) else {
+                return RunResult::default();
+            };
+            match other {
+                ScanJob::Tree(_) => ScanJob::Tree(path),
+                ScanJob::Children(_) => ScanJob::Children(path),
+                _ => ScanJob::Name(path),
+            }
+        }
+    };
     match job {
         ScanJob::Name(path) => RunResult {
             stats: convert_name(&path, &rules, opts),
             ..Default::default()
         },
-        ScanJob::Tree(dir) | ScanJob::Children(dir) if fs::symlink_metadata(&dir).is_err() => {
-            RunResult::default()
-        }
         ScanJob::Tree(dir) => {
             let nested = nested_jobs(&dir, &rules);
             let mut result = start_walk(dir, true, generation, &rules, cell, opts, ctl);
@@ -682,6 +715,36 @@ mod tests {
             format!("sub/keep/{}", nfd("지킴.txt")),
             nfd("제외"),
             format!("{}/{}", nfd("제외"), nfd("안.txt")),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn job_paths_are_matched_in_their_stored_form() {
+        // Jobs may name a folder as typed in the config (other case, other Unicode
+        // form); entries hold the stored form.
+        let (_t, root) = temp_root();
+        let ex = mkdir(&root.join("ex"));
+        touch(&ex, &nfd("안.txt"));
+        let korean = mkdir(&root.join(nfd("제외")));
+        touch(&korean, &nfd("안.txt"));
+        let cell = rules(&[(&root, Watch), (&ex, Exclude), (&korean, Exclude)], &[]);
+        for job in [
+            ScanJob::Tree(root.join("EX")),
+            ScanJob::Tree(root.join("제외")),
+            ScanJob::Name(root.join("제외")),
+            ScanJob::Children(root.join("Ex")),
+        ] {
+            run_all(job, &cell, ScanOptions::default());
+        }
+        let mut left = nfd_names(&root);
+        left.sort();
+        let k = nfd("제외");
+        let mut expected = vec![
+            format!("ex/{}", nfd("안.txt")),
+            format!("{k}/{}", nfd("안.txt")),
+            k,
         ];
         expected.sort();
         assert_eq!(left, expected);
