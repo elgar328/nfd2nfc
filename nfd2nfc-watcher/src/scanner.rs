@@ -115,8 +115,8 @@ struct Inner {
     state: Mutex<State>,
     wake: [Condvar; 2],
     rules: Arc<RulesCell>,
-    /// Jobs waiting or running in the fast lane, read without the lock.
-    fast_busy: AtomicUsize,
+    /// Jobs waiting in the fast lane, read without the lock.
+    fast_waiting: AtomicUsize,
     /// A scan failed or hit errors during this run.
     dirty: AtomicBool,
     on_startup_done: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -156,7 +156,7 @@ impl ScanQueue {
                 state: Mutex::new(State::default()),
                 wake: [Condvar::new(), Condvar::new()],
                 rules,
-                fast_busy: AtomicUsize::new(0),
+                fast_waiting: AtomicUsize::new(0),
                 dirty: AtomicBool::new(false),
                 on_startup_done: Mutex::new(None),
             }),
@@ -236,8 +236,17 @@ impl ScanQueue {
         self.inner.dirty.load(Ordering::Acquire)
     }
 
-    /// Call `f` once when all startup jobs are done.
+    /// Call `f` once when the slow lane has nothing left to do. Register it after
+    /// requesting the startup jobs: they are done when the slow lane runs dry, however
+    /// they were merged with other jobs on the way.
     pub fn on_startup_done(&self, f: impl FnOnce() + Send + 'static) {
+        let state = self.lock();
+        let slow = &state.lanes[SLOW];
+        if slow.running.is_none() && slow.pending.is_empty() {
+            drop(state);
+            f();
+            return;
+        }
         *self
             .inner
             .on_startup_done
@@ -251,11 +260,9 @@ impl ScanQueue {
                 compact(state, lane, rules);
             }
         }
-        let fast = &state.lanes[FAST];
-        self.inner.fast_busy.store(
-            fast.pending.len() + usize::from(fast.running.is_some()),
-            Ordering::Release,
-        );
+        self.inner
+            .fast_waiting
+            .store(state.lanes[FAST].pending.len(), Ordering::Release);
         for w in &self.inner.wake {
             w.notify_one();
         }
@@ -361,7 +368,8 @@ impl ScanQueue {
             Err(_) => {
                 self.inner.dirty.store(true, Ordering::Release);
                 error!("Scan of {} failed unexpectedly", abbreviate_home_path(dir));
-                // Folders the slow lane skipped for this job must not be lost.
+                // The slow lane may have skipped folders while this job was waiting
+                // (they were claimed by it), so scan its whole watch folder again.
                 if lane == FAST
                     && let Some(root) = rules.governing(dir).map(|e| e.canonical.clone())
                 {
@@ -373,10 +381,9 @@ impl ScanQueue {
                 }
             }
         }
-        if kind == Kind::Startup {
+        if lane == SLOW {
             let slow = &state.lanes[SLOW];
-            startup_done =
-                slow.running.is_none() && !slow.pending.iter().any(|p| p.kind == Kind::Startup);
+            startup_done = slow.running.is_none() && slow.pending.is_empty();
         }
         self.after_change(&mut state, &rules);
         drop(state);
@@ -393,9 +400,10 @@ impl ScanQueue {
         }
     }
 
-    /// Whether a fast-lane job (waiting or running) covers `dir`.
+    /// Whether a waiting fast-lane job covers `dir`. A running one does not count: it
+    /// may already be past `dir`, or have skipped it under older rules.
     fn claimed_by_fast_lane(&self, dir: &Path) -> bool {
-        if self.inner.fast_busy.load(Ordering::Acquire) == 0 {
+        if self.inner.fast_waiting.load(Ordering::Acquire) == 0 {
             return false;
         }
         let (_, rules) = self.inner.rules.snapshot();
@@ -406,7 +414,6 @@ impl ScanQueue {
             .iter()
             .filter(|p| p.job.is_tree())
             .map(|p| p.job.dir())
-            .chain(fast.running.iter().map(|(d, _)| d.as_path()))
             .collect();
         dir.ancestors()
             .any(|a| dirs.contains(a) && same_governing(&rules, a, dir))
@@ -715,6 +722,23 @@ mod tests {
         ScanQueue::new(Arc::new(RulesCell::new(r)))
     }
 
+    impl ScanQueue {
+        /// Take the most urgent waiting job in `lane` as if it were ready.
+        fn next_job_now(&self, lane: usize) -> Option<(ScanJob, Kind)> {
+            {
+                let mut state = self.lock();
+                let now = Instant::now();
+                for p in &mut state.lanes[lane].pending {
+                    p.ready_at = now;
+                }
+                if state.lanes[lane].pending.is_empty() {
+                    return None;
+                }
+            }
+            Some(self.next_job(lane))
+        }
+    }
+
     fn pending_dirs(q: &ScanQueue, lane: usize) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = q.lock().lanes[lane]
             .pending
@@ -767,6 +791,36 @@ mod tests {
         assert!(q.claimed_by_fast_lane(Path::new("/w/a/b")));
         assert!(!q.claimed_by_fast_lane(Path::new("/w/a/ex/w3")));
         assert!(!q.claimed_by_fast_lane(Path::new("/w/other")));
+
+        // Once it runs, it no longer claims anything.
+        let (job, kind) = q.next_job_now(FAST).expect("ready");
+        assert_eq!((job.dir(), kind), (Path::new("/w/a"), Kind::Arrival));
+        assert!(!q.claimed_by_fast_lane(Path::new("/w/a/b")));
+    }
+
+    #[test]
+    fn startup_done_after_absorbed_startup_job() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request(tree("/w"), Kind::Startup);
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        q.on_startup_done(move || d.store(true, Ordering::Release));
+        // A config change absorbs the waiting startup job.
+        q.request(tree("/w"), Kind::Config);
+        let (job, kind) = q.next_job_now(SLOW).expect("ready");
+        assert_eq!(kind, Kind::Config);
+        let dir = job.dir().to_path_buf();
+        q.finish(SLOW, kind, &dir, Ok(scan::RunResult::default()));
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn startup_done_runs_at_once_when_nothing_waits() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        q.on_startup_done(move || d.store(true, Ordering::Release));
+        assert!(done.load(Ordering::Acquire));
     }
 
     #[test]

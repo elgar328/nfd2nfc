@@ -505,10 +505,10 @@ fn start_full_scan(active: &mut Active, queue: &ScanQueue) {
     if jobs.is_empty() || !begin_startup_scan() {
         return;
     }
-    queue.on_startup_done(end_startup_scan);
     for job in jobs {
         queue.request(job, Kind::Startup);
     }
+    queue.on_startup_done(end_startup_scan);
     active.coverage_ok = true;
     active.last_full_scan = resume::unix_now();
 }
