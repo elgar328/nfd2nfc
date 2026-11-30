@@ -201,7 +201,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some((note, _)) = &migration_note {
                 eprintln!("{}", note);
             }
-            cli::run(cmd)?;
+            if let Err(e) = cli::run(cmd) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
             Ok(())
         }
     }

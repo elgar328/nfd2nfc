@@ -731,7 +731,15 @@ pub fn migrate_config() -> Result<Option<Migration>, ConfigError> {
 pub fn migrate_config_at(path: &Path) -> Result<Option<Migration>, ConfigError> {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Not text: it does not parse either (see below).
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err(e.into()),
     };
     let Ok((file, from)) = versions::parse(&content) else {
