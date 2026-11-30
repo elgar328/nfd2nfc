@@ -11,7 +11,7 @@ use nfd2nfc_core::utils::{CONFIG_HASH_INVALID, CONFIG_HASH_NONE, HeartbeatInfo, 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
@@ -90,9 +90,18 @@ pub(crate) fn config_stamp() -> ConfigStamp {
 /// never mistakes the stopping process for the new one.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
-/// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval and
-/// notify `config_changed` when the config file looks different from `stamp` (taken
-/// before the applied config was read, so no change in between is missed).
+/// Debounce ticks of the event loop so far. The heartbeat stops while it does not
+/// move, so a stuck event loop shows as a stopped watcher (and starting it again
+/// replaces the process).
+static LOOP_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// How long the event loop may go without a tick before the heartbeat stops.
+const LOOP_STALL: Duration = Duration::from_secs(10);
+
+/// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval while
+/// the event loop runs, and notify `config_changed` when the config file looks
+/// different from `stamp` (taken before the applied config was read, so no change
+/// in between is missed).
 fn spawn_heartbeat_task(
     heartbeat: Arc<Mutex<String>>,
     config_changed: Arc<Notify>,
@@ -101,9 +110,26 @@ fn spawn_heartbeat_task(
     let heartbeat_dir = HEARTBEAT_PATH.parent().map(Path::to_path_buf);
     spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+        let mut last_ticks = LOOP_TICKS.load(Ordering::Relaxed);
+        let mut last_move = Instant::now();
+        let mut stalled = false;
         loop {
             interval.tick().await;
-            {
+            let ticks = LOOP_TICKS.load(Ordering::Relaxed);
+            if ticks != last_ticks {
+                last_ticks = ticks;
+                last_move = Instant::now();
+                if std::mem::take(&mut stalled) {
+                    info!("The event loop is running again.");
+                }
+            } else if !stalled && last_move.elapsed() > LOOP_STALL {
+                stalled = true;
+                warn!(
+                    "The event loop has not run for {}s. The heartbeat stops until it does.",
+                    LOOP_STALL.as_secs()
+                );
+            }
+            if !stalled {
                 // Checked and written under the lock that stopping takes to remove the
                 // file, so a write never lands after the removal.
                 let text = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
@@ -1037,6 +1063,7 @@ pub async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 spawn_rescans(merge_batch(&mut pending, batch), &handling);
             }
             _ = debounce_timer.tick() => {
+                LOOP_TICKS.fetch_add(1, Ordering::Relaxed);
                 let (_, rules) = queue.rules().snapshot();
                 if sink.overflow.swap(false, Ordering::AcqRel) {
                     warn!("Too many file system events at once. Rescanning watch paths.");
