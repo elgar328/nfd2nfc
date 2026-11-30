@@ -1,5 +1,6 @@
 pub mod config;
 pub mod constants;
+pub(crate) mod dirread;
 pub mod logger;
 pub mod normalizer;
 pub mod protect;

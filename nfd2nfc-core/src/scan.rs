@@ -13,6 +13,7 @@
 //! changing a directory while iterating it is unspecified.
 
 use crate::config::{ActiveEntry, Config, PathAction, contains_entry, entry_for_children};
+use crate::dirread::{DirRead, SF_DATALESS, read_dir_checked};
 use crate::normalizer::{NormalizationTarget, RenameOutcome, rename_checked};
 use crate::protect::{ProtectRules, norm_name, path_key};
 use crate::utils::abbreviate_home_path;
@@ -26,9 +27,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_normalization::is_nfc;
-
-/// `st_flags` bit of a dataless file or folder (contents not downloaded yet).
-const SF_DATALESS: u32 = 0x4000_0000;
 
 /// Rules a scan works with, built from one config.
 #[derive(Debug)]
@@ -218,6 +216,8 @@ impl ScanStats {
 #[derive(Debug)]
 struct Frame {
     dir: PathBuf,
+    /// Inode of `dir` when it was checked; it is read only if it is still that folder.
+    ino: u64,
     /// Directory of the entry whose rule applies inside `dir`.
     root: Arc<PathBuf>,
     /// Normalized key of `dir`, kept only while a path pattern may match below it.
@@ -257,6 +257,7 @@ struct Start {
     root: PathBuf,
     recursive: bool,
     device: u64,
+    ino: u64,
     key: Option<Vec<String>>,
 }
 
@@ -293,6 +294,7 @@ fn check_start(dir: &Path, rules: &ScanRules, want_recursive: bool) -> Option<St
         root: entry.canonical.clone(),
         recursive,
         device: meta.dev(),
+        ino: meta.ino(),
         key,
     })
 }
@@ -303,13 +305,13 @@ fn check_start(dir: &Path, rules: &ScanRules, want_recursive: bool) -> Option<St
 /// letter case or Unicode form. `None` if it does not exist.
 fn stored_path(path: &Path) -> Option<PathBuf> {
     fs::symlink_metadata(path).ok()?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let parent = crate::utils::prefer_firmlink_path(fs::canonicalize(parent).ok()?);
     match path.file_name() {
         Some(_) => {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let parent = crate::utils::prefer_firmlink_path(fs::canonicalize(parent).ok()?);
             let name = crate::normalizer::get_actual_file_name(path).ok()?;
             Some(parent.join(name))
         }
@@ -377,6 +379,7 @@ fn start_walk(
     let state = WalkState {
         stack: vec![Frame {
             dir: dir.clone(),
+            ino: start.ino,
             root: Arc::new(start.root),
             key: start.key,
             generation,
@@ -429,7 +432,7 @@ fn walk(
             continue;
         }
 
-        let candidates = match read_candidates(&frame.dir, &mut state.stats) {
+        let candidates = match read_candidates(&frame, state.device, &mut state.stats) {
             Some(c) => c,
             None => continue,
         };
@@ -488,13 +491,13 @@ fn walk(
                 continue;
             }
             if c.is_dir {
-                match fs::symlink_metadata(&path) {
+                let ino = match fs::symlink_metadata(&path) {
                     Ok(meta) if meta.dev() != state.device => continue,
                     Ok(meta) if meta.st_flags() & SF_DATALESS != 0 => {
                         state.stats.skipped_dataless += 1;
                         continue;
                     }
-                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(meta) if meta.file_type().is_dir() => meta.ino(),
                     Ok(_) => continue,
                     Err(e) => {
                         if e.kind() != std::io::ErrorKind::NotFound {
@@ -502,9 +505,10 @@ fn walk(
                         }
                         continue;
                     }
-                }
+                };
                 state.stack.push(Frame {
                     dir: path,
+                    ino,
                     root: frame.root.clone(),
                     key: child_key,
                     generation: frame.generation,
@@ -522,10 +526,12 @@ fn walk(
     }
 }
 
-/// Re-check a frame against new rules. Returns false when the folder is now off limits.
+/// Re-check a frame against new rules. Returns false when the folder is now off
+/// limits or is not the folder that was found (it is not adopted: the path may now
+/// lead somewhere else).
 fn recheck(frame: &mut Frame, state: &WalkState, rules: &ScanRules, generation: u64) -> bool {
     match check_start(&frame.dir, rules, state.recursive) {
-        Some(start) if start.device == state.device => {
+        Some(start) if start.device == state.device && start.ino == frame.ino => {
             frame.root = Arc::new(start.root);
             frame.key = start.key;
             frame.generation = generation;
@@ -543,38 +549,31 @@ fn allowed_now(path: &Path, cell: &RulesCell) -> bool {
 }
 
 /// Read a folder and keep only folders and items whose names need conversion.
-fn read_candidates(dir: &Path, stats: &mut ScanStats) -> Option<Vec<Candidate>> {
-    let read = match fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+/// The folder is read only if it is still the one the frame was checked against.
+fn read_candidates(frame: &Frame, device: u64, stats: &mut ScanStats) -> Option<Vec<Candidate>> {
+    let items = match read_dir_checked(&frame.dir, device, frame.ino) {
+        Ok(DirRead::Items(items)) => items,
+        Ok(DirRead::Changed) => return None,
+        Ok(DirRead::Dataless) => {
+            stats.skipped_dataless += 1;
+            return None;
+        }
         Err(e) => {
-            stats.error(dir, &e);
+            stats.error(&frame.dir, &e);
             return None;
         }
     };
     let mut out = Vec::new();
-    for entry in read {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    stats.error(dir, &e);
-                }
-                continue;
-            }
-        };
+    for item in items {
         stats.entries += 1;
-        let os_name = entry.file_name();
-        let Some(name) = os_name.to_str() else {
+        let Some(name) = item.name.to_str() else {
             continue;
         };
         let needs = !name.is_ascii() && !is_nfc(name);
-        // From readdir (d_type): no extra system call. Symlinks are not folders here.
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir || needs {
+        if item.is_dir || needs {
             out.push(Candidate {
                 name: name.to_string(),
-                is_dir,
+                is_dir: item.is_dir,
                 needs,
             });
         }
@@ -859,6 +858,100 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Yields on the `n`-th check, i.e. right before the `n`-th folder is read.
+    struct YieldAt(std::cell::Cell<u32>, u32);
+    impl WalkControl for YieldAt {
+        fn should_yield(&self) -> bool {
+            let calls = self.0.get() + 1;
+            self.0.set(calls);
+            calls == self.1
+        }
+    }
+
+    /// Walk `root`, pause right before the `n`-th folder is read, run `between`,
+    /// then finish the walk.
+    fn walk_paused_at(root: &Path, cell: &RulesCell, n: u32, between: impl FnOnce()) {
+        let first = run(
+            ScanJob::Tree(root.to_path_buf()),
+            cell,
+            ScanOptions::default(),
+            &YieldAt(std::cell::Cell::new(0), n),
+        );
+        between();
+        run(
+            ScanJob::Resume(first.resume.expect("walk yields")),
+            cell,
+            ScanOptions::default(),
+            &NoControl,
+        );
+    }
+
+    #[test]
+    fn paused_walk_reads_pushed_folders() {
+        let (_t, root) = temp_root();
+        touch(&mkdir(&root.join("a").join("b")), &nfd("안.txt"));
+        let cell = rules(&[(&root, Watch)], &[]);
+        walk_paused_at(&root, &cell, 3, || {});
+        assert!(nfd_names(&root).is_empty());
+    }
+
+    #[test]
+    fn folder_replaced_by_symlink_while_paused_is_not_read() {
+        let (_t, root) = temp_root();
+        let (_o, outside) = temp_root();
+        touch(&outside, &nfd("밖.txt"));
+        mkdir(&root.join("a"));
+        let cell = rules(&[(&root, Watch)], &[]);
+        walk_paused_at(&root, &cell, 2, || {
+            fs::remove_dir(root.join("a")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        });
+        assert_eq!(nfd_names(&outside), vec![nfd("밖.txt")]);
+    }
+
+    #[test]
+    fn folder_moved_out_and_linked_back_while_paused_is_not_read() {
+        let (_t, root) = temp_root();
+        let (_o, outside) = temp_root();
+        touch(&mkdir(&root.join("a")), &nfd("밖.txt"));
+        let cell = rules(&[(&root, Watch)], &[]);
+        // Same folder (same inode) at the end of the link, but it is no longer
+        // inside the watched folder.
+        walk_paused_at(&root, &cell, 2, || {
+            fs::rename(root.join("a"), outside.join("a")).unwrap();
+            std::os::unix::fs::symlink(outside.join("a"), root.join("a")).unwrap();
+        });
+        assert_eq!(nfd_names(&outside), vec![format!("a/{}", nfd("밖.txt"))]);
+    }
+
+    #[test]
+    fn parent_moved_out_and_linked_back_while_paused_is_not_read() {
+        let (_t, root) = temp_root();
+        let (_o, outside) = temp_root();
+        touch(&mkdir(&root.join("a").join("b")), &nfd("밖.txt"));
+        let cell = rules(&[(&root, Watch)], &[]);
+        // Paused after `a` is read, before `a/b`: `a` becomes a symlink.
+        walk_paused_at(&root, &cell, 3, || {
+            fs::rename(root.join("a"), outside.join("a")).unwrap();
+            std::os::unix::fs::symlink(outside.join("a"), root.join("a")).unwrap();
+        });
+        assert_eq!(nfd_names(&outside), vec![format!("a/b/{}", nfd("밖.txt"))]);
+    }
+
+    #[test]
+    fn protected_folder_swapped_in_while_paused_is_not_read() {
+        let (_t, root) = temp_root();
+        let keep = mkdir(&root.join("Keep.app"));
+        touch(&keep, &nfd("앱.txt"));
+        mkdir(&root.join("a"));
+        let cell = rules(&[(&root, Watch)], &["*.app"]);
+        walk_paused_at(&root, &cell, 2, || {
+            fs::remove_dir(root.join("a")).unwrap();
+            std::os::unix::fs::symlink(&keep, root.join("a")).unwrap();
+        });
+        assert_eq!(nfd_names(&keep), vec![nfd("앱.txt")]);
     }
 
     #[test]
