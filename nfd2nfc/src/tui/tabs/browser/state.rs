@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use nfd2nfc_core::config::load_config;
-use nfd2nfc_core::normalizer::{NormalizationTarget, normalize_directory, normalize_single_file};
+use nfd2nfc_core::normalizer::{
+    ConversionError, NormalizationTarget, normalize_directory, normalize_single_file,
+};
 use nfd2nfc_core::protect::ProtectRules;
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
@@ -174,49 +176,49 @@ impl BrowserState {
         }
     }
 
-    /// Convert the selected item. Returns the number of protected items skipped and
-    /// of folders left alone because their contents are not downloaded.
-    pub fn convert_selected(&mut self) -> Result<(usize, usize), String> {
+    /// Convert the selected item with `action`. The list is read again afterwards
+    /// (the selection follows the item by its NFC name).
+    pub fn convert_selected(&mut self, action: BrowserAction) -> Result<ConvertSummary, String> {
         let entry = match self.dir_browser.selected_entry().cloned() {
             Some(e) => e,
             None => return Err("No item selected".to_string()),
         };
 
-        let target = self.action.to_target();
+        let target = action.to_target();
         let path = &entry.path;
 
-        // Calculate the expected new path after conversion
-        let new_path = if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            path.with_file_name(target.convert(name))
-        } else {
-            path.clone()
-        };
-
-        let mut skipped = (0, 0);
-        if self.mode == BrowserMode::NameOnly || !path.is_dir() {
-            normalize_single_file(path, target).map_err(|e| e.to_string())?;
+        let summary = if self.mode == BrowserMode::NameOnly || !path.is_dir() {
+            let result = normalize_single_file(path, target).map_err(|e| e.to_string())?;
+            ConvertSummary {
+                converted: usize::from(result.is_some()),
+                ..ConvertSummary::default()
+            }
         } else {
             let recursive = self.mode == BrowserMode::Recursive;
             let empty = ProtectRules::empty();
             let rules = if self.protect { &self.rules } else { &empty };
             let result = normalize_directory(path, recursive, target, rules, false)
                 .map_err(|e| e.to_string())?;
-            skipped = (result.skipped.len(), result.not_downloaded.len());
-        }
+            ConvertSummary {
+                converted: result.converted.len(),
+                errors: result.errors,
+                protected: result.skipped.len(),
+                not_downloaded: result.not_downloaded.len(),
+            }
+        };
 
-        // Refresh after conversion
         self.dir_browser.refresh();
-
-        // Try to select the converted path
-        if let Some(idx) = self
-            .dir_browser
-            .entries
-            .iter()
-            .position(|e| e.path == new_path)
-        {
-            self.dir_browser.list_state.select(Some(idx));
-        }
-
-        Ok(skipped)
+        Ok(summary)
     }
+}
+
+/// What a Browser conversion did.
+#[derive(Debug, Default)]
+pub struct ConvertSummary {
+    pub converted: usize,
+    pub errors: Vec<ConversionError>,
+    /// Items skipped by protect patterns.
+    pub protected: usize,
+    /// Folders left alone because their contents are not downloaded.
+    pub not_downloaded: usize,
 }

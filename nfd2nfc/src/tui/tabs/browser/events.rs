@@ -3,7 +3,8 @@ use crossterm::event::KeyCode;
 use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::dir_browser::{SelectionKind, UnicodeForm};
 use crate::tui::tabs::browser::render::browser_list_y_range;
-use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState};
+use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState, ConvertSummary};
+use nfd2nfc_core::utils::abbreviate_home_path;
 
 pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState) -> Option<Action> {
     match key {
@@ -29,42 +30,20 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
                 return None;
             }
 
-            // Auto-determine action for files or directories in NameOnly mode
-            if let Some(entry) = state.dir_browser.selected_entry() {
-                let needs_auto_action = !entry.is_dir || state.mode == BrowserMode::NameOnly;
-
-                if needs_auto_action {
-                    match entry.form {
-                        UnicodeForm::NFD => {
-                            state.action = BrowserAction::Convert;
-                        }
-                        UnicodeForm::NFC => {
-                            state.action = BrowserAction::Reverse;
-                        }
-                        UnicodeForm::ASCII | UnicodeForm::Mixed => {
-                            return None;
-                        }
-                    }
-                }
+            // Files, and folders in NameOnly mode, take the action from their name's
+            // form (as shown); the folder action setting is left as it is.
+            let mut action = state.action;
+            if let Some(entry) = state.dir_browser.selected_entry()
+                && (!entry.is_dir || state.mode == BrowserMode::NameOnly)
+            {
+                action = match entry.form {
+                    UnicodeForm::NFD => BrowserAction::Convert,
+                    UnicodeForm::NFC => BrowserAction::Reverse,
+                    UnicodeForm::ASCII | UnicodeForm::Mixed => return None,
+                };
             }
-            match state.convert_selected() {
-                Ok((protected, not_downloaded)) => {
-                    let mut notes = Vec::new();
-                    if protected > 0 {
-                        notes.push(format!("{protected} protected items skipped"));
-                    }
-                    if not_downloaded > 0 {
-                        notes.push(format!("{not_downloaded} folders not downloaded skipped"));
-                    }
-                    Some(Action::ShowToast {
-                        message: if notes.is_empty() {
-                            "Conversion completed".to_string()
-                        } else {
-                            format!("Conversion completed ({})", notes.join(", "))
-                        },
-                        is_error: false,
-                    })
-                }
+            match state.convert_selected(action) {
+                Ok(summary) => Some(summary_toast(state, &summary)),
                 Err(e) => Some(Action::ShowToast {
                     message: format!("Conversion failed: {}", e),
                     is_error: true,
@@ -102,6 +81,50 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
             None
         }
         _ => None,
+    }
+}
+
+/// The toast after a conversion: counts, the first error, and what was skipped.
+fn summary_toast(state: &BrowserState, summary: &ConvertSummary) -> Action {
+    let mut notes = Vec::new();
+    if summary.protected > 0 {
+        notes.push(format!("{} protected items skipped", summary.protected));
+    }
+    if summary.not_downloaded > 0 {
+        notes.push(format!(
+            "{} folders not downloaded skipped",
+            summary.not_downloaded
+        ));
+    }
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
+    if let Some(first) = summary.errors.first() {
+        let path = first
+            .path
+            .strip_prefix(&state.dir_browser.current_dir)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| abbreviate_home_path(&first.path));
+        return Action::ShowToast {
+            message: format!(
+                "Converted {}, {} failed{notes}: {path} — {}",
+                summary.converted,
+                summary.errors.len(),
+                first.error
+            ),
+            is_error: true,
+        };
+    }
+    let message = if summary.converted == 0 {
+        format!("Nothing to convert{notes}")
+    } else {
+        format!("Converted {}{notes}", summary.converted)
+    };
+    Action::ShowToast {
+        message,
+        is_error: false,
     }
 }
 
