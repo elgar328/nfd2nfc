@@ -1,0 +1,466 @@
+//! CLI tests: run the built `nfd2nfc` binary against a temporary home folder and
+//! check the JSON it prints, which scripts and agents rely on.
+//!
+//! Only `config` and `convert` are run. Without a command the binary starts the TUI,
+//! which registers the real launchd service; `status`, `watcher` and `log` talk to
+//! launchd, the network or the system log.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+use tempfile::TempDir;
+use unicode_normalization::UnicodeNormalization;
+
+/// A temporary home folder. Its canonical path is used, so paths print as `~/...`.
+struct Home {
+    _dir: TempDir,
+    path: PathBuf,
+}
+
+impl Home {
+    fn new() -> Home {
+        let dir = TempDir::new().unwrap();
+        let path = fs::canonicalize(dir.path()).unwrap();
+        Home { _dir: dir, path }
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.path.join(rel)
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.join(".config/nfd2nfc")
+    }
+
+    fn config_file(&self) -> PathBuf {
+        self.config_dir().join("config.toml")
+    }
+
+    /// Run `nfd2nfc <args>` with this home.
+    fn run(&self, args: &[&str]) -> Output {
+        assert!(
+            matches!(args.first(), Some(&"config") | Some(&"convert")),
+            "only config and convert commands are run here: {args:?}"
+        );
+        if let Ok(real) = std::env::var("HOME") {
+            assert_ne!(Path::new(&real), self.path.as_path());
+        }
+        Command::new(env!("CARGO_BIN_EXE_nfd2nfc"))
+            .args(args)
+            .env("HOME", &self.path)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Run a command that must succeed and print JSON.
+    fn json(&self, args: &[&str]) -> Value {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{args:?} printed no JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
+    /// Run a command that must fail; returns its error output.
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} should fail");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+}
+
+fn nfd(s: &str) -> String {
+    s.nfd().collect()
+}
+
+fn nfc(s: &str) -> String {
+    s.nfc().collect()
+}
+
+/// The keys of a JSON object, sorted.
+fn keys(v: &Value) -> Vec<&str> {
+    let mut k: Vec<&str> = v
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    k.sort_unstable();
+    k
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap_or_else(|| panic!("not an array: {v}"))
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Names in `dir`, as stored.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+const ENTRY_KEYS: [&str; 5] = ["action", "index", "note", "path", "status"];
+const PATTERN_KEYS: [&str; 4] = ["note", "pattern", "status", "type"];
+
+#[test]
+fn paths_add_list_remove() {
+    let home = Home::new();
+    fs::create_dir(home.join("w")).unwrap();
+
+    let added = home.json(&["config", "add", "~/w", "--json"]);
+    assert_eq!(keys(&added), ["added"]);
+    assert_eq!(keys(&added["added"]), ENTRY_KEYS);
+    assert_eq!(added["added"]["index"], 1);
+    assert_eq!(added["added"]["path"], "~/w");
+    assert_eq!(added["added"]["action"], "watch");
+    assert_eq!(added["added"]["status"], "active");
+    assert!(added["added"]["note"].is_null());
+
+    let saved = fs::read_to_string(home.config_file()).unwrap();
+    let preview = home.json(&[
+        "config",
+        "add",
+        "~/w/ex",
+        "--action",
+        "exclude",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(keys(&preview), ["affected", "would_add"]);
+    assert_eq!(keys(&preview["would_add"]), ENTRY_KEYS);
+    assert_eq!(preview["would_add"]["path"], "~/w/ex");
+    assert_eq!(preview["would_add"]["action"], "exclude");
+    assert_eq!(preview["would_add"]["status"], "not_found");
+    assert_eq!(preview["would_add"]["note"], "path does not exist");
+    assert_eq!(preview["affected"], Value::Array(Vec::new()));
+    assert_eq!(fs::read_to_string(home.config_file()).unwrap(), saved);
+
+    let list = home.json(&["config", "list", "--json"]);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0], added["added"]);
+
+    let preview = home.json(&["config", "remove", "1", "--dry-run", "--json"]);
+    assert_eq!(keys(&preview), ["affected", "would_remove"]);
+    assert_eq!(preview["would_remove"], added["added"]);
+    assert_eq!(fs::read_to_string(home.config_file()).unwrap(), saved);
+
+    let removed = home.json(&["config", "remove", "1", "--json"]);
+    assert_eq!(keys(&removed), ["removed"]);
+    assert_eq!(removed["removed"], added["added"]);
+    assert_eq!(
+        home.json(&["config", "list", "--json"]),
+        Value::Array(Vec::new())
+    );
+}
+
+#[test]
+fn protect_patterns() {
+    let home = Home::new();
+
+    // No config file: the defaults.
+    let list = home.json(&["config", "protect", "list", "--json"]);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 16);
+    for p in list {
+        assert_eq!(keys(p), PATTERN_KEYS);
+        let kind = p["type"].as_str().unwrap();
+        assert!(kind == "path" || kind == "name", "{p}");
+    }
+    assert!(list.iter().any(|p| p["pattern"] == "*.app"));
+
+    let added = home.json(&["config", "protect", "add", "*.foo", "--json"]);
+    assert_eq!(keys(&added), ["added"]);
+    assert_eq!(keys(&added["added"]), PATTERN_KEYS);
+    assert_eq!(added["added"]["pattern"], "*.foo");
+    assert_eq!(added["added"]["type"], "name");
+    assert_eq!(added["added"]["status"], "active");
+    assert!(added["added"]["note"].is_null());
+
+    let missing = home.json(&["config", "protect", "add", "~/nope", "--json"]);
+    assert_eq!(missing["added"]["type"], "path");
+    assert_eq!(missing["added"]["status"], "not_found");
+    assert_eq!(
+        missing["added"]["note"],
+        "path does not exist; protected if it is created later"
+    );
+
+    let err = home.fails(&["config", "protect", "add", "*.foo", "--json"]);
+    assert!(err.contains("Pattern already exists"), "{err}");
+
+    let removed = home.json(&["config", "protect", "remove", "*.foo", "--json"]);
+    assert_eq!(keys(&removed), ["removed"]);
+    assert_eq!(removed["removed"].as_array().unwrap().len(), 1);
+    assert_eq!(removed["removed"][0]["pattern"], "*.foo");
+
+    let preview = home.json(&["config", "protect", "reset", "--dry-run", "--json"]);
+    assert_eq!(keys(&preview), ["would_set"]);
+    assert_eq!(preview["would_set"].as_array().unwrap().len(), 16);
+    let list = home.json(&["config", "protect", "list", "--json"]);
+    assert_eq!(list.as_array().unwrap().len(), 17);
+
+    let reset = home.json(&["config", "protect", "reset", "--json"]);
+    assert_eq!(keys(&reset), ["patterns"]);
+    assert_eq!(reset["patterns"].as_array().unwrap().len(), 16);
+    let list = home.json(&["config", "protect", "list", "--json"]);
+    assert_eq!(list, reset["patterns"]);
+}
+
+#[test]
+fn config_check_decisions() {
+    let home = Home::new();
+    fs::create_dir_all(home.join("w/ex")).unwrap();
+    fs::write(home.join("w").join(nfd("한글.txt")), "").unwrap();
+    home.json(&["config", "add", "~/w", "--json"]);
+    home.json(&["config", "add", "~/w/ex", "--action", "exclude", "--json"]);
+
+    let checks = home.json(&[
+        "config",
+        "check",
+        // Typed in NFC; judged by the stored (NFD) name.
+        &format!("~/w/{}", nfc("한글.txt")),
+        "~/w/X.app",
+        "~/w/ex/y",
+        "~/other",
+        "--json",
+    ]);
+    let checks = checks.as_array().unwrap();
+    assert_eq!(checks.len(), 4);
+    for c in checks {
+        assert_eq!(
+            keys(c),
+            [
+                "decision",
+                "entry_index",
+                "entry_path",
+                "nfd",
+                "path",
+                "pattern"
+            ]
+        );
+    }
+
+    let stored = &checks[0];
+    assert_eq!(stored["decision"], "convert");
+    assert_eq!(stored["nfd"], true);
+    assert_eq!(stored["entry_index"], 1);
+    assert_eq!(stored["entry_path"], "~/w");
+    assert!(stored["pattern"].is_null());
+
+    let app = &checks[1];
+    assert_eq!(app["path"], "~/w/X.app");
+    assert_eq!(app["decision"], "protected");
+    assert_eq!(app["pattern"], "*.app");
+    assert_eq!(app["entry_path"], "~/w");
+    assert_eq!(app["nfd"], false);
+
+    let excluded = &checks[2];
+    assert_eq!(excluded["decision"], "excluded");
+    assert_eq!(excluded["entry_index"], 2);
+    assert_eq!(excluded["entry_path"], "~/w/ex");
+
+    let other = &checks[3];
+    assert_eq!(other["path"], "~/other");
+    assert_eq!(other["decision"], "not_watched");
+    assert!(other["entry_index"].is_null());
+    assert!(other["entry_path"].is_null());
+    assert!(other["pattern"].is_null());
+}
+
+#[test]
+fn convert_dry_run_matches_conversion() {
+    let home = Home::new();
+    let w = home.join("w");
+    fs::create_dir_all(w.join(".hid")).unwrap();
+    fs::write(w.join(nfd("한글.txt")), "").unwrap();
+    fs::create_dir(w.join(nfd("폴더"))).unwrap();
+    fs::write(w.join(".hid").join(nfd("숨김.txt")), "").unwrap();
+    let before = names_in(&w);
+
+    let dry_keys = [
+        "count",
+        "errors",
+        "not_downloaded",
+        "skipped",
+        "target",
+        "would_convert",
+    ];
+    let run_keys = [
+        "converted",
+        "count",
+        "errors",
+        "not_downloaded",
+        "skipped",
+        "target",
+    ];
+
+    // Without protection the hidden folder's file is included.
+    let unprotected = home.json(&[
+        "convert",
+        "~/w",
+        "--mode",
+        "recursive",
+        "--no-protect",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(unprotected["count"], 3);
+    assert_eq!(unprotected["skipped"], Value::Array(Vec::new()));
+
+    let preview = home.json(&[
+        "convert",
+        "~/w",
+        "--mode",
+        "recursive",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(keys(&preview), dry_keys);
+    assert_eq!(preview["target"], "nfc");
+    assert_eq!(preview["count"], 2);
+    assert_eq!(strings(&preview["skipped"]), ["~/w/.hid"]);
+    assert_eq!(preview["errors"], Value::Array(Vec::new()));
+    assert_eq!(preview["not_downloaded"], Value::Array(Vec::new()));
+    let mut expected: Vec<String> = strings(&preview["would_convert"])
+        .iter()
+        .map(|p| nfc(p))
+        .collect();
+    expected.sort();
+    assert_eq!(names_in(&w), before);
+
+    let done = home.json(&["convert", "~/w", "--mode", "recursive", "--json"]);
+    assert_eq!(keys(&done), run_keys);
+    assert_eq!(done["count"], 2);
+    assert_eq!(strings(&done["skipped"]), ["~/w/.hid"]);
+    // The preview lists names as they were, the result as they are now.
+    let mut converted = strings(&done["converted"]);
+    converted.sort();
+    assert_eq!(converted, expected);
+    assert!(names_in(&w).iter().all(|n| *n == nfc(n)));
+    assert_eq!(names_in(&w.join(".hid")), [nfd("숨김.txt")]);
+
+    let again = home.json(&[
+        "convert",
+        "~/w",
+        "--mode",
+        "recursive",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(again["count"], 0);
+}
+
+#[test]
+fn convert_name_mode() {
+    let home = Home::new();
+    fs::write(home.path.join(nfd("파일.txt")), "").unwrap();
+    let typed = format!("~/{}", nfc("파일.txt"));
+
+    let done = home.json(&["convert", &typed, "--json"]);
+    assert_eq!(
+        keys(&done),
+        [
+            "converted",
+            "count",
+            "errors",
+            "not_downloaded",
+            "skipped",
+            "target"
+        ]
+    );
+    assert_eq!(done["count"], 1);
+    assert_eq!(strings(&done["converted"]), [typed.as_str()]);
+    assert!(names_in(&home.path).contains(&nfc("파일.txt")));
+
+    let again = home.json(&["convert", &typed, "--json"]);
+    assert_eq!(again["count"], 0);
+
+    let back = home.json(&["convert", &typed, "--target", "nfd", "--json"]);
+    assert_eq!(back["target"], "nfd");
+    assert_eq!(back["count"], 1);
+    assert!(names_in(&home.path).contains(&nfd("파일.txt")));
+}
+
+#[test]
+fn migrates_a_v2_config() {
+    let home = Home::new();
+    fs::create_dir_all(home.config_dir()).unwrap();
+    fs::create_dir(home.join("a")).unwrap();
+    fs::create_dir(home.join("b")).unwrap();
+    fs::write(
+        home.config_file(),
+        "[[paths]]\npath = \"~/a\"\naction = \"watch\"\nmode = \"recursive\"\n\n\
+         [[paths]]\npath = \"~/b\"\naction = \"ignore\"\nmode = \"recursive\"\n",
+    )
+    .unwrap();
+
+    let out = home.run(&["config", "list", "--json"]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Migrated config from version 2 to 3"),
+        "{stderr}"
+    );
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actions: Vec<(&str, &str)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["path"].as_str().unwrap(), e["action"].as_str().unwrap()))
+        .collect();
+    assert_eq!(actions, [("~/a", "watch"), ("~/b", "exclude")]);
+    assert!(home.config_dir().join("config.toml.v2.bak").exists());
+    assert!(
+        fs::read_to_string(home.config_file())
+            .unwrap()
+            .starts_with("config_version = 3\n")
+    );
+
+    // Done once.
+    let out = home.run(&["config", "list", "--json"]);
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refuses_to_change_a_broken_config() {
+    let home = Home::new();
+    fs::create_dir_all(home.config_dir()).unwrap();
+    fs::create_dir(home.join("a")).unwrap();
+    fs::write(home.config_file(), "garbage = [").unwrap();
+
+    let err = home.fails(&["config", "add", "~/a", "--json"]);
+    assert!(
+        err.contains("Fix ~/.config/nfd2nfc/config.toml before changing it."),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.config_file()).unwrap(),
+        "garbage = ["
+    );
+
+    let err = home.fails(&["config", "add", "~/a", "--action", "bogus"]);
+    assert!(err.contains("Invalid action 'bogus'"), "{err}");
+}
