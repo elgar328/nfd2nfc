@@ -302,36 +302,15 @@ fn check_update_status_with_timeout() -> UpdateStatus {
 /// Returns (Some(display_path), Some(raw_path_for_fda), exists) or (None, None, false).
 /// display_path is canonicalized and abbreviated, raw_path is for spawning --check-fda.
 fn get_watcher_binary_from_plist() -> (Option<String>, Option<String>, bool) {
-    if !PLIST_PATH.exists() {
+    let Some(raw_path) = daemon_controller::plist_watcher_path() else {
         return (None, None, false);
-    }
-
-    let content = match fs::read_to_string(&*PLIST_PATH) {
-        Ok(c) => c,
-        Err(_) => return (None, None, false),
     };
-
-    // Parse ProgramArguments: find <key>ProgramArguments</key> then first <string>...</string>
-    let key = "ProgramArguments";
-    if let Some(key_pos) = content.find(key) {
-        let after_key = &content[key_pos + key.len()..];
-        if let Some(string_start) = after_key.find("<string>") {
-            let value_start = string_start + "<string>".len();
-            if let Some(string_end) = after_key[value_start..].find("</string>") {
-                let raw_path = after_key[value_start..value_start + string_end]
-                    .trim()
-                    .to_string();
-                let path_buf = Path::new(&raw_path);
-                let exists = path_buf.exists();
-                let display_path = fs::canonicalize(path_buf)
-                    .map(|p| abbreviate_home_path(&p))
-                    .unwrap_or_else(|_| raw_path.clone());
-                return (Some(display_path), Some(raw_path), exists);
-            }
-        }
-    }
-
-    (None, None, false)
+    let path_buf = Path::new(&raw_path);
+    let exists = path_buf.exists();
+    let display_path = fs::canonicalize(path_buf)
+        .map(|p| abbreviate_home_path(&p))
+        .unwrap_or_else(|_| raw_path.clone());
+    (Some(display_path), Some(raw_path), exists)
 }
 
 /// Check FDA by spawning the watcher binary with --check-fda.

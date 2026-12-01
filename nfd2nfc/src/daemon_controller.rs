@@ -1,7 +1,8 @@
 use nfd2nfc_core::constants::{
     HEARTBEAT_MAX_AGE, HEARTBEAT_PATH, LEGACY_PLIST_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH,
 };
-use nfd2nfc_core::utils::HeartbeatInfo;
+use nfd2nfc_core::utils::{HeartbeatInfo, plist_program_path};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -98,39 +99,57 @@ fn is_plist_installed() -> bool {
     PLIST_PATH.exists()
 }
 
-/// Check if the current binary is newer than the installed plist.
-fn is_plist_stale() -> bool {
-    let exe_mtime = std::env::current_exe()
-        .and_then(std::fs::metadata)
-        .and_then(|m| m.modified())
-        .ok();
-    let plist_mtime = std::fs::metadata(&*PLIST_PATH)
-        .and_then(|m| m.modified())
-        .ok();
+/// File name of the watcher binary, next to `nfd2nfc`.
+const WATCHER_NAME: &str = "nfd2nfc-watcher";
 
-    match (exe_mtime, plist_mtime) {
-        (Some(exe), Some(plist)) => exe > plist,
-        _ => false,
-    }
-}
-
-/// Find the watcher binary path as a sibling of the current executable.
-pub(crate) fn watcher_binary_path() -> Result<std::path::PathBuf, String> {
+/// The watcher binary for the plist: a sibling of the current executable, by the
+/// Homebrew `opt` path when this is a Homebrew install.
+pub(crate) fn watcher_binary_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Failed to get current exe: {e}"))?;
     let dir = exe
         .parent()
         .ok_or_else(|| "Failed to get exe parent directory".to_string())?;
-    let watcher = dir.join("nfd2nfc-watcher");
+    let watcher = dir.join(WATCHER_NAME);
     if !watcher.exists() {
         return Err(format!("Watcher binary not found: {}", watcher.display()));
     }
-    Ok(watcher)
+    Ok(homebrew_opt_path(&exe).unwrap_or(watcher))
 }
 
-/// Generate the launchd plist file for the watcher service.
-fn generate_plist() -> Result<(), String> {
+/// For a Homebrew install (`<exe>` resolving to `.../Cellar/<name>/<version>/bin/`),
+/// the watcher by the formula's `opt` link, which leads to the installed version.
+/// `brew upgrade` keeps that link while it installs the new version (it removes only
+/// the `bin` links first) and then points it at the new one, so the watcher sees a
+/// replaced binary and restarts on it. `None` unless the link leads to the same file
+/// as the sibling watcher.
+fn homebrew_opt_path(exe: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(exe).ok()?;
+    let bin = real.parent()?;
+    let rack = bin.parent()?.parent()?;
+    let cellar = rack.parent()?;
+    if bin.file_name()? != "bin" || cellar.file_name()? != "Cellar" {
+        return None;
+    }
+    let name = rack.file_name()?;
+    let watcher = std::fs::canonicalize(bin.join(WATCHER_NAME)).ok()?;
+    // The prefix the command was run from (`<prefix>/bin/nfd2nfc`), then the one
+    // holding the Cellar (they differ when the Cellar is in the Homebrew repository).
+    [exe.parent().and_then(Path::parent), cellar.parent()]
+        .into_iter()
+        .flatten()
+        .map(|prefix| prefix.join("opt").join(name).join("bin").join(WATCHER_NAME))
+        .find(|candidate| std::fs::canonicalize(candidate).is_ok_and(|c| c == watcher))
+}
+
+/// The watcher binary the installed plist runs.
+pub(crate) fn plist_watcher_path() -> Option<String> {
+    plist_program_path(&std::fs::read_to_string(&*PLIST_PATH).ok()?)
+}
+
+/// The launchd plist for the watcher service.
+fn plist_content() -> Result<String, String> {
     let watcher_path = watcher_binary_path()?;
-    let plist_content = format!(
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -154,8 +173,15 @@ fn generate_plist() -> Result<(), String> {
 "#,
         label = NFD2NFC_SERVICE_LABEL,
         watcher = watcher_path.display(),
-    );
+    ))
+}
 
+/// Generate the launchd plist file for the watcher service.
+fn generate_plist() -> Result<(), String> {
+    write_plist(&plist_content()?)
+}
+
+fn write_plist(plist_content: &str) -> Result<(), String> {
     // Ensure LaunchAgents directory exists.
     if let Some(parent) = PLIST_PATH.parent() {
         std::fs::create_dir_all(parent)
@@ -187,9 +213,17 @@ fn migrate_legacy_plist() -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether to reload the service when the TUI or CLI starts: only a running watcher,
+/// and only if its plist changed or it is another version (one from before watchers
+/// restarted themselves on a replaced binary). A stopped watcher stays stopped.
+fn reload_needed(plist_changed: bool, running: bool, running_version: Option<&str>) -> bool {
+    running && (plist_changed || running_version != Some(env!("CARGO_PKG_VERSION")))
+}
+
 /// Ensure the plist is installed and up to date.
 /// - Legacy plist exists: migrate to new label
-/// - Plist exists but stale (binary newer): regenerate and reload
+/// - Plist exists: rewrite it if it differs, and reload a running watcher if needed
+///   (see `reload_needed`)
 /// - Plist missing: generate and load (first install)
 pub fn ensure_plist_up_to_date() -> Result<(), String> {
     if migrate_legacy_plist()? {
@@ -197,9 +231,18 @@ pub fn ensure_plist_up_to_date() -> Result<(), String> {
     }
 
     if is_plist_installed() {
-        if is_plist_stale() {
+        // Without a watcher binary there is nothing better to write: keep the plist.
+        let Ok(content) = plist_content() else {
+            return Ok(());
+        };
+        let changed = std::fs::read_to_string(&*PLIST_PATH).ok().as_deref() != Some(&content);
+        if changed {
+            write_plist(&content)?;
+        }
+        let running = check_watcher_status();
+        let running_version = read_heartbeat_info().map(|info| info.version);
+        if reload_needed(changed, running, running_version.as_deref()) {
             let _ = unload_watcher_service();
-            generate_plist()?;
             load_service("reload updated service")?;
         }
         return Ok(());
@@ -252,4 +295,96 @@ pub fn try_restart_watcher() -> Result<(), String> {
 
     stop_watcher_internal()?;
     launch_watcher_and_confirm()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn running_watcher_is_reloaded_only_when_needed() {
+        let this = env!("CARGO_PKG_VERSION");
+        // A stopped watcher stays stopped, also when its plist changed.
+        assert!(!reload_needed(true, false, None));
+        assert!(!reload_needed(false, false, Some("0.0.1")));
+        assert!(reload_needed(true, true, Some(this)));
+        // The same version restarts itself on a replaced binary.
+        assert!(!reload_needed(false, true, Some(this)));
+        assert!(reload_needed(false, true, Some("0.0.1")));
+        assert!(reload_needed(false, true, None));
+    }
+
+    /// A Homebrew layout: `<prefix>/Cellar/nfd2nfc/<version>/bin`, with the `opt` and
+    /// `bin` links pointing at `linked`.
+    fn homebrew(prefix: &Path, versions: &[&str], linked: &str) {
+        for v in versions {
+            let bin = prefix.join("Cellar/nfd2nfc").join(v).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("nfd2nfc"), "").unwrap();
+            std::fs::write(bin.join(WATCHER_NAME), "").unwrap();
+        }
+        std::fs::create_dir_all(prefix.join("opt")).unwrap();
+        symlink(
+            Path::new("../Cellar/nfd2nfc").join(linked),
+            prefix.join("opt/nfd2nfc"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        for name in ["nfd2nfc", WATCHER_NAME] {
+            symlink(
+                Path::new("../Cellar/nfd2nfc")
+                    .join(linked)
+                    .join("bin")
+                    .join(name),
+                prefix.join("bin").join(name),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn homebrew_installs_use_the_opt_link() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Canonical, so `/var` and `/private/var` do not differ.
+        let prefix = std::fs::canonicalize(tmp.path()).unwrap();
+        homebrew(&prefix, &["1.0"], "1.0");
+        let opt = prefix.join("opt/nfd2nfc/bin").join(WATCHER_NAME);
+        assert_eq!(
+            homebrew_opt_path(&prefix.join("bin/nfd2nfc")),
+            Some(opt.clone())
+        );
+        assert_eq!(
+            homebrew_opt_path(&prefix.join("Cellar/nfd2nfc/1.0/bin/nfd2nfc")),
+            Some(opt.clone())
+        );
+        assert_eq!(
+            homebrew_opt_path(&prefix.join("opt/nfd2nfc/bin/nfd2nfc")),
+            Some(opt)
+        );
+    }
+
+    #[test]
+    fn opt_link_to_another_version_is_not_used() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prefix = std::fs::canonicalize(tmp.path()).unwrap();
+        homebrew(&prefix, &["1.0", "2.0"], "2.0");
+        assert_eq!(
+            homebrew_opt_path(&prefix.join("Cellar/nfd2nfc/1.0/bin/nfd2nfc")),
+            None
+        );
+    }
+
+    #[test]
+    fn other_installs_use_the_sibling() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(tmp.path())
+            .unwrap()
+            .join("target/release");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nfd2nfc"), "").unwrap();
+        std::fs::write(dir.join(WATCHER_NAME), "").unwrap();
+        assert_eq!(homebrew_opt_path(&dir.join("nfd2nfc")), None);
+        assert_eq!(homebrew_opt_path(&dir.join("missing")), None);
+    }
 }

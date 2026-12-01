@@ -197,7 +197,9 @@ brew install nfd2nfc
 brew upgrade nfd2nfc
 ```
 
-If you have granted Full Disk Access, you must reconfigure it after upgrading.
+Starting with 3.0, a running watcher restarts itself on the new version after an upgrade.
+
+If you have granted Full Disk Access, you must reconfigure it after upgrading. Then run `nfd2nfc watcher restart`, so that the startup scan covers the folders it could not read before.
 
 **Upgrading from 2.x:** version 3.0 changes the config format. The first time you run `nfd2nfc` after upgrading, your config is converted automatically (`ignore` → `exclude`, `children` → `watch_top_level`) and the default protect patterns are added. The previous file is kept as `~/.config/nfd2nfc/config.toml.v2.bak`. The first time the watcher starts after upgrading, it also converts NFD names that already exist in your watched directories. If you grant Full Disk Access after that, restart the watcher so that this scan runs again.
 
