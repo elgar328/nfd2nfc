@@ -473,6 +473,14 @@ fn convert_errors_exit_with_1() {
         "--json",
     ]);
     assert_eq!(preview["count"], 2);
+    let out = home.run(&["convert", "~/w", "--mode", "recursive", "--dry-run"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Would convert to NFC:"), "{stdout}");
+    assert!(
+        stdout.contains("2 would be converted, 0 errors"),
+        "{stdout}"
+    );
 
     let done = home.json_failing(&["convert", "~/w", "--mode", "recursive", "--json"]);
     assert_eq!(done["count"], 1);
@@ -482,17 +490,35 @@ fn convert_errors_exit_with_1() {
         format!("~/w/ro/{}", nfd("잠김.txt"))
     );
 
-    let err = home.fails(&["convert", "~/w", "--mode", "recursive"]);
+    let out = home.run(&["convert", "~/w", "--mode", "recursive"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("0 converted, 1 error\n"), "{stdout}");
     assert!(
-        err.contains("Error: 1 item could not be converted"),
-        "{err}"
+        stderr.contains("Error: 1 item could not be converted"),
+        "{stderr}"
     );
 
-    // Name mode reports the failure in its JSON too.
+    // Name mode reports the failure in its JSON and text too, like a folder item:
+    // the path once, then the reason.
     let one = format!("~/w/ro/{}", nfd("잠김.txt"));
     let done = home.json_failing(&["convert", &one, "--json"]);
     assert_eq!(done["count"], 0);
     assert_eq!(done["errors"][0]["path"], one);
+    let error = done["errors"][0]["error"].as_str().unwrap();
+    assert!(error.starts_with("Permission denied"), "{error}");
+
+    let out = home.run(&["convert", &one]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("0 converted, 1 error\n"), "{stdout}");
+    assert!(
+        stderr.contains(&format!("Error: {one} — Permission denied")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Failed to rename"), "{stderr}");
 
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
 }

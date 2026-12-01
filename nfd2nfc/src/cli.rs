@@ -9,7 +9,7 @@ use nfd2nfc_core::constants::{CONFIG_PATH, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules, validate_pattern};
 use nfd2nfc_core::utils::{
-    AccessWait, CONFIG_HASH_INVALID, abbreviate_home_path, current_config_hash, expand_tilde,
+    AccessWait, CONFIG_HASH_INVALID, abbreviate_home_path, count, current_config_hash, expand_tilde,
 };
 
 use crate::daemon_controller;
@@ -892,9 +892,9 @@ fn cmd_config_remove(
 
     if idx >= config.paths.len() {
         return Err(format!(
-            "Index {} out of range. {} paths configured.",
+            "Index {} out of range. {} configured.",
             index,
-            config.paths.len()
+            count(config.paths.len(), "path")
         )
         .into());
     }
@@ -1205,15 +1205,15 @@ fn cmd_convert(
 
 fn print_skipped(skipped: &[String], not_downloaded: &[String]) {
     if !skipped.is_empty() {
-        println!("Skipped {} protected items:", skipped.len());
+        println!("Skipped {}:", count(skipped.len(), "protected item"));
         for p in skipped {
             println!("  {}", p);
         }
     }
     if !not_downloaded.is_empty() {
         println!(
-            "Skipped {} folders that are not downloaded:",
-            not_downloaded.len()
+            "Skipped {} whose contents are not downloaded:",
+            count(not_downloaded.len(), "folder")
         );
         for p in not_downloaded {
             println!("  {}", p);
@@ -1245,14 +1245,41 @@ fn print_errors(errors: &[normalizer::ConversionError]) {
 
 /// A Name mode failure, reported like a failed item of a folder conversion.
 fn single_error(path: &Path, e: normalizer::NormalizerError) -> normalizer::ConversionError {
-    let error = match e {
-        normalizer::NormalizerError::NotRenamed(_, reason) => reason.to_string(),
-        e => e.to_string(),
-    };
     normalizer::ConversionError {
         path: path.to_path_buf(),
-        error,
+        error: e.without_path(),
     }
+}
+
+/// Text report of a conversion, or of a dry run in the same layout: what was (or
+/// would be) converted, a count line, then the errors.
+fn print_report(
+    target: NormalizationTarget,
+    done: &[String],
+    errors: &[normalizer::ConversionError],
+    dry_run: bool,
+) {
+    if done.is_empty() && errors.is_empty() {
+        println!("No files need conversion.");
+        return;
+    }
+    if !done.is_empty() {
+        if dry_run {
+            println!("Would convert to {}:", target);
+        } else {
+            println!("Converted to {}:", target);
+        }
+        for p in done {
+            println!("  {}", p);
+        }
+    }
+    let verb = if dry_run {
+        "would be converted"
+    } else {
+        "converted"
+    };
+    println!("{} {verb}, {}", done.len(), count(errors.len(), "error"));
+    print_errors(errors);
 }
 
 /// Exit with an error (after the report is printed) when items could not be
@@ -1261,13 +1288,8 @@ fn conversion_result(errors: usize, dry_run: bool) -> Result<(), Box<dyn std::er
     if errors == 0 {
         return Ok(());
     }
-    let items = if errors == 1 {
-        "1 item".to_string()
-    } else {
-        format!("{errors} items")
-    };
     let verb = if dry_run { "cannot" } else { "could not" };
-    Err(format!("{items} {verb} be converted").into())
+    Err(format!("{} {verb} be converted", count(errors, "item")).into())
 }
 
 fn cmd_convert_dry_run(
@@ -1317,19 +1339,7 @@ fn cmd_convert_dry_run(
             })
         );
     } else {
-        if would_convert.is_empty() {
-            println!("No files need conversion.");
-        } else {
-            println!(
-                "Would convert to {} ({} files):",
-                target,
-                would_convert.len()
-            );
-            for p in &would_convert {
-                println!("  {}", p);
-            }
-        }
-        print_errors(&errors);
+        print_report(target, &would_convert, &errors, true);
         print_skipped(&skipped, &not_downloaded);
     }
 
@@ -1349,9 +1359,9 @@ fn cmd_convert_execute(
                 Ok(result) => (result, Vec::new()),
                 Err(e) => (None, vec![single_error(path, e)]),
             };
+            let converted: Vec<String> =
+                result.iter().map(|r| abbreviate_home_path(&r.to)).collect();
             if json {
-                let converted: Vec<String> =
-                    result.iter().map(|r| abbreviate_home_path(&r.to)).collect();
                 println!(
                     "{}",
                     json!({
@@ -1363,15 +1373,8 @@ fn cmd_convert_execute(
                         "not_downloaded": [],
                     })
                 );
-            } else if let Some(r) = &result {
-                println!("Converted to {}:", target);
-                println!("  {}", abbreviate_home_path(&r.to));
-                println!("1 converted, 0 errors");
-            } else if errors.is_empty() {
-                println!("No files need conversion.");
             } else {
-                println!("0 converted, 1 errors");
-                print_errors(&errors);
+                print_report(target, &converted, &errors, false);
             }
             conversion_result(errors.len(), false)?;
         }
@@ -1380,13 +1383,13 @@ fn cmd_convert_execute(
             let result = normalizer::normalize_directory(path, recursive, target, rules, false)?;
             let skipped = display_paths(&result.skipped);
             let not_downloaded = display_paths(&result.not_downloaded);
+            let converted: Vec<String> = result
+                .converted
+                .iter()
+                .map(|r| abbreviate_home_path(&r.to))
+                .collect();
 
             if json {
-                let converted: Vec<String> = result
-                    .converted
-                    .iter()
-                    .map(|r| abbreviate_home_path(&r.to))
-                    .collect();
                 println!(
                     "{}",
                     json!({
@@ -1399,22 +1402,7 @@ fn cmd_convert_execute(
                     })
                 );
             } else {
-                if result.converted.is_empty() && result.errors.is_empty() {
-                    println!("No files need conversion.");
-                } else {
-                    if !result.converted.is_empty() {
-                        println!("Converted to {}:", target);
-                        for r in &result.converted {
-                            println!("  {}", abbreviate_home_path(&r.to));
-                        }
-                    }
-                    println!(
-                        "{} converted, {} errors",
-                        result.converted.len(),
-                        result.errors.len()
-                    );
-                    print_errors(&result.errors);
-                }
+                print_report(target, &converted, &result.errors, false);
                 print_skipped(&skipped, &not_downloaded);
             }
             conversion_result(result.errors.len(), false)?;

@@ -43,6 +43,16 @@ pub fn abbreviate_home_path(path: &Path) -> String {
     }
 }
 
+/// `n` followed by `noun`, made plural with an `s` unless `n` is 1 ("1 error",
+/// "2 errors").
+pub fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
 /// Hash recorded for a missing config file.
 pub const CONFIG_HASH_NONE: &str = "none";
 /// Hash recorded while the watcher runs without a valid config.
@@ -187,6 +197,13 @@ mod tests {
             plist_program_path("<key>ProgramArguments</key><string>"),
             None
         );
+    }
+
+    #[test]
+    fn counts_with_plural() {
+        assert_eq!(count(0, "error"), "0 errors");
+        assert_eq!(count(1, "error"), "1 error");
+        assert_eq!(count(2, "protected item"), "2 protected items");
     }
 
     #[test]

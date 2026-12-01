@@ -4,7 +4,7 @@ use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::dir_browser::{SelectionKind, UnicodeForm};
 use crate::tui::tabs::browser::render::browser_list_y_range;
 use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState, ConvertSummary};
-use nfd2nfc_core::utils::abbreviate_home_path;
+use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
 pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState) -> Option<Action> {
     match key {
@@ -88,12 +88,15 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
 fn summary_toast(state: &BrowserState, summary: &ConvertSummary) -> Action {
     let mut notes = Vec::new();
     if summary.protected > 0 {
-        notes.push(format!("{} protected items skipped", summary.protected));
+        notes.push(format!(
+            "{} skipped",
+            count(summary.protected, "protected item")
+        ));
     }
     if summary.not_downloaded > 0 {
         notes.push(format!(
-            "{} folders not downloaded skipped",
-            summary.not_downloaded
+            "{} not downloaded skipped",
+            count(summary.not_downloaded, "folder")
         ));
     }
     let notes = if notes.is_empty() {

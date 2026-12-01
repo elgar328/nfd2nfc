@@ -78,6 +78,19 @@ impl NormalizerError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, NormalizerError::OpenError(_, e) if e.kind() == std::io::ErrorKind::NotFound)
     }
+
+    /// The error without the paths it names, for reports that show the path
+    /// already (like the item errors of a folder conversion).
+    pub fn without_path(&self) -> String {
+        match self {
+            NormalizerError::NotRenamed(_, reason) => reason.to_string(),
+            NormalizerError::RenameError { source: e, .. }
+            | NormalizerError::ReadDirError(_, e)
+            | NormalizerError::OpenError(_, e) => e.to_string(),
+            NormalizerError::InvalidName(_) => "Invalid file/folder name".to_string(),
+            NormalizerError::Utf8Error => self.to_string(),
+        }
+    }
 }
 
 /// Result of a single file/folder name conversion.
@@ -602,7 +615,7 @@ fn single_file(
         )),
         RenameOutcome::Gone => Err(NormalizerError::OpenError(
             actual_path.display().to_string(),
-            std::io::Error::from(std::io::ErrorKind::NotFound),
+            std::io::Error::from_raw_os_error(libc::ENOENT),
         )),
         RenameOutcome::Failed(e) => Err(NormalizerError::RenameError {
             from: actual_path.display().to_string(),
