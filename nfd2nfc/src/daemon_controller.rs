@@ -302,7 +302,9 @@ pub fn ensure_plist_up_to_date() -> Result<(), String> {
         let running = check_watcher_status();
         let running_version = read_heartbeat_info().map(|info| info.version);
         if reload_needed(changed, running, running_version.as_deref()) {
-            unload_watcher_service()?;
+            // `load_service` removes the running service itself. Not stopped with
+            // `unload_watcher_service` first: that disables auto-start, and quitting
+            // during its wait would leave the watcher stopped and disabled.
             load_service("reload updated service")?;
         }
         return Ok(());
