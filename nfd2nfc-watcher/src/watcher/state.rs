@@ -80,8 +80,14 @@ fn read_unfinished_starts() -> u32 {
         .unwrap_or(0)
 }
 
+/// Zero removes the file (read back as zero), so a clean stop or an uninstall leaves
+/// no marker behind.
 fn write_unfinished_starts(n: u32) {
-    let _ = std::fs::write(startup_marker_path(), n.to_string());
+    if n == 0 {
+        let _ = std::fs::remove_file(startup_marker_path());
+    } else {
+        let _ = std::fs::write(startup_marker_path(), n.to_string());
+    }
 }
 
 /// Whether to run the startup scan. After two starts in a row that ended without
