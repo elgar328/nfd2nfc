@@ -24,8 +24,10 @@ impl Home {
         let dir = TempDir::new().unwrap();
         let path = fs::canonicalize(dir.path()).unwrap();
         let home = Home { _dir: dir, path };
-        // Before anything writes: the binary must take this folder as home. A path
-        // inside it prints as `~/...` only then.
+        // Before the tests write anything: the binary must take this folder as home.
+        // A path inside it prints as `~/...` only then. This guards the tests' own
+        // writes, not this first run: before any command the binary migrates an old
+        // config in whatever home it uses.
         let probe = home.path.join("probe");
         let out = home.json(&["config", "check", probe.to_str().unwrap(), "--json"]);
         assert_eq!(out[0]["path"], "~/probe", "the binary does not use HOME");
