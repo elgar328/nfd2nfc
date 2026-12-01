@@ -660,19 +660,23 @@ fn write_atomic(
     text: &str,
     backup: Option<(&str, &[u8])>,
 ) -> Result<Option<PathBuf>, ConfigError> {
-    let target = match fs::symlink_metadata(path) {
+    let (target, via_link) = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
-            Ok(target) => target,
+            Ok(target) => (target, true),
             // Dangling link: create the file it points to.
-            Err(_) => link_destination(path)?,
+            Err(_) => (link_destination(path)?, true),
         },
-        _ => path.to_path_buf(),
+        _ => (path.to_path_buf(), false),
     };
     let dir = match target.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    fs::create_dir_all(&dir)?;
+    // The config folder is created as needed, but not folders a symlink points into
+    // (an unmounted volume, say).
+    if !via_link {
+        fs::create_dir_all(&dir)?;
+    }
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
