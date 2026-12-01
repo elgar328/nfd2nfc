@@ -1,6 +1,7 @@
 //! The heartbeat file (liveness and applied config for the TUI/CLI) and config file
 //! polling.
 
+use super::access;
 use log::{info, warn};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH};
 use nfd2nfc_core::utils::HeartbeatInfo;
@@ -58,7 +59,9 @@ pub(super) fn spawn_heartbeat_task(
         loop {
             interval.tick().await;
             let ticks = LOOP_TICKS.load(Ordering::Relaxed);
-            if ticks != last_ticks {
+            // Waiting to open a watch folder (also at startup, before the loop runs) is
+            // not a stall: the heartbeat goes on and tells what the wait is for.
+            if ticks != last_ticks || access::loop_waiting() {
                 last_ticks = ticks;
                 last_move = Instant::now();
                 if std::mem::take(&mut stalled) {
@@ -72,13 +75,14 @@ pub(super) fn spawn_heartbeat_task(
                 );
             }
             if !stalled {
+                let suffix = access::heartbeat_suffix();
                 // Checked and written under the lock that stopping takes to remove the
                 // file, so a write never lands after the removal.
                 let text = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
                 if STOPPING.load(Ordering::Acquire) {
                     return;
                 }
-                if let Err(e) = write_heartbeat(&text)
+                if let Err(e) = write_heartbeat(&format!("{text}{suffix}"))
                     && e.kind() == std::io::ErrorKind::NotFound
                     && let Some(dir) = &heartbeat_dir
                 {

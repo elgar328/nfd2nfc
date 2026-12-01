@@ -1,8 +1,10 @@
 //! The watcher's event loop. Its parts live in the submodules: `heartbeat` (heartbeat
-//! file, config polling), `binary` (removed or replaced executable), `events`
+//! file, config polling), `access` (opening watch folders, which may wait for macOS
+//! to grant access), `binary` (removed or replaced executable), `events`
 //! (merging and handling events), `state` (applying configs, the event stream,
 //! replay and startup scan) and `stop` (stopping cleanly, saving the resume point).
 
+mod access;
 mod binary;
 mod events;
 mod heartbeat;
@@ -20,7 +22,7 @@ use events::{
     Handling, Seen, mark_dirty, merge_batch, process_path, spawn_arrival_checks, spawn_counted,
     spawn_rescans,
 };
-use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task};
+use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task, stop_heartbeat};
 use log::{debug, error, info, warn};
 use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::scan::{RulesCell, ScanRules, rules_fingerprint, with_inodes};
@@ -35,8 +37,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stop::shut_down;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::task::JoinHandle;
 
 /// Maximum number of concurrent file event handler tasks.
 const MAX_CONCURRENT_TASKS: usize = 200;
@@ -57,11 +60,32 @@ impl Drop for ClearOnDrop {
 /// folders, a watch path that appeared).
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Wait for blocking setup work, but stop at once on SIGTERM (nothing to save yet: the
+/// startup scan has not started). `None` if the work panicked.
+async fn or_stop<T>(
+    sigterm: &mut Option<Signal>,
+    heartbeat: &Mutex<String>,
+    task: JoinHandle<T>,
+) -> Option<T> {
+    let result = match sigterm {
+        Some(sig) => tokio::select! {
+            result = task => result,
+            _ = sig.recv() => {
+                info!("Stopping.");
+                stop_heartbeat(heartbeat);
+                std::process::exit(0);
+            }
+        },
+        None => task.await,
+    };
+    result.ok()
+}
+
 /// Run the watcher with `loaded`, read after `stamp` was taken.
 pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
-    // Taken over first: a SIGTERM during setup is then handled once the event loop
-    // runs (a clean stop), instead of ending the process with the startup scan's
-    // crash guard already counting this start.
+    // Taken over first: a SIGTERM during setup is then handled while setup waits (see
+    // `or_stop`) or once the event loop runs (a clean stop), instead of ending the
+    // process with the startup scan's crash guard already counting this start.
     let mut sigterm = match signal(SignalKind::terminate()) {
         Ok(s) => Some(s),
         Err(e) => {
@@ -79,6 +103,26 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     let config = loaded.config;
     let entries = config.active_entries();
     let roots = watch_roots(&entries);
+
+    // Heartbeat and binary watchdog run while the watch folders are opened, which may
+    // wait for the user to allow access. A config change or a replaced binary noticed
+    // meanwhile is handled once the loop runs.
+    let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
+    let config_changed = Arc::new(Notify::new());
+    spawn_heartbeat_task(heartbeat.clone(), config_changed.clone(), stamp);
+    let binary_replaced = Arc::new(Notify::new());
+    spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
+
+    // Before the resume state is taken: a stop while waiting leaves it for the next
+    // start. Folder inodes are looked up after the wait.
+    let probe_roots = roots.clone();
+    or_stop(
+        &mut sigterm,
+        &heartbeat,
+        tokio::task::spawn_blocking(move || access::probe(&probe_roots, &[], true)),
+    )
+    .await;
+
     let root_inodes = with_inodes(&entries);
     let protect = config.watch_protect_rules();
 
@@ -111,26 +155,36 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         }
     };
 
-    let stream = match EventStream::start(&roots, sink.clone(), since, 0) {
-        Ok(stream) => {
+    // Off the main task, so a stop is handled even if creating the stream still waits
+    // for a folder (then the resume state is gone and the next start scans in full).
+    let (stream_roots, stream_sink) = (roots.clone(), sink.clone());
+    let started = or_stop(
+        &mut sigterm,
+        &heartbeat,
+        tokio::task::spawn_blocking(move || {
+            let _wait = access::begin(None, true);
+            EventStream::start(&stream_roots, stream_sink, since, 0)
+        }),
+    )
+    .await;
+    let stream = match started {
+        Some(Ok(stream)) => {
             debug!("File system event stream started.");
             stream
         }
-        Err(e) => {
+        Some(Err(e)) => {
             error!(
                 "Failed to start file system event stream: {}. Exiting normally (exit code 0).",
                 e
             );
             std::process::exit(0);
         }
+        None => {
+            error!("Starting the file system event stream failed unexpectedly. Exiting.");
+            std::process::exit(0);
+        }
     };
     log_watch_summary("started", &entries);
-
-    let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
-    let config_changed = Arc::new(Notify::new());
-    spawn_heartbeat_task(heartbeat.clone(), config_changed.clone(), stamp);
-    let binary_replaced = Arc::new(Notify::new());
-    spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
 
     let queue = ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config))));
     let mut active = Active {
@@ -217,9 +271,15 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 let epoch = active.epoch;
                 reload_seq += 1;
                 let seq = reload_seq;
+                let known = active.roots.clone();
                 spawn_counted(&handling, move || {
                     let loaded = load_config_file(&CONFIG_PATH);
-                    let inodes = with_inodes(&loaded.config.active_entries());
+                    let entries = loaded.config.active_entries();
+                    // New watch folders are opened here, off the loop (see `access`).
+                    if loaded.error.is_none() {
+                        access::probe(&watch_roots(&entries), &known, false);
+                    }
+                    let inodes = with_inodes(&entries);
                     let _ = tx.blocking_send(Background::Reloaded(loaded, inodes, epoch, seq));
                 });
             }
@@ -232,9 +292,13 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                     let epoch = active.epoch;
                     let mut config = active.config.clone();
                     let busy = ClearOnDrop(revalidating.clone());
+                    let known = active.roots.clone();
                     spawn_counted(&handling, move || {
                         config.refresh_statuses();
-                        let inodes = with_inodes(&config.active_entries());
+                        let entries = config.active_entries();
+                        // A watch folder that appeared is opened here, off the loop.
+                        access::probe(&watch_roots(&entries), &known, false);
+                        let inodes = with_inodes(&entries);
                         // Cleared before the result is sent, so the next one can start
                         // as soon as this result is seen.
                         drop(busy);

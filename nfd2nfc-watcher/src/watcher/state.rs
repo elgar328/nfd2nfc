@@ -1,6 +1,7 @@
 //! The config the watcher works with: loading and applying it, keeping the event
 //! stream on the watched folders, the history replay and the full startup scan.
 
+use super::access;
 use super::events::mark_dirty;
 use super::heartbeat::heartbeat_text;
 use crate::fsevents::{EventStream, Root, Sink};
@@ -379,7 +380,13 @@ pub(super) fn abort_replay(
 /// a replay is the old stream abandoned instead, since it may still hold a long
 /// history; the replay is then given up.
 fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<bool> {
-    match EventStream::start_replacement(&roots, sink.clone()) {
+    // New folders were opened beforehand (`access::probe`); should creating the stream
+    // still wait for one, the heartbeat goes on and shows it.
+    let started = {
+        let _wait = access::begin(None, true);
+        EventStream::start_replacement(&roots, sink.clone())
+    };
+    match started {
         Ok(stream) => {
             let old = std::mem::replace(&mut active.stream, stream);
             let mut replay_cut = false;
