@@ -1,8 +1,9 @@
 //! The watcher's event loop. Its parts live in the submodules: `heartbeat` (heartbeat
-//! file, config polling, binary watchdog), `events` (merging and handling events),
-//! `state` (applying configs, the event stream, replay and startup scan) and `stop`
-//! (saving the resume point).
+//! file, config polling), `binary` (removed or replaced executable), `events`
+//! (merging and handling events), `state` (applying configs, the event stream,
+//! replay and startup scan) and `stop` (stopping cleanly, saving the resume point).
 
+mod binary;
 mod events;
 mod heartbeat;
 mod state;
@@ -14,19 +15,18 @@ pub(crate) use state::load_config_file;
 use crate::fsevents::{self, EventStream, Sink};
 use crate::resume;
 use crate::scanner::{Kind, ScanQueue, rescan_jobs};
+use binary::spawn_binary_watchdog;
 use events::{
     Handling, Seen, mark_dirty, merge_batch, process_path, spawn_arrival_checks, spawn_counted,
     spawn_rescans,
 };
-use heartbeat::{
-    ConfigStamp, loop_tick, spawn_binary_watchdog, spawn_heartbeat_task, stop_heartbeat,
-};
+use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task};
 use log::{debug, error, info, warn};
 use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::scan::{RulesCell, ScanRules, rules_fingerprint, with_inodes};
 use state::{
-    Active, Apply, Background, Loaded, Replay, abort_replay, check_replay, end_startup_scan,
-    handle_background, log_watch_summary, retry_stream, start_full_scan, watch_roots,
+    Active, Apply, Background, Loaded, Replay, abort_replay, check_replay, handle_background,
+    log_watch_summary, retry_stream, start_full_scan, watch_roots,
 };
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use stop::save_on_stop;
+use stop::shut_down;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, Semaphore, mpsc};
 
@@ -118,7 +118,8 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
     let config_changed = Arc::new(Notify::new());
     spawn_heartbeat_task(heartbeat.clone(), config_changed.clone(), stamp);
-    spawn_binary_watchdog(heartbeat.clone());
+    let binary_replaced = Arc::new(Notify::new());
+    spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
 
     let queue = ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config))));
     let mut active = Active {
@@ -249,10 +250,13 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             }
             _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
                 info!("Stopping.");
-                stop_heartbeat(&heartbeat);
-                save_on_stop(&active, &handling, &mut rx, &mut pending, &sink).await;
-                end_startup_scan();
+                shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
                 std::process::exit(0);
+            }
+            _ = binary_replaced.notified() => {
+                info!("The watcher binary was replaced. Restarting with the new one.");
+                shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
+                binary::restart(sigterm.as_mut()).await;
             }
         }
     }

@@ -88,9 +88,36 @@ impl HeartbeatInfo {
     }
 }
 
+/// The program a launchd plist runs: the first `<string>` after `ProgramArguments`.
+/// The plist is the one the TUI writes, so this is not a general plist parser.
+pub fn plist_program_path(content: &str) -> Option<String> {
+    let key = "ProgramArguments";
+    let after_key = &content[content.find(key)? + key.len()..];
+    let value_start = after_key.find("<string>")? + "<string>".len();
+    let value_end = value_start + after_key[value_start..].find("</string>")?;
+    Some(after_key[value_start..value_end].trim().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plist_program_path_is_the_first_argument() {
+        let plist = "<dict>\n<key>Label</key>\n<string>x</string>\n\
+                     <key>ProgramArguments</key>\n<array>\n\
+                     <string> /opt/homebrew/opt/nfd2nfc/bin/nfd2nfc-watcher </string>\n\
+                     <string>--flag</string>\n</array>\n</dict>";
+        assert_eq!(
+            plist_program_path(plist).as_deref(),
+            Some("/opt/homebrew/opt/nfd2nfc/bin/nfd2nfc-watcher")
+        );
+        assert_eq!(plist_program_path("<key>Label</key>"), None);
+        assert_eq!(
+            plist_program_path("<key>ProgramArguments</key><string>"),
+            None
+        );
+    }
 
     #[test]
     fn firmlinked_paths_use_the_short_form() {

@@ -39,17 +39,16 @@ const DATA_VOLUME: &str = "/System/Volumes/Data";
 /// a stopping old process never records the id of a binary rebuilt meanwhile.
 static BUILD_ID: OnceLock<Option<String>> = OnceLock::new();
 
-/// Determine the build id. Call when the process starts.
+/// Determine the build id. Call when the process starts, after `exe::init`.
 pub fn init_build_id() {
     BUILD_ID.get_or_init(|| {
-        let exe = std::env::current_exe().ok()?;
-        let meta = std::fs::metadata(exe).ok()?;
+        let stamp = crate::exe::start_stamp()?;
         Some(format!(
             "{}+{}.{:09}.{}",
             env!("CARGO_PKG_VERSION"),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.len()
+            stamp.mtime,
+            stamp.mtime_nsec,
+            stamp.len
         ))
     });
 }

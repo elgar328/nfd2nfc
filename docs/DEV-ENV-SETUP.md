@@ -7,7 +7,7 @@ The Homebrew-installed version and local development builds share the same servi
 ## Switching to Development (brew → dev)
 
 ```bash
-# 1. Uninstall the Homebrew version (the watcher detects binary removal and auto-cleans the plist)
+# 1. Uninstall the Homebrew version (the watcher detects binary removal and auto-cleans the plist after about 30 s)
 brew uninstall nfd2nfc
 
 # 2. Build the release binary
@@ -22,7 +22,7 @@ cargo run --bin nfd2nfc
 After making code changes:
 
 - **nfd2nfc changes only**: Run `cargo run --bin nfd2nfc` to test immediately.
-- **Watcher changes**: Run `cargo build --release` first, then restart the watcher from the TUI or CLI. If the plist is outdated, the TUI automatically restarts the service.
+- **Watcher changes**: Run `cargo build --release`. A running watcher notices its binary was replaced and restarts itself on the new build within a few seconds (it logs `The watcher binary was replaced. Restarting with the new one.`). A watcher built before this behavior has to be restarted from the TUI or CLI once.
 - **Config changes**: The watcher applies them by itself; `nfd2nfc status` shows `Config applied: yes` once it has.
 - **Startup scan vs. change history**: After a clean stop the watcher saves `~/Library/Caches/nfd2nfc/resume-state` and the next start replays the FSEvents history instead of scanning. To force a full startup scan, stop the watcher, delete that file, then start it (a restart saves the file again when it stops). Rebuilding the watcher also forces one, since the file is tied to the exact build. The watcher logs `Resuming from the change history…` or `Startup scan of …`.
 - **Scan cost**: `nfd2nfc-watcher --scan-benchmark <DIR> [--background]` walks a folder like the startup scan without renaming anything and prints the time and CPU used. `--background` runs at the same priority as the watcher's startup scan.
@@ -32,7 +32,7 @@ After making code changes:
 ```bash
 # 1. Start the watcher from the TUI or CLI and confirm it is running
 
-# 2. Remove the development binary (the watcher detects removal and auto-cleans the plist)
+# 2. Remove the development binary (the watcher detects removal and auto-cleans the plist after about 30 s)
 cargo clean
 
 # 3. Reinstall the Homebrew version

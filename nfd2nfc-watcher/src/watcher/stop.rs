@@ -1,13 +1,16 @@
-//! Stopping: save the resume point when everything up to it was handled.
+//! Stopping cleanly: stop the heartbeat and save the resume point when everything
+//! up to it was handled.
 
 use super::events::{Handling, Seen, mark_dirty, merge_batch, process_path, spawn_arrival_checks};
-use super::state::Active;
+use super::heartbeat::stop_heartbeat;
+use super::state::{Active, end_startup_scan};
 use crate::fsevents::{Batch, Sink};
 use crate::resume::{self, ResumeState};
 use log::{debug, warn};
 use nfd2nfc_core::scan::rules_fingerprint;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -53,9 +56,25 @@ fn resume_state(
     })
 }
 
+/// Stop cleanly (on SIGTERM or before restarting on a new binary): stop the
+/// heartbeat, save the resume point if everything was handled, and reset the
+/// startup scan's crash guard.
+pub(super) async fn shut_down(
+    heartbeat: &Mutex<String>,
+    active: &Active,
+    h: &Handling,
+    rx: &mut mpsc::Receiver<Batch>,
+    pending: &mut HashMap<PathBuf, Seen>,
+    sink: &Sink,
+) {
+    stop_heartbeat(heartbeat);
+    save_on_stop(active, h, rx, pending, sink).await;
+    end_startup_scan();
+}
+
 /// Stopping: finish pending work for a moment and save the resume point if
 /// everything was handled; otherwise make sure the next start scans in full.
-pub(super) async fn save_on_stop(
+async fn save_on_stop(
     active: &Active,
     h: &Handling,
     rx: &mut mpsc::Receiver<Batch>,

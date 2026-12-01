@@ -1,3 +1,4 @@
+mod exe;
 mod fsevents;
 mod handler;
 mod resume;
@@ -27,6 +28,7 @@ async fn main() {
     }
 
     // Identify this build before anything else (the binary may be replaced later).
+    exe::init();
     resume::init_build_id();
 
     let verbose = 3;

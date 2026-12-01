@@ -1,9 +1,8 @@
-//! The heartbeat file (liveness and applied config for the TUI/CLI), config file
-//! polling, and the watchdog that cleans up when the binary is removed.
+//! The heartbeat file (liveness and applied config for the TUI/CLI) and config file
+//! polling.
 
-use super::state::end_startup_scan;
 use log::{info, warn};
-use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH, PLIST_PATH};
+use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH};
 use nfd2nfc_core::utils::HeartbeatInfo;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -95,54 +94,6 @@ pub(super) fn spawn_heartbeat_task(
     });
 }
 
-/// How long the binary must stay missing before the watcher takes it as removed.
-/// A rebuild may delete the file before putting the new one in place; waiting costs
-/// nothing, while a wrong cleanup unregisters the service. It does not cover
-/// `brew upgrade`, which unlinks the old version before building the new one: the
-/// service is unregistered, and the TUI registers and starts it again when it starts.
-const BINARY_GONE_AFTER: Duration = Duration::from_secs(2);
-
-/// Whether the binary counts as removed: missing at this check and at an earlier
-/// one at least `BINARY_GONE_AFTER` ago, with no check in between finding it.
-/// Timed rather than counted, since the interval fires missed ticks back to back.
-fn binary_gone(missing_since: &mut Option<Instant>, exists: bool, now: Instant) -> bool {
-    if exists {
-        *missing_since = None;
-        return false;
-    }
-    let since = *missing_since.get_or_insert(now);
-    now.duration_since(since) >= BINARY_GONE_AFTER
-}
-
-/// Spawn a background task that checks if the watcher binary still exists on disk.
-/// If removed (e.g. uninstallation), stops the heartbeat like on SIGTERM (so no write
-/// lands after the removal), removes the plist and exits. Not a crash, so the startup
-/// scan's crash guard is reset as on a clean stop.
-pub(super) fn spawn_binary_watchdog(heartbeat: Arc<Mutex<String>>) {
-    let exe_path = match std::env::current_exe().ok() {
-        Some(p) => p,
-        None => return,
-    };
-    spawn(async move {
-        let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-        let mut missing_since = None;
-        loop {
-            interval.tick().await;
-            // Only "not found" counts as missing: a stat error such as a denied
-            // permission says nothing about the file, and a wrong cleanup
-            // unregisters the service.
-            let exists = exe_path.try_exists().unwrap_or(true);
-            if binary_gone(&mut missing_since, exists, Instant::now()) {
-                info!("Binary removed. Cleaning up plist and exiting.");
-                stop_heartbeat(&heartbeat);
-                let _ = std::fs::remove_file(&*PLIST_PATH);
-                end_startup_scan();
-                std::process::exit(0);
-            }
-        }
-    });
-}
-
 pub(crate) fn heartbeat_text(hash: &str) -> String {
     HeartbeatInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -162,29 +113,4 @@ pub(super) fn stop_heartbeat(heartbeat: &Mutex<String>) {
     let _heartbeat = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
     STOPPING.store(true, Ordering::Release);
     let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn binary_counts_as_removed_only_when_it_stays_missing() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let mut since = None;
-        assert!(!binary_gone(&mut since, true, t0));
-        // Missing for a moment (a rebuild), then back.
-        assert!(!binary_gone(&mut since, false, ms(500)));
-        assert!(!binary_gone(&mut since, false, ms(1000)));
-        assert!(!binary_gone(&mut since, true, ms(1500)));
-        assert!(since.is_none());
-        // Missing at checks fired back to back (missed ticks), then just short of
-        // the limit.
-        assert!(!binary_gone(&mut since, false, ms(2000)));
-        assert!(!binary_gone(&mut since, false, ms(2001)));
-        assert!(!binary_gone(&mut since, false, ms(3999)));
-        // Still missing when the limit is reached.
-        assert!(binary_gone(&mut since, false, ms(4000)));
-    }
 }
