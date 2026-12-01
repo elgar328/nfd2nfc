@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use crate::log_service::{self, LogEntry, LogEvent};
+use crate::log_service::{self, LogEntry, LogEvent, LogStream};
 use crate::tui::text_util;
 use ratatui::style::{Color, Style};
 
@@ -197,6 +197,8 @@ pub struct LogsState {
     next_entry_index: usize,
 
     event_receiver: Receiver<LogEvent>,
+    /// Kept so that the `log` process ends with the TUI.
+    _log_stream: Option<LogStream>,
 }
 
 impl std::fmt::Debug for LogsState {
@@ -221,11 +223,21 @@ impl LogsState {
             let _ = load_tx.send(LogEvent::HistoryChunk { entries });
         });
 
-        // Streaming thread
-        let stream_tx = event_tx;
-        std::thread::spawn(move || {
-            log_service::stream_logs(stream_tx);
-        });
+        // Streaming thread: it ends when the stream is dropped with this state.
+        let log_stream = match LogStream::start() {
+            Ok((stream, entries)) => {
+                let stream_tx = event_tx;
+                std::thread::spawn(move || {
+                    for entry in entries {
+                        if stream_tx.send(LogEvent::Live(entry)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Some(stream)
+            }
+            Err(_) => None,
+        };
 
         Self {
             entries: VecDeque::new(),
@@ -236,6 +248,7 @@ impl LogsState {
             visible_height: 0,
             next_entry_index: 0,
             event_receiver: event_rx,
+            _log_stream: log_stream,
         }
     }
 

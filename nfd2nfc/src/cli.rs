@@ -1,12 +1,11 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
 use serde_json::json;
 
 use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
-use nfd2nfc_core::constants::{CONFIG_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH};
+use nfd2nfc_core::constants::{CONFIG_PATH, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules, validate_pattern};
 use nfd2nfc_core::utils::{
@@ -1440,33 +1439,16 @@ fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>
 }
 
 fn cmd_log_stream(json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
-    let mut child = ProcessCommand::new("log")
-        .args(["stream", "--predicate", &predicate, "--style", "ndjson"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start log stream: {}", e))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("Failed to capture log stream stdout")?;
-
-    let reader = BufReader::new(stdout);
-
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(entry) = log_service::extract_log_entry(&line) {
-            if json {
-                println!(
-                    "{}",
-                    json!({"timestamp": entry.display_time, "message": entry.message})
-                );
-            } else {
-                println!("{} {}", entry.display_time, entry.message);
-            }
+    let (_stream, entries) = log_service::LogStream::start()?;
+    for entry in entries {
+        if json {
+            println!(
+                "{}",
+                json!({"timestamp": entry.display_time, "message": entry.message})
+            );
+        } else {
+            println!("{} {}", entry.display_time, entry.message);
         }
     }
-
-    let _ = child.wait();
     Ok(())
 }

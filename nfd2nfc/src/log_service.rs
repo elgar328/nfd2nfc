@@ -1,11 +1,10 @@
 use nfd2nfc_core::constants::NFD2NFC_SERVICE_LABEL;
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::process::{Child, Command, Stdio};
 use unicode_normalization::UnicodeNormalization;
 
 /// Log entry with timestamp and message
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug)]
 pub struct LogEntry {
     pub display_time: String,   // UI display: "11:23:45"
     pub full_timestamp: String, // Query use: "2026-01-21 11:23:45.123456+0900"
@@ -111,31 +110,37 @@ pub fn get_log_history(duration: &str) -> Result<Vec<LogEntry>, String> {
     Ok(stdout.lines().filter_map(extract_log_entry).collect())
 }
 
-/// Stream logs in real-time, sending LogEvent::Live for each entry
-pub fn stream_logs(tx: Sender<LogEvent>) {
-    let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
-    let mut child = match Command::new("log")
-        .args(["stream", "--predicate", &predicate, "--style", "ndjson"])
-        .stdout(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return,
-    };
+/// A running `log stream` of the watcher's messages. Dropping it ends the `log`
+/// process, which would otherwise run on until its next write found no reader.
+pub struct LogStream {
+    child: Child,
+}
 
-    let stdout = match child.stdout.take() {
-        Some(stdout) => stdout,
-        None => return,
-    };
-
-    let reader = BufReader::new(stdout);
-
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(entry) = extract_log_entry(&line)
-            && tx.send(LogEvent::Live(entry)).is_err()
-        {
-            break;
-        }
+impl LogStream {
+    /// Start streaming. The entries arrive through the returned iterator, which
+    /// ends once the stream is dropped.
+    pub fn start() -> Result<(LogStream, impl Iterator<Item = LogEntry> + Send + 'static), String> {
+        let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
+        let mut child = Command::new("log")
+            .args(["stream", "--predicate", &predicate, "--style", "ndjson"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to start log stream: {e}"))?;
+        let stdout = child.stdout.take();
+        let stream = LogStream { child };
+        let stdout = stdout.ok_or("Failed to capture log stream output")?;
+        let entries = BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| extract_log_entry(&line));
+        Ok((stream, entries))
     }
-    let _ = child.wait();
+}
+
+impl Drop for LogStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }

@@ -198,6 +198,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         None => tui::run(migration_note),
         Some(cmd) => {
+            // End quietly when the output is closed (`| head`) instead of panicking
+            // in println!.
+            // SAFETY: restores the default action for SIGPIPE; no handler is involved.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
             if let Some((note, _)) = &migration_note {
                 eprintln!("{}", note);
             }
