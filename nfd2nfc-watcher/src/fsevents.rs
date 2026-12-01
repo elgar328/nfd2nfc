@@ -289,11 +289,8 @@ impl EventStream {
                 progress.history_active.store(true, Ordering::Release);
                 id
             }
-            // A replacement stream starts at the current id: the stream it replaces
-            // is flushed synchronously when dropped right after this, so its events
-            // are delivered and its resume point is carried over (`prev_latest`), and
-            // changes in newly watched folders from before now are covered by the
-            // config scan that comes with them.
+            // Only live events: whatever happened before is covered otherwise (a
+            // startup scan, or the full scan that follows an abandoned replay).
             None => current_event_id().max(prev_latest),
         };
         progress.latest_id.store(initial, Ordering::Release);
@@ -320,6 +317,19 @@ impl EventStream {
                 Err(std::io::Error::other("FSEvents thread ended unexpectedly"))
             }
         }
+    }
+
+    /// Start a stream that takes over from one about to be dropped.
+    ///
+    /// It replays the history from the current event id instead of starting "now":
+    /// ids are given when an event reaches FSEvents, and an event that reaches it
+    /// before the new stream is registered would otherwise reach neither stream if
+    /// the old one is stopped first. Events up to that id are delivered by the old
+    /// stream when it is dropped (flushed), later ones by this one, some by both.
+    /// Changes in newly watched folders from before now are covered by the config
+    /// scan that comes with them.
+    pub fn start_replacement(roots: &[Root], sink: Sink) -> std::io::Result<Option<EventStream>> {
+        Self::start(roots, sink, Some(current_event_id()), 0)
     }
 
     pub fn progress(&self) -> &Arc<StreamProgress> {
@@ -582,6 +592,90 @@ mod tests {
         assert!(own.is_none(), "own rename should be filtered: {own:?}");
 
         drop(stream);
+    }
+
+    fn test_stream(dir: &Path) -> (EventStream, mpsc::Receiver<Batch>) {
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let sink = Sink {
+            tx,
+            overflow: Arc::new(AtomicBool::new(false)),
+        };
+        let root = Root {
+            path: dir.to_path_buf(),
+            recursive: true,
+        };
+        let stream = EventStream::start(&[root], sink, None, 0).unwrap().unwrap();
+        (stream, rx)
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Batch>) -> Vec<RawEvent> {
+        let mut out = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            out.extend(batch);
+        }
+        out
+    }
+
+    /// Replacing a stream loses nothing: an event from right before the swap is
+    /// delivered by the old stream or the new one, and the new stream's resume
+    /// point does not pass it. (With a new stream that starts "now", about one swap
+    /// in a few hundred lost the event here.)
+    #[test]
+    fn replacing_a_stream_loses_no_event() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let (mut by_old, mut by_new) = (0, 0);
+        let mut slowest = Duration::ZERO;
+        for round in 0..20 {
+            let (old, mut old_rx) = test_stream(&dir);
+            thread::sleep(Duration::from_millis(50));
+            let file = dir.join(format!("\u{1100}\u{1161}{round}"));
+            Command::new("touch").arg(&file).status().unwrap();
+            // As `replace_stream` does: start the new one, then drop the old one.
+            let (tx, mut new_rx) = mpsc::channel(CHANNEL_CAPACITY);
+            let sink = Sink {
+                tx,
+                overflow: Arc::new(AtomicBool::new(false)),
+            };
+            let root = Root {
+                path: dir.clone(),
+                recursive: true,
+            };
+            let new = EventStream::start_replacement(&[root], sink)
+                .unwrap()
+                .unwrap();
+            let new_start = new.progress().latest_id.load(Ordering::Acquire);
+            drop(old);
+            let old_events = drain(&mut old_rx);
+            let swapped = Instant::now();
+            let deadline = swapped + Duration::from_secs(10);
+            let mut new_events = Vec::new();
+            while Instant::now() < deadline && !new_events.iter().any(|e: &RawEvent| e.path == file)
+            {
+                thread::sleep(Duration::from_millis(20));
+                new_events.extend(drain(&mut new_rx));
+            }
+            let old_has = old_events.iter().find(|e| e.path == file);
+            let new_has = new_events.iter().find(|e| e.path == file);
+            match (old_has, new_has) {
+                (Some(_), _) => by_old += 1,
+                (None, Some(e)) => {
+                    slowest = slowest.max(swapped.elapsed());
+                    // A resume point saved right after the swap must not pass it.
+                    assert!(
+                        e.id > new_start,
+                        "round {round}: resume point {new_start} passes event {}",
+                        e.id
+                    );
+                    by_new += 1;
+                }
+                (None, None) => panic!("round {round}: event lost in the swap"),
+            }
+            drop(new);
+        }
+        eprintln!(
+            "delivered by the old stream: {by_old}, by the new one: {by_new} (slowest {slowest:?})"
+        );
     }
 
     #[test]

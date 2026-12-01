@@ -696,14 +696,13 @@ fn abort_replay(
 /// started (the old one keeps running), else whether a history replay was cut short
 /// (the caller then aborts it).
 ///
-/// The new stream starts before the old one stops, so nothing falls in between. The
-/// old one is flushed and stopped before this returns: the new stream's resume point
-/// starts from the old one's, which must not move past events the old stream has not
-/// delivered yet. Only during a replay is the old stream abandoned instead, since it
-/// may still hold a long history; the replay is then given up.
+/// The new stream starts before the old one stops and picks up where FSEvents is now
+/// (see `EventStream::start_replacement`). The old one is flushed and stopped before
+/// this returns, so its events are in the channel before anything newer. Only during
+/// a replay is the old stream abandoned instead, since it may still hold a long
+/// history; the replay is then given up.
 fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<bool> {
-    let latest = active.latest_id();
-    match EventStream::start(&roots, sink.clone(), None, latest) {
+    match EventStream::start_replacement(&roots, sink.clone()) {
         Ok(stream) => {
             let old = std::mem::replace(&mut active.stream, stream);
             let mut replay_cut = false;
@@ -1310,6 +1309,32 @@ mod tests {
         );
         assert_eq!(active.entries.len(), 1);
         assert_eq!(active.epoch, 4);
+    }
+
+    #[test]
+    fn failed_stream_update_is_retried() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let sink = test_sink();
+        let config = config_of(&[(dir.as_path(), PathAction::Watch)], &[]);
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
+        // As left by a failed update: entries applied, the stream still on the old
+        // (here: no) folders.
+        let mut active = empty_active(0);
+        active.entries = config.active_entries();
+        active.stream_failed = true;
+        retry_stream(&mut active, &queue, &sink);
+        assert!(!active.stream_failed);
+        assert!(active.stream.is_some());
+        assert_eq!(active.roots, watch_roots(&active.entries));
+        assert_eq!(
+            queue.pending_jobs(),
+            vec![format!("{:?}", ScanJob::Tree(dir.clone()))]
+        );
+        // Nothing left to retry.
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
+        retry_stream(&mut active, &queue, &sink);
+        assert!(queue.pending_jobs().is_empty());
     }
 
     #[test]
