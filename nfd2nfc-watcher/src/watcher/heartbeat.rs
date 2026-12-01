@@ -96,8 +96,10 @@ pub(super) fn spawn_heartbeat_task(
 }
 
 /// How long the binary must stay missing before the watcher takes it as removed.
-/// A rebuild or an upgrade may delete the file before putting the new one in place;
-/// waiting costs nothing, while a wrong cleanup unregisters the service.
+/// A rebuild may delete the file before putting the new one in place; waiting costs
+/// nothing, while a wrong cleanup unregisters the service. It does not cover
+/// `brew upgrade`, which unlinks the old version before building the new one: the
+/// service is unregistered, and the TUI registers and starts it again when it starts.
 const BINARY_GONE_AFTER: Duration = Duration::from_secs(2);
 
 /// Whether the binary counts as removed: missing at this check and at an earlier
