@@ -121,7 +121,8 @@ pub fn get_actual_file_name(path: &Path) -> Result<String, NormalizerError> {
     request.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     request.commonattr = libc::ATTR_CMN_NAME;
 
-    /// u32 total length + attrreference_t + the name (NAME_MAX UTF-8 bytes + NUL).
+    /// u32 total length + attrreference_t + the name (NAME_MAX is 255 UTF-16 units,
+    /// up to 765 UTF-8 bytes, + NUL), with room to spare.
     #[repr(C, align(8))]
     struct NameBuf([u8; 4 + 8 + 1024 + 8]);
     let mut buf = NameBuf([0; 4 + 8 + 1024 + 8]);
@@ -171,8 +172,9 @@ pub enum SkipReason {
     /// Case-sensitive APFS keeps a name in the form it was created in: renaming it to
     /// another Unicode form of the same name changes nothing.
     CaseSensitive,
-    /// The volume reported success but still shows the old form of the name (exFAT,
-    /// FAT and UDF show names decomposed on macOS whatever is stored).
+    /// The volume shows the old form of the name: exFAT, FAT and UDF show names
+    /// decomposed on macOS whatever is stored, and other local volumes are found out
+    /// when a rename reports success but the old name stays.
     NotKept,
 }
 
@@ -214,7 +216,8 @@ enum VolumeKind {
     Normal,
     Hfs,
     CaseSensitive,
-    /// A rename reported success but the volume kept the old name.
+    /// The volume shows or keeps the old name form (exFAT, FAT, UDF; or seen after a
+    /// rename).
     NotKept,
 }
 
@@ -309,8 +312,11 @@ fn volume_kind(volume: &Volume, dir: &Path) -> VolumeKind {
     let kind = match (apfs, cached) {
         (Some(kind), _) => kind,
         (None, Some(kind)) => return kind,
-        (None, None) if volume.key.fstype == "hfs" => VolumeKind::Hfs,
-        (None, None) => VolumeKind::Normal,
+        (None, None) => match volume.key.fstype.as_str() {
+            "hfs" => VolumeKind::Hfs,
+            "exfat" | "msdos" | "udf" => VolumeKind::NotKept,
+            _ => VolumeKind::Normal,
+        },
     };
     if cached != Some(kind) {
         warn_volume(&volume.key, kind);
@@ -434,6 +440,30 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
         }
     }
     RenameOutcome::Renamed(new_path)
+}
+
+/// What [`rename_checked`] would do, without renaming (dry runs): the item is
+/// looked up, then the volume and a different item that has the new name are
+/// checked. A volume that keeps the old name is known only once a rename shows it,
+/// unless its file system type tells.
+fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
+    let source = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RenameOutcome::Gone,
+        Err(e) => return RenameOutcome::Failed(e),
+    };
+    if let Some(reason) =
+        volume_of(source.dev(), dir).and_then(|v| volume_kind(&v, dir).skip_reason())
+    {
+        return RenameOutcome::Skipped(reason);
+    }
+    let new_path = dir.join(new_name);
+    match fs::symlink_metadata(&new_path) {
+        Ok(t) if (t.dev(), t.ino()) != (source.dev(), source.ino()) => {
+            RenameOutcome::Skipped(SkipReason::TargetExists)
+        }
+        _ => RenameOutcome::Renamed(new_path),
+    }
 }
 
 enum Refused {
@@ -597,39 +627,42 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
     let (result, new_path) = match original_name {
         Some(name) if walk.target.needs_conversion(name) => {
             let new_name = walk.target.convert(name);
-            if walk.dry_run {
-                (
-                    Ok(Some(ConversionResult {
-                        from: path.clone(),
-                        to: path.with_file_name(&new_name),
-                    })),
-                    path,
-                )
+            let outcome = if walk.dry_run {
+                predict_rename(dir, &path, &new_name)
             } else {
-                match rename_checked(&path, &new_name) {
-                    RenameOutcome::Renamed(renamed_path) => (
+                rename_checked(&path, &new_name)
+            };
+            match outcome {
+                RenameOutcome::Renamed(renamed_path) => {
+                    // A dry run walks the folder under the name it still has.
+                    let walk_path = if walk.dry_run {
+                        path.clone()
+                    } else {
+                        renamed_path.clone()
+                    };
+                    (
                         Ok(Some(ConversionResult {
-                            from: path.clone(),
-                            to: renamed_path.clone(),
+                            from: path,
+                            to: renamed_path,
                         })),
-                        renamed_path,
-                    ),
-                    RenameOutcome::Gone => return EntryOutcome::Processed(Ok(None), None),
-                    RenameOutcome::Skipped(reason) => (
-                        Err(ConversionError {
-                            path: path.clone(),
-                            error: reason.to_string(),
-                        }),
-                        path,
-                    ),
-                    RenameOutcome::Failed(e) => (
-                        Err(ConversionError {
-                            path: path.clone(),
-                            error: e.to_string(),
-                        }),
-                        path,
-                    ),
+                        walk_path,
+                    )
                 }
+                RenameOutcome::Gone => return EntryOutcome::Processed(Ok(None), None),
+                RenameOutcome::Skipped(reason) => (
+                    Err(ConversionError {
+                        path: path.clone(),
+                        error: reason.to_string(),
+                    }),
+                    path,
+                ),
+                RenameOutcome::Failed(e) => (
+                    Err(ConversionError {
+                        path: path.clone(),
+                        error: e.to_string(),
+                    }),
+                    path,
+                ),
             }
         }
         _ => (Ok(None), path),
@@ -650,14 +683,16 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
 /// Normalize filenames in a directory to the target normalization form.
 ///
 /// If `recursive` is true, subdirectories are also processed.
-/// Symlinks and directories on different filesystems are skipped. A folder is read
+/// Symlinks are not followed (their own names are converted), and folders on other
+/// volumes are not entered. A folder is read
 /// only if it is still the one that was found (not replaced by a symlink or by
 /// another folder meanwhile), and folders whose contents are not downloaded are not
 /// read at all; they are reported in `not_downloaded`.
 /// Items matching `protect` (judged relative to `target_folder`) are neither renamed
 /// nor descended into; they are reported in `skipped`. Pass `ProtectRules::empty()`
 /// to disable protection.
-/// With `dry_run`, nothing is renamed and `converted` lists what would be.
+/// With `dry_run`, nothing is renamed: `converted` lists what would be, and `errors`
+/// the items that would be skipped for their volume or an existing name.
 pub fn normalize_directory(
     target_folder: &Path,
     recursive: bool,
@@ -803,6 +838,28 @@ mod tests {
         set_before_read(None);
         assert!(result.unwrap().converted.is_empty());
         assert_eq!(nfd_names_under(&outside), 1);
+    }
+
+    /// Volumes that are never renamed on are known from their file system type.
+    #[test]
+    fn volume_kind_by_file_system_type() {
+        let kind = |fstype: &str, n: u64| {
+            let volume = Volume {
+                key: VolumeKey {
+                    dev: u64::MAX - n,
+                    fstype: fstype.to_string(),
+                    mount: PathBuf::from(format!("/nonexistent/volume-kind-test-{n}")),
+                },
+                local: true,
+            };
+            volume_kind(&volume, Path::new("/nonexistent"))
+        };
+        assert_eq!(kind("exfat", 1), VolumeKind::NotKept);
+        assert_eq!(kind("msdos", 2), VolumeKind::NotKept);
+        assert_eq!(kind("udf", 3), VolumeKind::NotKept);
+        assert_eq!(kind("hfs", 4), VolumeKind::Hfs);
+        assert_eq!(kind("smbfs", 5), VolumeKind::Normal);
+        assert_eq!(VolumeKind::NotKept.skip_reason(), Some(SkipReason::NotKept));
     }
 
     /// A dry run lists exactly what the conversion then renames.
