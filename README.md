@@ -128,6 +128,8 @@ nfd2nfc log show [--last 30m] [--json]
 nfd2nfc log stream [--json]
 ```
 
+Commands exit with status 1 on an error, including a conversion that leaves some items unconverted (the report, or JSON, is still printed).
+
 Example:
 
 ```

@@ -86,6 +86,18 @@ impl Home {
         })
     }
 
+    /// Run a command that must fail but still print JSON (a conversion with errors).
+    fn json_failing(&self, args: &[&str]) -> Value {
+        let out = self.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} should fail");
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{args:?} printed no JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
     /// Run a command that must fail; returns its error output.
     fn fails(&self, args: &[&str]) -> String {
         let out = self.run(args);
@@ -435,6 +447,45 @@ fn convert_dry_run_matches_conversion() {
         "--json",
     ]);
     assert_eq!(again["count"], 0);
+}
+
+#[test]
+fn convert_errors_exit_with_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let w = home.join("w");
+    let ro = w.join("ro");
+    fs::create_dir_all(&ro).unwrap();
+    fs::write(w.join(nfd("한글.txt")), "").unwrap();
+    fs::write(ro.join(nfd("잠김.txt")), "").unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // The dry run cannot tell that the folder refuses renames.
+    let preview = home.json(&[
+        "convert",
+        "~/w",
+        "--mode",
+        "recursive",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(preview["count"], 2);
+
+    let done = home.json_failing(&["convert", "~/w", "--mode", "recursive", "--json"]);
+    assert_eq!(done["count"], 1);
+    assert_eq!(done["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        done["errors"][0]["path"],
+        format!("~/w/ro/{}", nfd("잠김.txt"))
+    );
+
+    let err = home.fails(&["convert", "~/w", "--mode", "recursive"]);
+    assert!(
+        err.contains("Error: 1 item could not be converted"),
+        "{err}"
+    );
+
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]

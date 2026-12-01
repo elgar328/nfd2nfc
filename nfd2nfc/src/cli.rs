@@ -1235,6 +1235,21 @@ fn print_errors(errors: &[normalizer::ConversionError]) {
     }
 }
 
+/// Exit with an error (after the report is printed) when items could not be
+/// converted, so scripts can tell.
+fn conversion_result(errors: usize, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if errors == 0 {
+        return Ok(());
+    }
+    let items = if errors == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{errors} items")
+    };
+    let verb = if dry_run { "cannot" } else { "could not" };
+    Err(format!("{items} {verb} be converted").into())
+}
+
 fn cmd_convert_dry_run(
     path: &Path,
     mode: ConvertMode,
@@ -1299,7 +1314,7 @@ fn cmd_convert_dry_run(
         print_skipped(&skipped, &not_downloaded);
     }
 
-    Ok(())
+    conversion_result(errors.len(), true)
 }
 
 fn cmd_convert_execute(
@@ -1376,6 +1391,7 @@ fn cmd_convert_execute(
                 }
                 print_skipped(&skipped, &not_downloaded);
             }
+            conversion_result(result.errors.len(), false)?;
         }
     }
 
