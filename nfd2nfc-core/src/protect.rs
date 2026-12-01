@@ -8,7 +8,6 @@
 //! target), so a location that the user explicitly selected is never blocked by
 //! patterns that match its ancestors.
 
-use crate::constants::HOME_DIR;
 use crate::utils::{expand_tilde, prefer_firmlink_path};
 use std::fmt;
 use std::fs;
@@ -162,14 +161,6 @@ pub(crate) fn norm_name(name: &str) -> String {
     norm(name)
 }
 
-fn expand_pattern_path(s: &str) -> PathBuf {
-    if s == "~" {
-        HOME_DIR.clone()
-    } else {
-        expand_tilde(s)
-    }
-}
-
 /// Canonicalize the longest existing ancestor of `path` and append the remaining
 /// components, so that a pattern for a path that does not exist yet still matches
 /// canonical paths once it is created. Returns (resolved path, whether it exists).
@@ -292,7 +283,7 @@ impl ProtectPattern {
                 self.status = PatternStatus::Active;
             }
             Some(PatternKind::Path) => {
-                let expanded = expand_pattern_path(&cleaned);
+                let expanded = expand_tilde(&cleaned);
                 let (resolved, exists) = resolve_path(&expanded);
                 self.key = path_key(&resolved);
                 self.resolved = Some(resolved);
@@ -536,6 +527,7 @@ impl ProtectRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::HOME_DIR;
 
     /// The incremental checks used by the scanner agree with `check`.
     #[test]

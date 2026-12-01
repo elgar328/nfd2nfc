@@ -2,7 +2,9 @@ use crate::constants::HOME_DIR;
 use std::path::{Path, PathBuf};
 
 pub fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(stripped) = path.strip_prefix("~/") {
+    if path == "~" {
+        HOME_DIR.clone()
+    } else if let Some(stripped) = path.strip_prefix("~/") {
         HOME_DIR.join(stripped)
     } else {
         PathBuf::from(path)
@@ -32,6 +34,9 @@ pub fn prefer_firmlink_path(path: PathBuf) -> PathBuf {
 
 pub fn abbreviate_home_path(path: &Path) -> String {
     if let Ok(rest) = path.strip_prefix(&*HOME_DIR) {
+        if rest.as_os_str().is_empty() {
+            return "~".to_string();
+        }
         format!("~/{}", rest.display())
     } else {
         path.display().to_string()
@@ -182,6 +187,15 @@ mod tests {
             plist_program_path("<key>ProgramArguments</key><string>"),
             None
         );
+    }
+
+    #[test]
+    fn home_is_written_as_tilde() {
+        assert_eq!(expand_tilde("~"), *HOME_DIR);
+        assert_eq!(expand_tilde("~/a"), HOME_DIR.join("a"));
+        assert_eq!(expand_tilde("~a"), PathBuf::from("~a"));
+        assert_eq!(abbreviate_home_path(&HOME_DIR), "~");
+        assert_eq!(abbreviate_home_path(&HOME_DIR.join("a")), "~/a");
     }
 
     #[test]

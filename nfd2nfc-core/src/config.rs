@@ -139,7 +139,7 @@ fn missing_path(raw: &str, canonical: Option<&Path>) -> Option<PathBuf> {
     if canonical.is_some() {
         return None;
     }
-    let expanded = expand_tilde(raw.trim());
+    let expanded = expand_tilde(raw);
     expanded
         .is_absolute()
         .then(|| protect::resolve_path(&expanded).0)
@@ -213,8 +213,7 @@ fn io_error_to_status(e: &std::io::Error) -> PathStatus {
 /// A relative path (or empty text) is Not found: it would depend on the current
 /// directory of whichever process reads the config.
 pub(crate) fn validate_path(path_str: &str) -> (Option<PathBuf>, PathStatus) {
-    let trimmed = path_str.trim();
-    let expanded = expand_tilde(trimmed);
+    let expanded = expand_tilde(path_str);
     if !expanded.is_absolute() {
         return (None, PathStatus::NotFound);
     }
@@ -237,7 +236,7 @@ pub(crate) fn validate_path(path_str: &str) -> (Option<PathBuf>, PathStatus) {
 
 /// Sort entries by their expanded path (stable, so duplicates keep their file order).
 fn sort_paths(entries: &mut [PathEntry]) {
-    entries.sort_by_cached_key(|e| expand_tilde(e.raw.trim()));
+    entries.sort_by_cached_key(|e| expand_tilde(&e.raw));
 }
 
 /// Build processing order: indices sorted by canonical path length (shortest first),
@@ -504,7 +503,7 @@ pub fn explain(path: &Path, config: &Config) -> Decision {
 /// parent folder resolved through symlinks (the last component is kept as typed,
 /// so a symlink is judged by its own name).
 pub fn resolve_check_path(raw: &str) -> PathBuf {
-    let expanded = expand_tilde(raw.trim());
+    let expanded = expand_tilde(raw);
     let absolute = if expanded.is_absolute() {
         expanded
     } else {
@@ -882,12 +881,12 @@ impl Config {
     /// Compares canonical paths, or expanded paths when either does not exist.
     pub fn find_path(&self, raw: &str) -> Option<usize> {
         let (canonical, _) = validate_path(raw);
-        let expanded = expand_tilde(raw.trim());
+        let expanded = expand_tilde(raw);
         self.paths
             .iter()
             .position(|e| match (&canonical, &e.canonical) {
                 (Some(a), Some(b)) => a == b,
-                _ => expand_tilde(e.raw.trim()) == expanded,
+                _ => expand_tilde(&e.raw) == expanded,
             })
     }
 
@@ -1279,6 +1278,30 @@ mod tests {
             assert_eq!(entry.status, PathStatus::NotFound, "{raw:?}");
             assert_eq!(entry.canonical, None, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn path_text_is_taken_as_written() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(root.join("proj")).unwrap();
+        fs::create_dir(root.join("proj ")).unwrap();
+        let spaced = format!("{}/proj ", root.display());
+        let entry = PathEntry::from_raw(spaced.clone(), Watch);
+        assert_eq!(entry.canonical, Some(root.join("proj ")));
+
+        let config = Config {
+            paths: vec![PathEntry::new(root.join("proj"), Watch)],
+            protect: Vec::new(),
+        };
+        assert_eq!(
+            config.find_path(&format!("{}/proj", root.display())),
+            Some(0)
+        );
+        assert_eq!(config.find_path(&spaced), None);
+        // Leading space: relative text, not the folder.
+        let leading = PathEntry::from_raw(format!(" {}", root.join("proj").display()), Watch);
+        assert_eq!(leading.status, PathStatus::NotFound);
     }
 
     #[test]
