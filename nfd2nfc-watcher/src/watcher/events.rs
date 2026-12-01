@@ -1,0 +1,310 @@
+//! Events from the stream: merged per path over a debounce window, then converted
+//! or queued for a scan. Work in flight is counted so stopping can wait for it.
+
+use crate::fsevents::{self, Batch, name_needs_conversion};
+use crate::handler::{self, Handled};
+use crate::scanner::{Kind, ScanQueue, dropped_jobs, rescan_jobs};
+use log::debug;
+use nfd2nfc_core::config;
+use nfd2nfc_core::scan::ScanRules;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::spawn;
+use tokio::sync::Semaphore;
+
+/// What the events for one path reported, merged over a debounce window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seen {
+    pub flags: u32,
+}
+
+/// What `merge_batch` found besides the merged paths: places where changes may have
+/// gone unreported.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Merged {
+    /// Dropped-event notices.
+    pub dropped: Vec<PathBuf>,
+    /// Watch roots that were moved, replaced or deleted.
+    pub root_changed: Vec<PathBuf>,
+}
+
+impl Merged {
+    pub fn is_empty(&self) -> bool {
+        self.dropped.is_empty() && self.root_changed.is_empty()
+    }
+}
+
+/// Merge a batch into the pending map.
+///
+/// Flags of the same path are OR-ed, so a later event never hides what an earlier
+/// one reported. Every folder that was renamed, created or cloned is scanned later,
+/// wherever it came from.
+pub(crate) fn merge_batch(pending: &mut HashMap<PathBuf, Seen>, batch: Batch) -> Merged {
+    let mut merged = Merged::default();
+    for event in batch {
+        if event.has(fsevents::DROPPED) {
+            merged.dropped.push(event.path);
+            continue;
+        }
+        if event.has(fsevents::ROOT_CHANGED) {
+            merged.root_changed.push(event.path);
+            continue;
+        }
+        pending.entry(event.path).or_default().flags |= event.flags;
+    }
+    merged
+}
+
+/// Note that this run may have missed something, so its resume point must not be
+/// saved (the next start scans in full).
+pub(super) fn mark_dirty(dirty: &AtomicBool, reason: &str) {
+    if !dirty.swap(true, Ordering::AcqRel) {
+        debug!("The next start will scan in full: {}", reason);
+    }
+}
+
+/// Counts a task from before it is spawned until it ends. A task that ends without
+/// calling `done` (it panicked or was cancelled) marks the run dirty: its work may
+/// be unfinished.
+struct InFlight {
+    count: Arc<AtomicUsize>,
+    dirty: Arc<AtomicBool>,
+    done: bool,
+}
+
+impl InFlight {
+    fn new(h: &Handling) -> InFlight {
+        h.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlight {
+            count: h.in_flight.clone(),
+            dirty: h.dirty.clone(),
+            done: false,
+        }
+    }
+
+    fn done(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        // Marked before the count drops, which `resume_state` reads first.
+        if !self.done {
+            mark_dirty(&self.dirty, "a task ended unexpectedly");
+        }
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Run blocking work off the event loop, counted as in flight.
+pub(super) fn spawn_counted(h: &Handling, f: impl FnOnce() + Send + 'static) {
+    let in_flight = InFlight::new(h);
+    tokio::task::spawn_blocking(move || {
+        f();
+        in_flight.done();
+    });
+}
+
+/// What event handling needs besides the rules.
+pub(crate) struct Handling {
+    pub queue: ScanQueue,
+    pub semaphore: Arc<Semaphore>,
+    pub in_flight: Arc<AtomicUsize>,
+    pub dirty: Arc<AtomicBool>,
+}
+
+/// A folder that may have arrived, to be checked off the event loop:
+/// (path, reported as created only).
+type ArrivalCheck = (PathBuf, bool);
+
+/// Handle the merged events of one path. Returns a folder to check for an arrival
+/// scan (it touches the disk, so the caller batches these off the event loop).
+#[must_use]
+pub(super) fn process_path(
+    path: PathBuf,
+    seen: Seen,
+    rules: &ScanRules,
+    h: &Handling,
+) -> Option<ArrivalCheck> {
+    let queue = &h.queue;
+    let flags = seen.flags;
+    let arrived = flags & fsevents::IS_DIR != 0
+        && flags & (fsevents::CREATED | fsevents::RENAMED | fsevents::CLONED) != 0;
+    let created_only =
+        flags & fsevents::CREATED != 0 && flags & (fsevents::RENAMED | fsevents::CLONED) == 0;
+    // Its contents are scanned where a watch rule applies inside it (a top-level
+    // entry's own folder, replaced at the same path, gets its direct items scanned).
+    let scan_inside = arrived && rules.governing(&path).is_some_and(|e| e.action.is_watch());
+
+    let needs = name_needs_conversion(&path);
+    if needs && config::kept_for_entry(&path, rules.entries(), rules.protect()) {
+        config::note_kept_folder(&path);
+    }
+    if needs && config::should_convert(&path, rules.entries(), rules.protect()) {
+        let sem = h.semaphore.clone();
+        let queue = queue.clone();
+        let dirty = h.dirty.clone();
+        let in_flight = InFlight::new(h);
+        spawn(async move {
+            let _permit = sem.acquire_owned().await.unwrap();
+            // The rules are checked again right before renaming: they may have
+            // changed while this task waited.
+            let handled = handler::handle_event(path.clone(), queue.rules().clone()).await;
+            if let Handled::Unchanged { failed: true } = handled {
+                mark_dirty(&dirty, "a name could not be converted");
+            }
+            if scan_inside {
+                let queue = queue.clone();
+                let arrived = match handled {
+                    Handled::Renamed(new) => Some(new),
+                    // Not renamed (e.g. skipped): its contents still need a look.
+                    Handled::Unchanged { .. } => Some(path),
+                    Handled::Gone => None,
+                };
+                if let Some(dir) = arrived {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        queue.request_arrival(dir, created_only)
+                    })
+                    .await;
+                }
+            }
+            in_flight.done();
+        });
+        None
+    } else if scan_inside {
+        Some((path, created_only))
+    } else {
+        None
+    }
+}
+
+/// Queue arrival scans for the folders that still exist, off the event loop.
+pub(super) fn spawn_arrival_checks(checks: Vec<ArrivalCheck>, h: &Handling) {
+    if checks.is_empty() {
+        return;
+    }
+    let queue = h.queue.clone();
+    spawn_counted(h, move || {
+        for (path, created_only) in checks {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                queue.request_arrival(path, created_only);
+            }
+        }
+    });
+}
+
+/// Queue rescans for places where changes may have gone unreported, off the event
+/// loop (finding the jobs looks at the disk).
+pub(super) fn spawn_rescans(merged: Merged, h: &Handling) {
+    if merged.is_empty() {
+        return;
+    }
+    let queue = h.queue.clone();
+    spawn_counted(h, move || {
+        let (_, rules) = queue.rules().snapshot();
+        let jobs = merged
+            .dropped
+            .iter()
+            .flat_map(|p| dropped_jobs(p, &rules))
+            .chain(
+                merged
+                    .root_changed
+                    .iter()
+                    .flat_map(|p| rescan_jobs(Some(p), &rules)),
+            );
+        for job in jobs {
+            queue.request(job, Kind::Rescan);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsevents::{CREATED, IS_DIR, MUST_SCAN_SUBDIRS, RENAMED, ROOT_CHANGED, RawEvent};
+    use nfd2nfc_core::config::Config;
+    use nfd2nfc_core::scan::RulesCell;
+    use std::path::Path;
+
+    fn ev(path: &Path, flags: u32, id: u64) -> RawEvent {
+        RawEvent {
+            path: path.to_path_buf(),
+            flags,
+            id,
+        }
+    }
+
+    fn test_handling() -> Handling {
+        Handling {
+            queue: ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&Config::default())))),
+            semaphore: Arc::new(Semaphore::new(1)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn finished_task_leaves_the_run_clean() {
+        let h = test_handling();
+        let in_flight = InFlight::new(&h);
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 1);
+        in_flight.done();
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+        assert!(!h.dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn panicking_blocking_task_marks_the_run_dirty() {
+        let h = test_handling();
+        let in_flight = InFlight::new(&h);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _in_flight = in_flight;
+            panic!("test panic");
+        }));
+        assert!(result.is_err());
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+        assert!(h.dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn panicking_async_task_marks_the_run_dirty() {
+        let h = test_handling();
+        let in_flight = InFlight::new(&h);
+        let task = spawn(async move {
+            tokio::task::yield_now().await;
+            if std::hint::black_box(true) {
+                panic!("test panic");
+            }
+            in_flight.done();
+        });
+        assert!(task.await.is_err());
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+        assert!(h.dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn merges_flags_and_collects_rescans() {
+        let new = PathBuf::from("/w/new");
+        let old = PathBuf::from("/w/old");
+        let mut pending = HashMap::new();
+        let merged = merge_batch(
+            &mut pending,
+            vec![
+                ev(&new, CREATED, 1),
+                ev(&new, IS_DIR, 2),
+                ev(Path::new("/"), MUST_SCAN_SUBDIRS, 3),
+                ev(Path::new("/w"), ROOT_CHANGED, 4),
+                ev(&old, RENAMED | IS_DIR, 5),
+                ev(&new, RENAMED | IS_DIR, 6),
+            ],
+        );
+        assert_eq!(merged.dropped, vec![PathBuf::from("/")]);
+        assert_eq!(merged.root_changed, vec![PathBuf::from("/w")]);
+        assert_eq!(pending[&new].flags, CREATED | IS_DIR | RENAMED);
+        // Both halves of a rename are kept; the new path gets its scan.
+        assert_eq!(pending[&old].flags, RENAMED | IS_DIR);
+    }
+}
