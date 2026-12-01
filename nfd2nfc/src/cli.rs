@@ -555,7 +555,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                 "path": abbreviate_home_path(&path),
                 "decision": kind,
                 "entry_index": entry.map(|i| i + 1),
-                "entry_path": entry.map(|i| config.paths[i].raw.clone()),
+                "entry_path": entry.map(|i| abbreviate_path_str(&config.paths[i].raw)),
                 "pattern": pattern,
                 "nfd": nfd,
             }));
