@@ -413,6 +413,19 @@ fn poll_fda_result() -> &'static str {
 
 // === Watcher ===
 
+/// Prepare the plist and start the watcher. Preparing it already loads the service
+/// when there was no plist (or only the legacy one); then only the start is confirmed.
+fn start_watcher() -> Result<(), String> {
+    let loaded = daemon_controller::ensure_plist_up_to_date()
+        .map_err(|e| format!("Failed to prepare plist: {}", e))?;
+    if loaded {
+        daemon_controller::confirm_watcher_started()
+    } else {
+        daemon_controller::try_start_watcher()
+    }
+    .map_err(|e| format!("Failed to start watcher: {}", e))
+}
+
 fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         WatcherAction::Start => {
@@ -420,10 +433,7 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
                 println!("Watcher is already running.");
                 return Ok(());
             }
-            daemon_controller::ensure_plist_up_to_date()
-                .map_err(|e| format!("Failed to prepare plist: {}", e))?;
-            daemon_controller::try_start_watcher()
-                .map_err(|e| format!("Failed to start watcher: {}", e))?;
+            start_watcher()?;
             println!("Watcher started.");
         }
         WatcherAction::Stop => {
@@ -441,10 +451,7 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
                 daemon_controller::try_stop_watcher()
                     .map_err(|e| format!("Failed to stop watcher: {}", e))?;
             }
-            daemon_controller::ensure_plist_up_to_date()
-                .map_err(|e| format!("Failed to prepare plist: {}", e))?;
-            daemon_controller::try_start_watcher()
-                .map_err(|e| format!("Failed to start watcher: {}", e))?;
+            start_watcher()?;
             if was_running {
                 println!("Watcher restarted.");
             } else {

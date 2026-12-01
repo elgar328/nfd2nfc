@@ -109,8 +109,11 @@ fn load_service(action_desc: &str) -> Result<(), String> {
 
 fn launch_watcher_and_confirm() -> Result<(), String> {
     load_service("start watcher")?;
+    confirm_watcher_started()
+}
 
-    // Wait for heartbeat file to be created/updated (max 5 seconds).
+/// Wait until a watcher that was just loaded writes its heartbeat (max 5 seconds).
+pub fn confirm_watcher_started() -> Result<(), String> {
     for _ in 0..250 {
         std::thread::sleep(Duration::from_millis(20));
         if check_heartbeat_fresh(HEARTBEAT_MAX_AGE) {
@@ -285,15 +288,18 @@ fn reload_needed(plist_changed: bool, running: bool, running_version: Option<&st
 /// - Plist exists: rewrite it if it differs, and reload a running watcher if needed
 ///   (see `reload_needed`)
 /// - Plist missing: generate and load (first install)
-pub fn ensure_plist_up_to_date() -> Result<(), String> {
+///
+/// Returns whether it loaded the service, so a caller about to start the watcher
+/// only has to confirm the start (loading it again would stop the one starting).
+pub fn ensure_plist_up_to_date() -> Result<bool, String> {
     if migrate_legacy_plist()? {
-        return Ok(());
+        return Ok(true);
     }
 
     if is_plist_installed() {
         // Without a watcher binary there is nothing better to write: keep the plist.
         let Ok(content) = plist_content() else {
-            return Ok(());
+            return Ok(false);
         };
         let changed = std::fs::read_to_string(&*PLIST_PATH).ok().as_deref() != Some(&content);
         if changed {
@@ -306,15 +312,16 @@ pub fn ensure_plist_up_to_date() -> Result<(), String> {
             // `unload_watcher_service` first: that disables auto-start, and quitting
             // during its wait would leave the watcher stopped and disabled.
             load_service("reload updated service")?;
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
 
     // Plist missing — first install, generate and start.
     generate_plist()?;
     load_service("start service")?;
 
-    Ok(())
+    Ok(true)
 }
 
 /// Check if the watcher is running by verifying heartbeat file mtime is recent.

@@ -22,7 +22,8 @@ use app::App;
 
 /// Run the TUI. `startup_note` is shown as a toast: (message, is_error).
 pub fn run(startup_note: Option<(String, bool)>) -> Result<(), Box<dyn std::error::Error>> {
-    // Ensure launchd plist is installed and up to date before starting TUI
+    // Ensure launchd plist is installed and up to date before starting TUI (the TUI
+    // shows the watcher status itself, so whether this loaded the service is not used)
     daemon_controller::ensure_plist_up_to_date()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
