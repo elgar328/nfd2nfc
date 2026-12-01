@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use nfd2nfc_core::protect::DEFAULT_PROTECT_PATTERNS;
 use serde_json::Value;
 use tempfile::TempDir;
 use unicode_normalization::UnicodeNormalization;
@@ -187,7 +188,7 @@ fn protect_patterns() {
     // No config file: the defaults.
     let list = home.json(&["config", "protect", "list", "--json"]);
     let list = list.as_array().unwrap();
-    assert_eq!(list.len(), 16);
+    assert_eq!(list.len(), DEFAULT_PROTECT_PATTERNS.len());
     for p in list {
         assert_eq!(keys(p), PATTERN_KEYS);
         let kind = p["type"].as_str().unwrap();
@@ -221,13 +222,22 @@ fn protect_patterns() {
 
     let preview = home.json(&["config", "protect", "reset", "--dry-run", "--json"]);
     assert_eq!(keys(&preview), ["would_set"]);
-    assert_eq!(preview["would_set"].as_array().unwrap().len(), 16);
+    assert_eq!(
+        preview["would_set"].as_array().unwrap().len(),
+        DEFAULT_PROTECT_PATTERNS.len()
+    );
     let list = home.json(&["config", "protect", "list", "--json"]);
-    assert_eq!(list.as_array().unwrap().len(), 17);
+    assert_eq!(
+        list.as_array().unwrap().len(),
+        DEFAULT_PROTECT_PATTERNS.len() + 1
+    );
 
     let reset = home.json(&["config", "protect", "reset", "--json"]);
     assert_eq!(keys(&reset), ["patterns"]);
-    assert_eq!(reset["patterns"].as_array().unwrap().len(), 16);
+    assert_eq!(
+        reset["patterns"].as_array().unwrap().len(),
+        DEFAULT_PROTECT_PATTERNS.len()
+    );
     let list = home.json(&["config", "protect", "list", "--json"]);
     assert_eq!(list, reset["patterns"]);
 }
