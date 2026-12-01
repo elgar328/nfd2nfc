@@ -1179,7 +1179,13 @@ fn cmd_convert(
     let target_val = parse_target(target)?;
     let expanded = expand_tilde(path);
 
-    if !expanded.exists() {
+    // Name mode renames a symlink itself, so a link to a missing item counts too;
+    // folder modes work on what the path leads to.
+    let found = match mode_val {
+        ConvertMode::Name => fs::symlink_metadata(&expanded).is_ok(),
+        ConvertMode::TopLevel | ConvertMode::Recursive => expanded.exists(),
+    };
+    if !found {
         return Err(format!("Path does not exist: {}", path).into());
     }
 

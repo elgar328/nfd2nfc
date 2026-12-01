@@ -524,6 +524,31 @@ fn convert_errors_exit_with_1() {
 }
 
 #[test]
+fn convert_dangling_symlink_name_mode() {
+    let home = Home::new();
+    let w = home.join("w");
+    fs::create_dir_all(&w).unwrap();
+    let link = format!("~/w/{}", nfd("링크"));
+    std::os::unix::fs::symlink("missing", w.join(nfd("링크"))).unwrap();
+
+    let preview = home.json(&["convert", &link, "--dry-run", "--json"]);
+    assert_eq!(preview["count"], 1);
+
+    let done = home.json(&["convert", &link, "--json"]);
+    assert_eq!(done["count"], 1);
+    let names: Vec<String> = fs::read_dir(&w)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["링크"]);
+    assert_eq!(fs::read_link(w.join("링크")).unwrap(), Path::new("missing"));
+
+    // With a trailing slash the path means the link's target, which is missing.
+    let err = home.fails(&["convert", &format!("~/w/{}/", "링크")]);
+    assert!(err.contains("Path does not exist"), "{err}");
+}
+
+#[test]
 fn convert_name_mode() {
     let home = Home::new();
     fs::write(home.path.join(nfd("파일.txt")), "").unwrap();
