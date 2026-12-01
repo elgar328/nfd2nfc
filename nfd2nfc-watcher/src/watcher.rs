@@ -172,15 +172,19 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             debug!("File system event stream started.");
             stream
         }
+        // The heartbeat is removed first, so the TUI and CLI see a stopped watcher
+        // at once instead of waiting for the file to go stale.
         Some(Err(e)) => {
             error!(
                 "Failed to start file system event stream: {}. Exiting normally (exit code 0).",
                 e
             );
+            stop_heartbeat(&heartbeat);
             std::process::exit(0);
         }
         None => {
             error!("Starting the file system event stream failed unexpectedly. Exiting.");
+            stop_heartbeat(&heartbeat);
             std::process::exit(0);
         }
     };
