@@ -295,6 +295,21 @@ impl ScanQueue {
         drop(state);
     }
 
+    /// Whether the startup jobs registered with `on_startup_done` are not done yet.
+    /// The slow lane is checked as well: jobs dropped by `compact` leave it empty
+    /// without a `finish` that would run the callback.
+    pub fn startup_pending(&self) -> bool {
+        let state = self.lock();
+        let slow = &state.lanes[SLOW];
+        let busy = slow.running.is_some() || !slow.pending.is_empty();
+        busy && self
+            .inner
+            .on_startup_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     fn after_change(&self, state: &mut State, rules: &ScanRules) {
         for lane in [FAST, SLOW] {
             if state.lanes[lane].pending.len() > LANE_CAP {
@@ -868,13 +883,16 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let d = done.clone();
         q.on_startup_done(move || d.store(true, Ordering::Release));
+        assert!(q.startup_pending());
         // A config change absorbs the waiting startup job.
         q.request(tree("/w"), Kind::Config);
         let (job, kind, rescan) = q.next_job_now(SLOW).expect("ready");
         assert_eq!(kind, Kind::Config);
+        assert!(q.startup_pending());
         let dir = job.dir().to_path_buf();
         q.finish(SLOW, kind, rescan, &dir, Ok(scan::RunResult::default()));
         assert!(done.load(Ordering::Acquire));
+        assert!(!q.startup_pending());
     }
 
     #[test]
@@ -884,6 +902,7 @@ mod tests {
         let d = done.clone();
         q.on_startup_done(move || d.store(true, Ordering::Release));
         assert!(done.load(Ordering::Acquire));
+        assert!(!q.startup_pending());
     }
 
     #[test]

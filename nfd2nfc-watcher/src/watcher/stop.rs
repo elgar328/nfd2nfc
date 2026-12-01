@@ -92,6 +92,13 @@ async fn save_on_stop(
         resume::discard();
         return;
     }
+    // Saving needs an idle queue, and the startup scan takes far longer than the
+    // drain timeout: waiting for it would only delay the stop.
+    if h.queue.startup_pending() {
+        debug!("Not saving the change history position: the startup scan has not finished.");
+        resume::discard();
+        return;
+    }
     let deadline = Instant::now() + resume::DRAIN_TIMEOUT;
     loop {
         // Events were lost: there is no point in waiting.
