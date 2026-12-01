@@ -5,7 +5,7 @@ use nfd2nfc_core::utils::{HeartbeatInfo, plist_program_path};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static GUI_DOMAIN: LazyLock<String> = LazyLock::new(|| {
     // SAFETY: getuid() is always safe and never fails.
@@ -13,12 +13,70 @@ static GUI_DOMAIN: LazyLock<String> = LazyLock::new(|| {
     format!("gui/{uid}")
 });
 
-/// Stop and remove a service from launchd by label (ignores errors).
-fn bootout_service(label: &str) {
-    let target = format!("{}/{label}", *GUI_DOMAIN);
-    let _ = Command::new("launchctl")
-        .args(["bootout", &target])
-        .output();
+/// How long to wait for launchd to remove a service after `bootout`. A stopping
+/// watcher may finish pending work for up to 3 s, and launchd kills it after its
+/// exit timeout (5 s).
+const BOOTOUT_WAIT: Duration = Duration::from_secs(10);
+const BOOTOUT_POLL: Duration = Duration::from_millis(50);
+
+fn service_target(label: &str) -> String {
+    format!("{}/{label}", *GUI_DOMAIN)
+}
+
+/// Ask launchd to stop and remove a service. Returns immediately, while the process
+/// may still be stopping; the returned text is bootout's error output, if any.
+fn send_bootout(target: &str) -> String {
+    Command::new("launchctl")
+        .args(["bootout", target])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Whether launchd still has the service (also while it is stopping). Any failure
+/// to tell counts as gone, so callers go on as they would without waiting.
+fn service_loaded(target: &str) -> bool {
+    Command::new("launchctl")
+        .args(["print", target])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Call `loaded` until it returns false or `timeout` has passed. True once it is gone.
+fn wait_until_gone(mut loaded: impl FnMut() -> bool, timeout: Duration, step: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !loaded() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(step);
+    }
+}
+
+/// Wait until launchd has removed the service after `send_bootout`: loading it again
+/// before then fails ("Bootstrap failed: 5").
+fn wait_for_removal(target: &str, bootout_err: &str) -> Result<(), String> {
+    if wait_until_gone(|| service_loaded(target), BOOTOUT_WAIT, BOOTOUT_POLL) {
+        return Ok(());
+    }
+    let mut msg = format!(
+        "The watcher service did not stop within {} s",
+        BOOTOUT_WAIT.as_secs()
+    );
+    if !bootout_err.is_empty() {
+        msg.push_str(&format!(" ({bootout_err})"));
+    }
+    Err(msg)
+}
+
+/// Stop and remove a service from launchd by label, and wait until it is gone.
+fn bootout_service(label: &str) -> Result<(), String> {
+    let target = service_target(label);
+    let err = send_bootout(&target);
+    wait_for_removal(&target, &err)
 }
 
 /// Load a service plist into launchd.
@@ -38,13 +96,13 @@ fn bootstrap_service(action_desc: &str) -> Result<(), String> {
 /// Enable or disable the service for auto-start on login (ignores errors).
 fn set_service_enabled(enabled: bool) {
     let subcmd = if enabled { "enable" } else { "disable" };
-    let target = format!("{}/{NFD2NFC_SERVICE_LABEL}", *GUI_DOMAIN);
+    let target = service_target(NFD2NFC_SERVICE_LABEL);
     let _ = Command::new("launchctl").args([subcmd, &target]).output();
 }
 
 /// Clean stale registration, enable, and bootstrap the service.
 fn load_service(action_desc: &str) -> Result<(), String> {
-    bootout_service(NFD2NFC_SERVICE_LABEL);
+    bootout_service(NFD2NFC_SERVICE_LABEL)?;
     set_service_enabled(true);
     bootstrap_service(action_desc)
 }
@@ -63,11 +121,13 @@ fn launch_watcher_and_confirm() -> Result<(), String> {
     Err("Watcher started but heartbeat not detected".to_string())
 }
 
-/// Stop the service and disable auto-start.
+/// Stop the service and disable auto-start, then wait until it has stopped. Auto-start
+/// is disabled before the wait, so quitting during it cannot leave it enabled.
 fn unload_watcher_service() -> Result<(), String> {
-    bootout_service(NFD2NFC_SERVICE_LABEL);
+    let target = service_target(NFD2NFC_SERVICE_LABEL);
+    let err = send_bootout(&target);
     set_service_enabled(false);
-    Ok(())
+    wait_for_removal(&target, &err)
 }
 
 /// Read what the running watcher reports in its heartbeat file. `None` for watchers
@@ -201,7 +261,7 @@ fn migrate_legacy_plist() -> Result<bool, String> {
     }
 
     // Unload the legacy service (ignore errors — it may not be loaded).
-    bootout_service("homebrew.mxcl.nfd2nfc");
+    let _ = bootout_service("homebrew.mxcl.nfd2nfc");
 
     // Delete the legacy plist file.
     let _ = std::fs::remove_file(&*LEGACY_PLIST_PATH);
@@ -242,7 +302,7 @@ pub fn ensure_plist_up_to_date() -> Result<(), String> {
         let running = check_watcher_status();
         let running_version = read_heartbeat_info().map(|info| info.version);
         if reload_needed(changed, running, running_version.as_deref()) {
-            let _ = unload_watcher_service();
+            unload_watcher_service()?;
             load_service("reload updated service")?;
         }
         return Ok(());
@@ -301,6 +361,26 @@ pub fn try_restart_watcher() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn waits_until_the_service_is_gone() {
+        let step = Duration::from_millis(1);
+        // Already gone: no wait.
+        assert!(wait_until_gone(|| false, Duration::ZERO, step));
+        // Gone after a few checks.
+        let mut left = 3;
+        assert!(wait_until_gone(
+            || {
+                left -= 1;
+                left > 0
+            },
+            Duration::from_secs(5),
+            step
+        ));
+        assert_eq!(left, 0);
+        // Never gone: gives up at the deadline.
+        assert!(!wait_until_gone(|| true, Duration::from_millis(20), step));
+    }
 
     #[test]
     fn running_watcher_is_reloaded_only_when_needed() {
