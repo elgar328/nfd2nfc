@@ -102,9 +102,12 @@ fn set_service_enabled(enabled: bool) {
     let _ = Command::new("launchctl").args([subcmd, &target]).output();
 }
 
-/// Clean stale registration, enable, and bootstrap the service.
+/// Clean stale registration, enable, and bootstrap the service. The old watcher is
+/// gone after the bootout; its heartbeat file is removed so that only the new
+/// watcher's heartbeat confirms the start.
 fn load_service(action_desc: &str) -> Result<(), String> {
     bootout_service(NFD2NFC_SERVICE_LABEL)?;
+    let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
     set_service_enabled(true);
     bootstrap_service(action_desc)
 }
@@ -346,7 +349,13 @@ pub fn check_watcher_status() -> bool {
     check_heartbeat_fresh(HEARTBEAT_MAX_AGE)
 }
 
-// TUI-specific functions that return Results instead of exiting
+/// Whether there is a watcher to stop or restart: one that writes its heartbeat, or a
+/// service launchd still has (a watcher that stalled, keeps crashing, or exited).
+pub fn watcher_present() -> bool {
+    check_watcher_status() || service_loaded(&service_target(NFD2NFC_SERVICE_LABEL))
+}
+
+// Watcher control for the TUI and CLI (errors as text)
 
 pub fn try_start_watcher() -> Result<(), String> {
     if check_watcher_status() {
@@ -360,26 +369,28 @@ pub fn try_start_watcher() -> Result<(), String> {
     launch_watcher_and_confirm()
 }
 
-fn stop_watcher_internal() -> Result<(), String> {
+/// Stop the watcher and disable auto-start.
+pub fn try_stop_watcher() -> Result<(), String> {
+    if !watcher_present() {
+        return Err("Watcher service is not running".to_string());
+    }
+
     unload_watcher_service()?;
     let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
     Ok(())
 }
 
-pub fn try_stop_watcher() -> Result<(), String> {
-    if !check_watcher_status() {
-        return Err("Watcher service is not running".to_string());
-    }
-
-    stop_watcher_internal()
-}
-
+/// Load the service again. Not stopped first with `unload_watcher_service`: that
+/// disables auto-start, and quitting during its wait would leave the watcher stopped
+/// and disabled; `load_service` removes the running service itself.
 pub fn try_restart_watcher() -> Result<(), String> {
-    if !check_watcher_status() {
+    if !watcher_present() {
         return Err("Watcher service is not running".to_string());
     }
 
-    stop_watcher_internal()?;
+    if !is_plist_installed() {
+        generate_plist()?;
+    }
     launch_watcher_and_confirm()
 }
 

@@ -1,4 +1,4 @@
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use nfd2nfc_core::config::load_config;
 use nfd2nfc_core::constants::HEARTBEAT_CHECK_INTERVAL;
@@ -65,6 +65,8 @@ pub struct App {
     pub browser: BrowserState,
     pub toast: ToastState,
     pub async_operation: Option<AsyncOperation>,
+    /// Quit was asked for during a watcher operation: quit once it has succeeded.
+    quit_after_op: bool,
     pub mouse_state: MouseState,
     heartbeat_timer: TickTimer,
 }
@@ -101,6 +103,7 @@ impl App {
             browser: BrowserState::new(),
             toast,
             async_operation: None,
+            quit_after_op: false,
             mouse_state: MouseState::default(),
             heartbeat_timer: TickTimer::new(HEARTBEAT_CHECK_INTERVAL),
         }
@@ -120,23 +123,41 @@ impl App {
         self.toast.tick();
 
         // Check for async operation completion
-        if let Some(ref op) = self.async_operation
-            && let Ok(result) = op.result_rx.try_recv()
-        {
-            match result {
-                Ok(()) => {
-                    self.watcher_running = op.kind.success_state();
-                    self.home.waiting = waiting_text(self.watcher_running);
-                    self.show_toast(format!("Watcher {}", op.kind.past_tense()), false);
+        if let Some(op) = &self.async_operation {
+            let result = match op.result_rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("the operation ended unexpectedly".to_string()))
                 }
-                Err(e) => {
-                    self.show_toast(format!("Failed to {}: {}", op.kind.verb(), e), true);
+            };
+            if let Some(result) = result {
+                let kind = op.kind;
+                self.async_operation = None;
+                match result {
+                    Ok(()) => {
+                        self.watcher_running = kind.success_state();
+                        self.home.waiting = waiting_text(self.watcher_running);
+                        self.show_toast(format!("Watcher {}", kind.past_tense()), false);
+                        if self.quit_after_op {
+                            self.running = false;
+                        }
+                    }
+                    Err(e) => {
+                        // Stay so that the failure is seen.
+                        let note = if std::mem::take(&mut self.quit_after_op) {
+                            " (quit cancelled)"
+                        } else {
+                            ""
+                        };
+                        self.show_toast(format!("Failed to {}: {e}{note}", kind.verb()), true);
+                    }
                 }
             }
-            self.async_operation = None;
         }
 
-        // Update watcher status only when no operation is pending, throttled to 1s interval
+        // Update watcher status only when no operation is pending, throttled to
+        // HEARTBEAT_CHECK_INTERVAL
         if self.async_operation.is_none() && self.heartbeat_timer.ready() {
             self.watcher_running = daemon_controller::check_watcher_status();
             self.home.waiting = waiting_text(self.watcher_running);
@@ -177,8 +198,20 @@ impl App {
         });
     }
 
+    /// Quit, but during a watcher operation only once it has succeeded (leaving in
+    /// the middle would hide whether it did). Asking again quits at once.
     pub fn quit(&mut self) {
-        self.running = false;
+        match &self.async_operation {
+            Some(op) if !self.quit_after_op => {
+                let message = format!(
+                    "Quitting once the watcher has {} (q again: quit now)",
+                    op.kind.past_tense()
+                );
+                self.quit_after_op = true;
+                self.show_toast(message, false);
+            }
+            _ => self.running = false,
+        }
     }
 
     pub fn next_tab(&mut self) {

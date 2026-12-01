@@ -447,7 +447,7 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
             println!("Watcher started.");
         }
         WatcherAction::Stop => {
-            if !daemon_controller::check_watcher_status() {
+            if !daemon_controller::watcher_present() {
                 println!("Watcher is not running.");
                 return Ok(());
             }
@@ -456,17 +456,22 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
             println!("Watcher stopped.");
         }
         WatcherAction::Restart => {
-            let was_running = daemon_controller::check_watcher_status();
-            if was_running {
-                daemon_controller::try_stop_watcher()
-                    .map_err(|e| format!("Failed to stop watcher: {}", e))?;
-            }
-            start_watcher()?;
-            if was_running {
-                println!("Watcher restarted.");
-            } else {
+            if !daemon_controller::check_watcher_status() {
+                start_watcher()?;
                 println!("Watcher started.");
+                return Ok(());
             }
+            // Updating the plist may already reload the watcher; then only the
+            // start is confirmed.
+            let loaded = daemon_controller::ensure_plist_up_to_date()
+                .map_err(|e| format!("Failed to prepare plist: {}", e))?;
+            if loaded {
+                daemon_controller::confirm_watcher_started()
+            } else {
+                daemon_controller::try_restart_watcher()
+            }
+            .map_err(|e| format!("Failed to restart watcher: {}", e))?;
+            println!("Watcher restarted.");
         }
     }
     Ok(())
