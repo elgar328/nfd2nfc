@@ -50,7 +50,8 @@ impl File {
             .paths
             .into_iter()
             .map(|e| v3::Entry {
-                path: e.path,
+                // 2.x read path text trimmed; version 3 takes it as written.
+                path: e.path.trim().to_string(),
                 action: match (e.action, e.mode) {
                     (Action::Watch, Mode::Recursive) => v3::Action::Watch,
                     (Action::Watch, Mode::Children) => v3::Action::WatchTopLevel,

@@ -126,6 +126,25 @@ mod tests {
     }
 
     #[test]
+    fn v2_path_text_is_trimmed() {
+        let text = r#"
+[[paths]]
+path = " ~/a "
+action = "watch"
+mode = "recursive"
+
+[[paths]]
+path = "\t/b\n"
+action = "ignore"
+mode = "recursive"
+"#;
+        let (file, version) = parse(text).unwrap();
+        assert_eq!(version, 2);
+        let paths: Vec<&str> = file.paths.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["~/a", "/b"]);
+    }
+
+    #[test]
     fn all_fixtures_upgrade_to_the_same_file() {
         let (v2, _) = parse(include_str!("fixtures/v2_basic.toml")).unwrap();
         let (v3u, _) = parse(include_str!("fixtures/v3_unversioned.toml")).unwrap();
