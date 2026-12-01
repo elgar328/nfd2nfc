@@ -254,24 +254,29 @@ fn build_processing_order(entries: &[PathEntry]) -> Vec<usize> {
     order
 }
 
-/// Find the most specific Active watch/exclude entry that is a strict ancestor of `canonical`.
-/// Top-level watch entries never cover subdirectories, so they are not candidates.
+/// Find the most specific Active entry that is a strict ancestor of `canonical` and
+/// whose rule reaches the entry. A top-level watch entry covers only its direct
+/// children's own names, so it counts only for an exclude entry directly inside it
+/// (an exclude covers its own name); never for a watch entry, which covers contents.
 fn find_fallback_parent(
     entries: &[PathEntry],
     statuses: &[PathStatus],
     idx: usize,
     canonical: &Path,
 ) -> Option<usize> {
+    let action = entries[idx].action;
     let mut best_index: Option<usize> = None;
     let mut best_len: usize = 0;
     for (j, entry_j) in entries.iter().enumerate() {
-        if j == idx
-            || !matches!(statuses[j], PathStatus::Active)
-            || entry_j.action == PathAction::WatchTopLevel
-        {
+        if j == idx || !matches!(statuses[j], PathStatus::Active) {
             continue;
         }
         if let Some(ref jc) = entry_j.canonical {
+            if entry_j.action == PathAction::WatchTopLevel
+                && !(action == PathAction::Exclude && canonical.parent() == Some(jc.as_path()))
+            {
+                continue;
+            }
             let jlen = jc.as_os_str().len();
             if *jc != *canonical && canonical.starts_with(jc) && jlen > best_len {
                 best_index = Some(j);
@@ -287,7 +292,8 @@ fn find_fallback_parent(
 /// Phase 1 — Same canonical path: the first entry stays Active, the rest are Duplicate.
 ///
 /// Phase 2 — Parent-child relationships (shortest path first). For each Active entry E,
-/// find F, the most specific Active watch/exclude ancestor:
+/// find F, the most specific Active ancestor whose rule reaches E (a top-level watch
+/// only for an exclude directly inside it):
 ///   - F watch, E watch or top-level watch → Redundant(F), unless a protect pattern
 ///     blocks E under F. In that case E stays Active, because it re-includes a protected
 ///     location and must act as its own root.
@@ -1062,6 +1068,36 @@ mod tests {
         statuses(&mut entries);
         assert_eq!(entries[1].status, PathStatus::Active);
         assert!(entries[1].overrides.is_none());
+    }
+
+    #[test]
+    fn exclude_directly_inside_top_level_overrides_it() {
+        let mut entries = vec![make_entry("/a", WatchTopLevel), make_entry("/a/b", Exclude)];
+        statuses(&mut entries);
+        assert_eq!(entries[1].status, PathStatus::Active);
+        assert_eq!(entries[1].overrides, Some(0));
+
+        // Not redundant to an outer exclude: the top-level watch would convert its name.
+        let mut entries = vec![
+            make_entry("/a", Exclude),
+            make_entry("/a/b", WatchTopLevel),
+            make_entry("/a/b/c", Exclude),
+            make_entry("/a/b/c/d", Exclude),
+        ];
+        statuses(&mut entries);
+        assert_eq!(entries[1].overrides, Some(0));
+        assert_eq!(entries[2].status, PathStatus::Active);
+        assert_eq!(entries[2].overrides, Some(1));
+        // Deeper down the top-level watch does not reach.
+        assert_eq!(entries[3].status, PathStatus::Redundant(2));
+        let config = Config {
+            paths: entries,
+            protect: Vec::new(),
+        };
+        let active = config.active_entries();
+        let none = ProtectRules::empty();
+        assert!(!should_convert(Path::new("/a/b/c"), &active, &none));
+        assert!(should_convert(Path::new("/a/b/x"), &active, &none));
     }
 
     #[test]
