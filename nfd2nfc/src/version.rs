@@ -1,20 +1,18 @@
-/// Check GitHub Releases for a newer version of nfd2nfc.
-/// Returns `Some(latest_version)` if a newer version exists, `None` otherwise.
-pub fn check_latest_version() -> Option<String> {
+/// The latest release on GitHub (without the `v`), or `None` if it could not be
+/// checked.
+pub fn latest_release() -> Option<String> {
     let resp = ureq::get("https://api.github.com/repos/elgar328/nfd2nfc/releases/latest")
         .header("User-Agent", "nfd2nfc")
         .call()
         .ok()?;
     let json: serde_json::Value = resp.into_body().read_json().ok()?;
     let tag = json.get("tag_name")?.as_str()?;
-    let latest = tag.strip_prefix('v').unwrap_or(tag);
-    let current = env!("CARGO_PKG_VERSION").trim_end_matches("-dev");
+    Some(tag.strip_prefix('v').unwrap_or(tag).to_string())
+}
 
-    if is_newer(latest, current) {
-        Some(latest.to_string())
-    } else {
-        None
-    }
+/// Whether `latest` is newer than this build (a `-dev` build counts as its release).
+pub fn is_newer_than_current(latest: &str) -> bool {
+    is_newer(latest, env!("CARGO_PKG_VERSION").trim_end_matches("-dev"))
 }
 
 /// Compare two semver strings. Returns true if `latest` is strictly newer than `current`.

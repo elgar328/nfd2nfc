@@ -296,15 +296,15 @@ enum UpdateStatus {
 fn check_update_status_with_timeout() -> UpdateStatus {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(version::check_latest_version());
+        let _ = tx.send(version::latest_release());
     });
     match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Some(ver)) => UpdateStatus::Available(ver),
-        Ok(None) => {
-            let current = env!("CARGO_PKG_VERSION").to_string();
-            UpdateStatus::UpToDate(current)
+        Ok(Some(latest)) if version::is_newer_than_current(&latest) => {
+            UpdateStatus::Available(latest)
         }
-        Err(_) => UpdateStatus::Unknown,
+        Ok(Some(latest)) => UpdateStatus::UpToDate(latest),
+        // The check failed or took too long.
+        Ok(None) | Err(_) => UpdateStatus::Unknown,
     }
 }
 

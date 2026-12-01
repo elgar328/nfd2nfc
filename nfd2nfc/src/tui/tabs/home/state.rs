@@ -1,7 +1,7 @@
 use std::sync::mpsc::{self, Receiver};
 
 use crate::tui::component::Action;
-use crate::version::check_latest_version;
+use crate::version::{is_newer_than_current, latest_release};
 
 #[derive(Debug)]
 pub struct HomeState {
@@ -15,7 +15,7 @@ impl HomeState {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(check_latest_version());
+            let _ = tx.send(latest_release().filter(|v| is_newer_than_current(v)));
         });
         Self {
             available_update: None,
