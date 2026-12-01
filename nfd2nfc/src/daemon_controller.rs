@@ -1,7 +1,7 @@
 use nfd2nfc_core::constants::{
     HEARTBEAT_MAX_AGE, HEARTBEAT_PATH, LEGACY_PLIST_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH,
 };
-use nfd2nfc_core::utils::{HeartbeatInfo, plist_program_path};
+use nfd2nfc_core::utils::{HeartbeatInfo, plist_program_path, xml_escape};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -235,7 +235,7 @@ fn plist_content() -> Result<String, String> {
 </plist>
 "#,
         label = NFD2NFC_SERVICE_LABEL,
-        watcher = watcher_path.display(),
+        watcher = xml_escape(&watcher_path.display().to_string()),
     ))
 }
 

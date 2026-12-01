@@ -88,14 +88,29 @@ impl HeartbeatInfo {
     }
 }
 
-/// The program a launchd plist runs: the first `<string>` after `ProgramArguments`.
-/// The plist is the one the TUI writes, so this is not a general plist parser.
+/// Escape text for an XML element, such as a path in a plist `<string>`.
+pub fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The program a launchd plist runs: the first `<string>` after `ProgramArguments`,
+/// unescaped. The plist is the one the TUI writes (escaped with `xml_escape`), so
+/// this is not a general plist parser.
 pub fn plist_program_path(content: &str) -> Option<String> {
     let key = "ProgramArguments";
     let after_key = &content[content.find(key)? + key.len()..];
     let value_start = after_key.find("<string>")? + "<string>".len();
     let value_end = value_start + after_key[value_start..].find("</string>")?;
-    Some(after_key[value_start..value_end].trim().to_string())
+    let value = after_key[value_start..value_end].trim();
+    // `&amp;` last, so an escaped `&lt;` (`&amp;lt;`) stays `&lt;`.
+    Some(
+        value
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
 #[cfg(test)]
@@ -113,6 +128,14 @@ mod tests {
             Some("/opt/homebrew/opt/nfd2nfc/bin/nfd2nfc-watcher")
         );
         assert_eq!(plist_program_path("<key>Label</key>"), None);
+        // Paths are escaped when written and unescaped when read.
+        let path = "/Users/a/R&D <x>/&lt;/nfd2nfc-watcher";
+        let plist = format!(
+            "<key>ProgramArguments</key>\n<array>\n<string>{}</string>\n</array>",
+            xml_escape(path)
+        );
+        assert!(!plist.contains("R&D"));
+        assert_eq!(plist_program_path(&plist).as_deref(), Some(path));
         assert_eq!(
             plist_program_path("<key>ProgramArguments</key><string>"),
             None
