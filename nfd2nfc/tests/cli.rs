@@ -23,7 +23,13 @@ impl Home {
     fn new() -> Home {
         let dir = TempDir::new().unwrap();
         let path = fs::canonicalize(dir.path()).unwrap();
-        Home { _dir: dir, path }
+        let home = Home { _dir: dir, path };
+        // Before anything writes: the binary must take this folder as home. A path
+        // inside it prints as `~/...` only then.
+        let probe = home.path.join("probe");
+        let out = home.json(&["config", "check", probe.to_str().unwrap(), "--json"]);
+        assert_eq!(out[0]["path"], "~/probe", "the binary does not use HOME");
+        home
     }
 
     fn join(&self, rel: &str) -> PathBuf {
@@ -240,10 +246,11 @@ fn config_check_decisions() {
         "~/w/X.app",
         "~/w/ex/y",
         "~/other",
+        home.path.to_str().unwrap(),
         "--json",
     ]);
     let checks = checks.as_array().unwrap();
-    assert_eq!(checks.len(), 4);
+    assert_eq!(checks.len(), 5);
     for c in checks {
         assert_eq!(
             keys(c),
@@ -259,6 +266,7 @@ fn config_check_decisions() {
     }
 
     let stored = &checks[0];
+    assert_eq!(stored["path"], format!("~/w/{}", nfd("한글.txt")));
     assert_eq!(stored["decision"], "convert");
     assert_eq!(stored["nfd"], true);
     assert_eq!(stored["entry_index"], 1);
@@ -283,6 +291,11 @@ fn config_check_decisions() {
     assert!(other["entry_index"].is_null());
     assert!(other["entry_path"].is_null());
     assert!(other["pattern"].is_null());
+
+    // The home folder holds a watch folder: never renamed.
+    let parent = &checks[4];
+    assert_eq!(parent["decision"], "contains_watch_path");
+    assert_eq!(parent["entry_index"], 1);
 }
 
 #[test]
