@@ -1240,6 +1240,18 @@ fn print_errors(errors: &[normalizer::ConversionError]) {
     }
 }
 
+/// A Name mode failure, reported like a failed item of a folder conversion.
+fn single_error(path: &Path, e: normalizer::NormalizerError) -> normalizer::ConversionError {
+    let error = match e {
+        normalizer::NormalizerError::NotRenamed(_, reason) => reason.to_string(),
+        e => e.to_string(),
+    };
+    normalizer::ConversionError {
+        path: path.to_path_buf(),
+        error,
+    }
+}
+
 /// Exit with an error (after the report is printed) when items could not be
 /// converted, so scripts can tell.
 fn conversion_result(errors: usize, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1265,13 +1277,12 @@ fn cmd_convert_dry_run(
     // Folder modes walk exactly as the conversion does, without renaming.
     let (would_convert, errors, skipped, not_downloaded) = match mode {
         ConvertMode::Name => {
-            let mut would_convert = Vec::new();
-            if let Ok(actual_name) = get_actual_file_name(path)
-                && target.needs_conversion(&actual_name)
-            {
-                would_convert.push(abbreviate_home_path(path));
-            }
-            (would_convert, Vec::new(), Vec::new(), Vec::new())
+            let (would_convert, errors) = match normalizer::preview_single_file(path, target) {
+                Ok(Some(_)) => (vec![abbreviate_home_path(path)], Vec::new()),
+                Ok(None) => (Vec::new(), Vec::new()),
+                Err(e) => (Vec::new(), vec![single_error(path, e)]),
+            };
+            (would_convert, errors, Vec::new(), Vec::new())
         }
         ConvertMode::TopLevel | ConvertMode::Recursive => {
             let recursive = matches!(mode, ConvertMode::Recursive);
@@ -1331,7 +1342,10 @@ fn cmd_convert_execute(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match mode {
         ConvertMode::Name => {
-            let result = normalizer::normalize_single_file(path, target)?;
+            let (result, errors) = match normalizer::normalize_single_file(path, target) {
+                Ok(result) => (result, Vec::new()),
+                Err(e) => (None, vec![single_error(path, e)]),
+            };
             if json {
                 let converted: Vec<String> =
                     result.iter().map(|r| abbreviate_home_path(&r.to)).collect();
@@ -1340,7 +1354,7 @@ fn cmd_convert_execute(
                     json!({
                         "target": target.to_string().to_lowercase(),
                         "converted": converted,
-                        "errors": [],
+                        "errors": json_errors(&errors),
                         "count": converted.len(),
                         "skipped": [],
                         "not_downloaded": [],
@@ -1350,9 +1364,13 @@ fn cmd_convert_execute(
                 println!("Converted to {}:", target);
                 println!("  {}", abbreviate_home_path(&r.to));
                 println!("1 converted, 0 errors");
-            } else {
+            } else if errors.is_empty() {
                 println!("No files need conversion.");
+            } else {
+                println!("0 converted, 1 errors");
+                print_errors(&errors);
             }
+            conversion_result(errors.len(), false)?;
         }
         ConvertMode::TopLevel | ConvertMode::Recursive => {
             let recursive = matches!(mode, ConvertMode::Recursive);

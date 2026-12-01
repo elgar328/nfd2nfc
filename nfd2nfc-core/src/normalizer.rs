@@ -538,6 +538,23 @@ pub fn normalize_single_file(
     target_path: &Path,
     target: NormalizationTarget,
 ) -> Result<Option<ConversionResult>, NormalizerError> {
+    single_file(target_path, target, false)
+}
+
+/// What [`normalize_single_file`] would do, without renaming: the same result,
+/// including the skips that can be told beforehand (see `predict_rename`).
+pub fn preview_single_file(
+    target_path: &Path,
+    target: NormalizationTarget,
+) -> Result<Option<ConversionResult>, NormalizerError> {
+    single_file(target_path, target, true)
+}
+
+fn single_file(
+    target_path: &Path,
+    target: NormalizationTarget,
+    dry_run: bool,
+) -> Result<Option<ConversionResult>, NormalizerError> {
     // `dir/..`, `.` and `link/` or `link/.` name no item of their own: work on the
     // folder they lead to (not on a symlink's own name).
     let bytes = target_path.as_os_str().as_bytes();
@@ -569,7 +586,12 @@ pub fn normalize_single_file(
     );
     let actual_path = parent.join(&actual_name);
 
-    match rename_checked(&actual_path, &new_name) {
+    let outcome = if dry_run {
+        predict_rename(&parent, &actual_path, &new_name)
+    } else {
+        rename_checked(&actual_path, &new_name)
+    };
+    match outcome {
         RenameOutcome::Renamed(new_path) => Ok(Some(ConversionResult {
             from: actual_path,
             to: new_path,

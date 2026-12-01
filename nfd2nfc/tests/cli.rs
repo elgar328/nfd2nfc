@@ -485,6 +485,12 @@ fn convert_errors_exit_with_1() {
         "{err}"
     );
 
+    // Name mode reports the failure in its JSON too.
+    let one = format!("~/w/ro/{}", nfd("잠김.txt"));
+    let done = home.json_failing(&["convert", &one, "--json"]);
+    assert_eq!(done["count"], 0);
+    assert_eq!(done["errors"][0]["path"], one);
+
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
