@@ -1,6 +1,7 @@
 //! The heartbeat file (liveness and applied config for the TUI/CLI), config file
 //! polling, and the watchdog that cleans up when the binary is removed.
 
+use super::state::end_startup_scan;
 use log::{info, warn};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH, PLIST_PATH};
 use nfd2nfc_core::utils::HeartbeatInfo;
@@ -112,8 +113,9 @@ fn binary_gone(missing_since: &mut Option<Instant>, exists: bool, now: Instant) 
 }
 
 /// Spawn a background task that checks if the watcher binary still exists on disk.
-/// If removed (e.g. uninstallation), cleans up the plist and heartbeat file, then exits.
-/// The heartbeat is stopped like on SIGTERM, so no write lands after the removal.
+/// If removed (e.g. uninstallation), stops the heartbeat like on SIGTERM (so no write
+/// lands after the removal), removes the plist and exits. Not a crash, so the startup
+/// scan's crash guard is reset as on a clean stop.
 pub(super) fn spawn_binary_watchdog(heartbeat: Arc<Mutex<String>>) {
     let exe_path = match std::env::current_exe().ok() {
         Some(p) => p,
@@ -124,10 +126,15 @@ pub(super) fn spawn_binary_watchdog(heartbeat: Arc<Mutex<String>>) {
         let mut missing_since = None;
         loop {
             interval.tick().await;
-            if binary_gone(&mut missing_since, exe_path.exists(), Instant::now()) {
+            // Only "not found" counts as missing: a stat error such as a denied
+            // permission says nothing about the file, and a wrong cleanup
+            // unregisters the service.
+            let exists = exe_path.try_exists().unwrap_or(true);
+            if binary_gone(&mut missing_since, exists, Instant::now()) {
                 info!("Binary removed. Cleaning up plist and exiting.");
-                let _ = std::fs::remove_file(&*PLIST_PATH);
                 stop_heartbeat(&heartbeat);
+                let _ = std::fs::remove_file(&*PLIST_PATH);
+                end_startup_scan();
                 std::process::exit(0);
             }
         }
