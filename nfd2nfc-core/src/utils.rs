@@ -63,27 +63,69 @@ pub fn current_config_hash(path: &Path) -> String {
     }
 }
 
+/// A watch folder the watcher is waiting to open, as published in its heartbeat. Opening
+/// a folder protected by macOS privacy settings (Desktop, Documents, …) waits while macOS
+/// asks the user for access; a slow volume looks the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessWait {
+    Folder(PathBuf),
+    /// Some watch folder, not known which (the event stream opens them itself).
+    WatchFolders,
+}
+
+const WAITING_TO_OPEN: &str = "waiting-to-open";
+
+impl AccessWait {
+    /// The heartbeat line for this wait, ending in a newline.
+    pub fn to_line(&self) -> String {
+        match self {
+            AccessWait::Folder(path) => format!("{WAITING_TO_OPEN}\t{}\n", path.display()),
+            AccessWait::WatchFolders => format!("{WAITING_TO_OPEN}\n"),
+        }
+    }
+
+    fn parse(rest: &str) -> Option<AccessWait> {
+        let rest = rest.strip_suffix('\n').unwrap_or(rest);
+        if rest == WAITING_TO_OPEN {
+            return Some(AccessWait::WatchFolders);
+        }
+        let path = rest.strip_prefix(WAITING_TO_OPEN)?.strip_prefix('\t')?;
+        (!path.is_empty()).then(|| AccessWait::Folder(PathBuf::from(path)))
+    }
+}
+
 /// What a running watcher writes into its heartbeat file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeartbeatInfo {
     pub version: String,
     /// Hash of the applied config text, `CONFIG_HASH_NONE` or `CONFIG_HASH_INVALID`.
     pub config_hash: String,
+    /// A watch folder it has been waiting to open for a while.
+    pub waiting: Option<AccessWait>,
 }
 
 impl HeartbeatInfo {
+    /// Two lines, then the wait line if any (readers before it read two lines only).
     pub fn to_text(&self) -> String {
-        format!("{}\n{}\n", self.version, self.config_hash)
+        let waiting = self.waiting.as_ref().map(AccessWait::to_line);
+        format!(
+            "{}\n{}\n{}",
+            self.version,
+            self.config_hash,
+            waiting.unwrap_or_default()
+        )
     }
 
     /// Parse heartbeat text. Watchers before 3.0 wrote an empty file: `None`.
     pub fn parse(text: &str) -> Option<HeartbeatInfo> {
-        let mut lines = text.lines();
-        let version = lines.next()?.trim();
-        let config_hash = lines.next()?.trim();
+        let (version, rest) = text.split_once('\n')?;
+        let (config_hash, rest) = rest.split_once('\n').unwrap_or((rest, ""));
+        let (version, config_hash) = (version.trim(), config_hash.trim());
         (!version.is_empty() && !config_hash.is_empty()).then(|| HeartbeatInfo {
             version: version.to_string(),
             config_hash: config_hash.to_string(),
+            // The rest of the text: a path may hold any character but the final newline.
+            waiting: AccessWait::parse(rest),
         })
     }
 }
@@ -161,12 +203,30 @@ mod tests {
 
     #[test]
     fn heartbeat_round_trip() {
-        let info = HeartbeatInfo {
+        let mut info = HeartbeatInfo {
             version: "3.0.0".into(),
             config_hash: config_hash("config_version = 3\n"),
+            waiting: None,
         };
-        assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info));
+        assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
+        // Written by a watcher before the wait line existed, also without the last newline.
+        assert_eq!(
+            HeartbeatInfo::parse("3.0.0\nabc\n").map(|i| i.waiting),
+            Some(None)
+        );
+        assert_eq!(
+            HeartbeatInfo::parse("3.0.0\nabc").map(|i| i.config_hash),
+            Some("abc".to_string())
+        );
+        for waiting in [
+            AccessWait::WatchFolders,
+            AccessWait::Folder("/Users/a/Desk top/\t\nx".into()),
+        ] {
+            info.waiting = Some(waiting);
+            assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
+        }
         assert_eq!(HeartbeatInfo::parse(""), None);
+        assert_eq!(HeartbeatInfo::parse("3.0.0\n"), None);
         assert_ne!(config_hash("a"), config_hash("b"));
         assert_eq!(config_hash(""), "cbf29ce484222325");
     }

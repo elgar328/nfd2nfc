@@ -98,6 +98,7 @@ pub(crate) fn heartbeat_text(hash: &str) -> String {
     HeartbeatInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         config_hash: hash.to_string(),
+        waiting: None,
     }
     .to_text()
 }
