@@ -186,7 +186,7 @@ impl std::fmt::Display for SkipReason {
             SkipReason::CaseSensitive => {
                 "case-sensitive APFS volumes keep names in the form they were created in"
             }
-            SkipReason::NotKept => "the volume shows names decomposed on macOS whatever it stores",
+            SkipReason::NotKept => "the volume does not keep a name changed between NFC and NFD",
         })
     }
 }
@@ -290,7 +290,7 @@ fn warn_volume(volume: &VolumeKey, kind: VolumeKind) {
              form they were created in. Names on this volume are not converted."
         ),
         VolumeKind::NotKept => warn!(
-            "{mount} ({fstype}) shows names decomposed on macOS whatever it stores, so names \
+            "{mount} ({fstype}) does not keep a name changed between NFC and NFD, so names \
              on it are left as they are."
         ),
     }

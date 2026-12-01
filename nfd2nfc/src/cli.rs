@@ -805,6 +805,9 @@ fn cmd_config_add(
 
     // Relative paths are taken from the current directory here; the config keeps
     // absolute paths only.
+    if path.is_empty() {
+        return Err("The path is empty".into());
+    }
     let expanded = std::path::absolute(expand_tilde(path))?;
     let raw = expanded.to_string_lossy().to_string();
     if let Some(i) = config.find_path(&raw) {

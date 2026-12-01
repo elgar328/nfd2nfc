@@ -235,6 +235,9 @@ fn relative_paths_are_stored_absolute() {
     assert_eq!(list[0]["status"], "active");
     assert_eq!(list[1]["path"], "~/w/x");
     assert_eq!(list[1]["status"], "active");
+
+    let err = home.fails(&["config", "add", ""]);
+    assert!(err.contains("The path is empty"), "{err}");
 }
 
 #[test]
