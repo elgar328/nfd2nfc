@@ -259,6 +259,22 @@ mod tests {
         ));
     }
 
+    /// The fallback for file systems that give no type in readdir (`DT_UNKNOWN`).
+    #[test]
+    fn type_lookup_does_not_follow_symlinks() {
+        let t = TempDir::new().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("f"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("d"), root.join("l")).unwrap();
+        let c_root = CString::new(root.as_os_str().as_bytes()).unwrap();
+        let dir = OpenDir::from_fd(open_dir(&c_root).unwrap()).unwrap();
+        assert!(dir.is_dir_at(OsStr::new("d")));
+        assert!(!dir.is_dir_at(OsStr::new("f")));
+        assert!(!dir.is_dir_at(OsStr::new("l")));
+        assert!(!dir.is_dir_at(OsStr::new("missing")));
+    }
+
     /// Canonical paths of system locations open without tripping over symlinks.
     #[test]
     fn opens_canonical_system_paths() {
