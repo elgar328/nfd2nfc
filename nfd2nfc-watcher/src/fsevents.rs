@@ -6,9 +6,9 @@
 //! - `OwnEvent` (via `MarkSelf`), to ignore the events caused by our own renames;
 //! - the item-is-directory flag on renames, and event ids to resume from.
 //!
-//! The run-loop structure follows `notify`'s FSEvents backend. The run-loop
-//! scheduling API is deprecated since macOS 13 in favour of dispatch queues, which
-//! `fsevent-sys` does not bind; it still works and is used on purpose.
+//! Events are delivered on a private serial dispatch queue (`fsevent-sys` does not
+//! bind the dispatch API, so the few functions needed are declared here); the
+//! run-loop scheduling API is deprecated since macOS 13.
 
 use fsevent_sys as fs;
 use fsevent_sys::core_foundation as cf;
@@ -18,7 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use tokio::sync::mpsc;
 
 pub use fs::{
@@ -204,8 +204,18 @@ extern "C" fn callback(
     }
 }
 
+/// A libdispatch queue (`dispatch_queue_t`).
+type DispatchQueue = *mut c_void;
+
 unsafe extern "C" {
-    fn CFRunLoopIsWaiting(runloop: cf::CFRunLoopRef) -> cf::Boolean;
+    fn FSEventStreamSetDispatchQueue(stream: fs::FSEventStreamRef, queue: DispatchQueue);
+    fn dispatch_queue_create(label: *const libc::c_char, attr: *const c_void) -> DispatchQueue;
+    fn dispatch_sync_f(
+        queue: DispatchQueue,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_release(object: DispatchQueue);
     fn FSEventsCopyUUIDForDevice(dev: libc::dev_t) -> cf::CFRef;
     fn CFUUIDCreateString(alloc: cf::CFAllocatorRef, uuid: cf::CFRef) -> cf::CFStringRef;
     fn CFStringCreateWithBytes(
@@ -217,10 +227,7 @@ unsafe extern "C" {
     ) -> cf::CFStringRef;
 }
 
-/// Raw pointer that may cross threads (Core Foundation objects are thread-safe to pass).
-struct SendPtr(cf::CFRef);
-// SAFETY: see above; the run loop and stream are only used as documented.
-unsafe impl Send for SendPtr {}
+extern "C" fn dispatch_noop(_: *mut c_void) {}
 
 /// The most recent event id, system-wide.
 pub fn current_event_id() -> u64 {
@@ -261,12 +268,17 @@ pub fn volume_uuid(dev: u64) -> Option<String> {
     }
 }
 
-/// A running FSEvents stream. Dropping it stops the stream.
+/// A running FSEvents stream. Dropping it delivers what it still holds (unless it
+/// was abandoned) and stops it.
 pub struct EventStream {
-    runloop: SendPtr,
-    thread: Option<JoinHandle<()>>,
+    stream: fs::FSEventStreamRef,
+    queue: DispatchQueue,
     progress: Arc<StreamProgress>,
 }
+
+// SAFETY: FSEvents streams and dispatch queues may be used from any thread; the
+// stream is only started and torn down by its owner, and callbacks run on the queue.
+unsafe impl Send for EventStream {}
 
 impl EventStream {
     /// Start watching `roots`. Returns `None` when there is nothing to watch.
@@ -295,28 +307,12 @@ impl EventStream {
         };
         progress.latest_id.store(initial, Ordering::Release);
 
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SendPtr, String>>();
-        let roots = roots.to_vec();
-        let thread_progress = progress.clone();
-        let thread = thread::Builder::new()
-            .name("nfd2nfc-fsevents".to_string())
-            .spawn(move || run_stream(roots, sink, thread_progress, since, ready_tx))?;
-
-        match ready_rx.recv() {
-            Ok(Ok(runloop)) => Ok(Some(EventStream {
-                runloop,
-                thread: Some(thread),
-                progress,
-            })),
-            Ok(Err(msg)) => {
-                let _ = thread.join();
-                Err(std::io::Error::other(msg))
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err(std::io::Error::other("FSEvents thread ended unexpectedly"))
-            }
-        }
+        let (stream, queue) = create_stream(roots, sink, progress.clone(), since)?;
+        Ok(Some(EventStream {
+            stream,
+            queue,
+            progress,
+        }))
     }
 
     /// Start a stream that takes over from one about to be dropped.
@@ -380,24 +376,24 @@ fn paths_array(roots: &[Root]) -> cf::CFMutableArrayRef {
     }
 }
 
-fn run_stream(
-    roots: Vec<Root>,
+/// Create and start a stream delivering to a new serial queue.
+fn create_stream(
+    roots: &[Root],
     sink: Sink,
     progress: Arc<StreamProgress>,
     since: Option<u64>,
-    ready: std::sync::mpsc::Sender<Result<SendPtr, String>>,
-) {
-    let paths = paths_array(&roots);
+) -> std::io::Result<(fs::FSEventStreamRef, DispatchQueue)> {
+    let fail = |msg: &str| Err(std::io::Error::other(msg.to_string()));
+    let paths = paths_array(roots);
     // SAFETY: `paths` was just created.
     if unsafe { cf::CFArrayGetCount(paths) } == 0 {
         unsafe { cf::CFRelease(paths) };
-        let _ = ready.send(Err("no watchable paths".to_string()));
-        return;
+        return fail("no watchable paths");
     }
     let info = Box::into_raw(Box::new(Context {
         sink,
-        roots,
-        progress: progress.clone(),
+        roots: roots.to_vec(),
+        progress,
     }));
     let context = fs::FSEventStreamContext {
         version: 0,
@@ -433,50 +429,49 @@ fn run_stream(
         // The context was never handed over, so free it here.
         // SAFETY: `info` came from Box::into_raw above and was not released.
         unsafe { drop(Box::from_raw(info)) };
-        let _ = ready.send(Err("FSEventStreamCreate failed".to_string()));
-        return;
+        return fail("FSEventStreamCreate failed");
     }
 
-    // SAFETY: the stream is scheduled on this thread's run loop and only touched here.
+    // SAFETY: the stream was just created and is only used here until returned.
+    // Releasing it frees the context through `release_context`.
     unsafe {
-        let runloop = cf::CFRunLoopGetCurrent();
-        fs::FSEventStreamScheduleWithRunLoop(stream, runloop, cf::kCFRunLoopDefaultMode);
+        let queue = dispatch_queue_create(
+            c"io.github.elgar328.nfd2nfc.fsevents".as_ptr(),
+            std::ptr::null(),
+        );
+        if queue.is_null() {
+            fs::FSEventStreamRelease(stream);
+            return fail("dispatch_queue_create failed");
+        }
+        FSEventStreamSetDispatchQueue(stream, queue);
         if fs::FSEventStreamStart(stream) == 0 {
             fs::FSEventStreamInvalidate(stream);
             fs::FSEventStreamRelease(stream);
-            let _ = ready.send(Err("FSEventStreamStart failed".to_string()));
-            return;
+            dispatch_release(queue);
+            return fail("FSEventStreamStart failed");
         }
-        let _ = ready.send(Ok(SendPtr(runloop)));
-
-        // Returns when `EventStream::drop` stops the run loop.
-        cf::CFRunLoopRun();
-
-        // Deliver what is still waiting out the latency before stopping, unless the
-        // stream was given up (it may still hold a long history).
-        if !progress.abandoned.load(Ordering::Acquire) {
-            fs::FSEventStreamFlushSync(stream);
-        }
-        fs::FSEventStreamStop(stream);
-        fs::FSEventStreamInvalidate(stream);
-        // Frees the context through `release_context` once no callback is running.
-        fs::FSEventStreamRelease(stream);
+        Ok((stream, queue))
     }
 }
 
 impl Drop for EventStream {
     fn drop(&mut self) {
-        let runloop = self.runloop.0;
-        // SAFETY: the run loop belongs to the stream thread, which is still alive
-        // (joined below). Stopping before it waits would be lost, so wait for that.
+        // SAFETY: the stream and queue are owned by this value and torn down once,
+        // never from the queue itself (callbacks only touch their context).
         unsafe {
-            while CFRunLoopIsWaiting(runloop) == 0 {
-                thread::sleep(std::time::Duration::from_millis(1));
+            // Deliver what is still waiting out the latency before stopping, unless
+            // the stream was given up (it may still hold a long history).
+            if !self.progress.abandoned.load(Ordering::Acquire) {
+                fs::FSEventStreamFlushSync(self.stream);
             }
-            cf::CFRunLoopStop(runloop);
-        }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            fs::FSEventStreamStop(self.stream);
+            fs::FSEventStreamInvalidate(self.stream);
+            // No callback is scheduled after invalidation; wait for one that may
+            // still be running before its context is freed.
+            dispatch_sync_f(self.queue, std::ptr::null_mut(), dispatch_noop);
+            // Frees the context through `release_context`.
+            fs::FSEventStreamRelease(self.stream);
+            dispatch_release(self.queue);
         }
     }
 }
