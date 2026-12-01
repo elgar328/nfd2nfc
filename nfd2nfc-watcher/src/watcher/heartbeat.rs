@@ -95,8 +95,9 @@ pub(super) fn spawn_heartbeat_task(
 }
 
 /// How long the binary must stay missing before the watcher takes it as removed.
-/// A rebuild replaces the file by deleting it first, which leaves a short gap.
-const BINARY_GONE_AFTER: Duration = HEARTBEAT_INTERVAL;
+/// A rebuild or an upgrade may delete the file before putting the new one in place;
+/// waiting costs nothing, while a wrong cleanup unregisters the service.
+const BINARY_GONE_AFTER: Duration = Duration::from_secs(2);
 
 /// Whether the binary counts as removed: missing at this check and at an earlier
 /// one at least `BINARY_GONE_AFTER` ago, with no check in between finding it.
@@ -112,7 +113,8 @@ fn binary_gone(missing_since: &mut Option<Instant>, exists: bool, now: Instant) 
 
 /// Spawn a background task that checks if the watcher binary still exists on disk.
 /// If removed (e.g. uninstallation), cleans up the plist and heartbeat file, then exits.
-pub(super) fn spawn_binary_watchdog() {
+/// The heartbeat is stopped like on SIGTERM, so no write lands after the removal.
+pub(super) fn spawn_binary_watchdog(heartbeat: Arc<Mutex<String>>) {
     let exe_path = match std::env::current_exe().ok() {
         Some(p) => p,
         None => return,
@@ -125,7 +127,7 @@ pub(super) fn spawn_binary_watchdog() {
             if binary_gone(&mut missing_since, exe_path.exists(), Instant::now()) {
                 info!("Binary removed. Cleaning up plist and exiting.");
                 let _ = std::fs::remove_file(&*PLIST_PATH);
-                let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
+                stop_heartbeat(&heartbeat);
                 std::process::exit(0);
             }
         }
@@ -165,12 +167,15 @@ mod tests {
         assert!(!binary_gone(&mut since, true, t0));
         // Missing for a moment (a rebuild), then back.
         assert!(!binary_gone(&mut since, false, ms(500)));
-        assert!(!binary_gone(&mut since, true, ms(1000)));
+        assert!(!binary_gone(&mut since, false, ms(1000)));
+        assert!(!binary_gone(&mut since, true, ms(1500)));
         assert!(since.is_none());
-        // Missing at two checks too close together (missed ticks fired at once).
-        assert!(!binary_gone(&mut since, false, ms(1500)));
-        assert!(!binary_gone(&mut since, false, ms(1501)));
-        // Still missing a full interval later.
-        assert!(binary_gone(&mut since, false, ms(2000)));
+        // Missing at checks fired back to back (missed ticks), then just short of
+        // the limit.
+        assert!(!binary_gone(&mut since, false, ms(2000)));
+        assert!(!binary_gone(&mut since, false, ms(2001)));
+        assert!(!binary_gone(&mut since, false, ms(3999)));
+        // Still missing when the limit is reached.
+        assert!(binary_gone(&mut since, false, ms(4000)));
     }
 }

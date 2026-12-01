@@ -118,7 +118,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
     let config_changed = Arc::new(Notify::new());
     spawn_heartbeat_task(heartbeat.clone(), config_changed.clone(), stamp);
-    spawn_binary_watchdog();
+    spawn_binary_watchdog(heartbeat.clone());
 
     let queue = ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config))));
     let mut active = Active {
