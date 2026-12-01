@@ -129,6 +129,9 @@ struct Context {
     sink: Sink,
     roots: Vec<Root>,
     progress: Arc<StreamProgress>,
+    /// Path events up to this id were already handled (the `since` id; 0 for none).
+    /// With full history FSEvents also sends some older ones again.
+    handled_through: u64,
 }
 
 extern "C" fn release_context(info: *const c_void) {
@@ -176,6 +179,10 @@ extern "C" fn callback(
         if flags[i] & HISTORY_DONE != 0 {
             progress.history_active.store(false, Ordering::Release);
             progress.history_done.store(true, Ordering::Release);
+            continue;
+        }
+        // Notices (dropped events, a changed root) are always kept.
+        if flags[i] & (IDS_WRAPPED | ROOT_CHANGED | DROPPED) == 0 && ids[i] <= ctx.handled_through {
             continue;
         }
         // Only real path events count towards the resume point.
@@ -394,6 +401,7 @@ fn create_stream(
         sink,
         roots: roots.to_vec(),
         progress,
+        handled_through: since.unwrap_or(0),
     }));
     let context = fs::FSEventStreamContext {
         version: 0,
@@ -650,6 +658,10 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
                 new_events.extend(drain(&mut new_rx));
             }
+            assert!(
+                new_events.iter().all(|e| e.id > new_start),
+                "round {round}: the new stream sent events it starts after"
+            );
             let old_has = old_events.iter().find(|e| e.path == file);
             let new_has = new_events.iter().find(|e| e.path == file);
             match (old_has, new_has) {
