@@ -59,6 +59,17 @@ const REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Run the watcher with `loaded`, read after `stamp` was taken.
 pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
+    // Taken over first: a SIGTERM during setup is then handled once the event loop
+    // runs (a clean stop), instead of ending the process with the startup scan's
+    // crash guard already counting this start.
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn!("Cannot handle SIGTERM: {}", e);
+            None
+        }
+    };
+
     let (tx, mut rx) = mpsc::channel(fsevents::CHANNEL_CAPACITY);
     let sink = Sink {
         tx,
@@ -148,14 +159,6 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         }
         _ => start_full_scan(&mut active, &queue),
     }
-
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            warn!("Cannot handle SIGTERM: {}", e);
-            None
-        }
-    };
 
     // Config reads and path checks run off the event loop (canonicalize can stall on
     // network volumes); their results come back here.
