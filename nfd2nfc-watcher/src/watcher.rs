@@ -148,6 +148,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         last_full_scan: 0,
         dirty: Arc::new(AtomicBool::new(false)),
         stream_failed: false,
+        reload_seq: 0,
     };
     match (since, &saved) {
         (Some(_), Some(state)) => {
@@ -169,6 +170,8 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // One revalidation at a time; a request made while one runs is done right after.
     let revalidating = Arc::new(AtomicBool::new(false));
     let mut revalidate_again = false;
+    // Numbers the config reads, so a slow one never lands after a newer one.
+    let mut reload_seq: u64 = 0;
 
     let handling = Handling {
         queue: queue.clone(),
@@ -212,10 +215,12 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             _ = config_changed.notified() => {
                 let tx = bg_tx.clone();
                 let epoch = active.epoch;
+                reload_seq += 1;
+                let seq = reload_seq;
                 spawn_counted(&handling, move || {
                     let loaded = load_config_file(&CONFIG_PATH);
                     let inodes = with_inodes(&loaded.config.active_entries());
-                    let _ = tx.blocking_send(Background::Reloaded(loaded, inodes, epoch));
+                    let _ = tx.blocking_send(Background::Reloaded(loaded, inodes, epoch, seq));
                 });
             }
             _ = revalidate_timer.tick() => {

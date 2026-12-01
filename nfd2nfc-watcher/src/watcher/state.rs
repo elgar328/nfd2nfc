@@ -185,6 +185,8 @@ pub(super) struct Active {
     pub(super) dirty: Arc<AtomicBool>,
     /// The last attempt to point the stream at the watched folders failed.
     pub(super) stream_failed: bool,
+    /// Number of the newest config read handled (see `Background::Reloaded`).
+    pub(super) reload_seq: u64,
 }
 
 impl Active {
@@ -203,8 +205,9 @@ type RootInodes = Vec<(ActiveEntry, u64)>;
 /// Results of work done off the event loop, with the inodes of the config's entry
 /// folders and the epoch they started from.
 pub(super) enum Background {
-    /// The config file was read again.
-    Reloaded(Loaded, RootInodes, u64),
+    /// The config file was read again, with the number of that read: reads may finish
+    /// out of order, and one older than a read already handled holds older text.
+    Reloaded(Loaded, RootInodes, u64, u64),
     /// The applied config with its paths checked again on disk.
     Revalidated(Config, RootInodes, u64),
 }
@@ -219,11 +222,14 @@ pub(super) struct Apply<'a> {
 
 pub(super) fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
     match result {
-        Background::Reloaded(_, _, epoch) if epoch != active.epoch => {
+        Background::Reloaded(_, _, _, seq) if seq <= active.reload_seq => {}
+        Background::Reloaded(_, _, epoch, seq) if epoch != active.epoch => {
+            active.reload_seq = seq;
             // Read while another config was being applied: read the file again.
             ctx.config_changed.notify_one();
         }
-        Background::Reloaded(loaded, inodes, _) => {
+        Background::Reloaded(loaded, inodes, _, seq) => {
+            active.reload_seq = seq;
             if (&loaded.text, &loaded.hash) == (&active.seen.0, &active.seen.1) {
                 return;
             }
@@ -575,6 +581,7 @@ mod tests {
             last_full_scan: 0,
             dirty: Arc::new(AtomicBool::new(false)),
             stream_failed: false,
+            reload_seq: 0,
         }
     }
 
@@ -783,7 +790,7 @@ mod tests {
         };
         handle_background(
             &mut active,
-            Background::Reloaded(unreadable, Vec::new(), epoch),
+            Background::Reloaded(unreadable, Vec::new(), epoch, 1),
             &ctx,
         );
         assert_eq!(active.entries.len(), 1);
@@ -796,11 +803,52 @@ mod tests {
         };
         handle_background(
             &mut active,
-            Background::Reloaded(missing, Vec::new(), epoch),
+            Background::Reloaded(missing, Vec::new(), epoch, 2),
             &ctx,
         );
         assert!(active.entries.is_empty());
         assert_eq!(active.applied_hash, CONFIG_HASH_NONE);
+    }
+
+    #[test]
+    fn an_older_config_read_never_replaces_a_newer_one() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let sink = test_sink();
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&Config::default()))));
+        let heartbeat = Mutex::new(String::new());
+        let config_changed = Notify::new();
+        let ctx = Apply {
+            queue: &queue,
+            sink: &sink,
+            heartbeat: &heartbeat,
+            config_changed: &config_changed,
+        };
+        let mut active = empty_active(0);
+        let read = |config: Config, text: &str| Loaded {
+            config,
+            text: Some(text.to_string()),
+            hash: config_hash(text),
+            error: None,
+        };
+        // Read 2 (the file as it is now) finishes first and is applied.
+        let watching = config_of(&[(dir.as_path(), PathAction::Watch)], &[]);
+        handle_background(
+            &mut active,
+            Background::Reloaded(read(watching, "now"), Vec::new(), 0, 2),
+            &ctx,
+        );
+        assert_eq!(active.entries.len(), 1);
+        // Read 1 (an older version of the file) finishes later: dropped, even though no
+        // config was applied in between that would change the epoch.
+        let epoch = active.epoch;
+        handle_background(
+            &mut active,
+            Background::Reloaded(read(Config::default(), "before"), Vec::new(), epoch, 1),
+            &ctx,
+        );
+        assert_eq!(active.entries.len(), 1);
+        assert_eq!(active.applied_hash, config_hash("now"));
     }
 
     #[test]
