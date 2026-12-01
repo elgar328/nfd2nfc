@@ -46,6 +46,24 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
+/// Keep the end of `text` within `max_width` columns, with "…" in front when cut.
+pub fn truncate_start(text: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_string();
+    }
+    let mut kept = Vec::new();
+    let mut width = 1; // the "…"
+    for c in text.chars().rev() {
+        let w = c.width().unwrap_or(0);
+        if width + w > max_width {
+            break;
+        }
+        width += w;
+        kept.push(c);
+    }
+    std::iter::once('…').chain(kept.into_iter().rev()).collect()
+}
+
 /// Resolve a mouse click Y coordinate to a list item index.
 ///
 /// Given the Y range of a visible list area (`list_start_y..list_end_y`),
@@ -63,4 +81,22 @@ pub fn clicked_list_index(
     }
     let idx = (y - list_start_y) as usize + offset;
     (idx < count).then_some(idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_start_keeps_the_end_by_display_width() {
+        assert_eq!(truncate_start("~/Desktop", 20), "~/Desktop");
+        assert_eq!(truncate_start("~/a/b/Desktop", 8), "…Desktop");
+        // Wide characters take two columns; one that does not fit whole is left out.
+        assert_eq!(truncate_start("~/문서/바탕화면", 9), "…바탕화면");
+        assert_eq!(truncate_start("~/문서/바탕화면", 10), "…/바탕화면");
+        assert_eq!(
+            UnicodeWidthStr::width(truncate_start("가나다라", 4).as_str()),
+            3
+        );
+    }
 }

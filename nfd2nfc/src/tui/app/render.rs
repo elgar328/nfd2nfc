@@ -55,10 +55,12 @@ fn draw_header(f: &mut Frame, app: &mut App) {
     let status = Line::from(watcher_status_span(
         app.async_operation.as_ref().map(|op| op.kind),
         app.watcher_running,
+        app.home.waiting.is_some(),
         &StatusLabels {
             pending_prefix: " ◐ ",
             pending_suffix: " ",
             running: " ● Running ",
+            waiting: " ◐ Waiting ",
             stopped: " ○ Stopped ",
         },
     ));

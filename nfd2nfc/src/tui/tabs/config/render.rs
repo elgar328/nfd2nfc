@@ -451,6 +451,7 @@ mod tests {
     fn shared() -> SharedState {
         SharedState {
             watcher_running: false,
+            watcher_waiting: false,
             async_op_pending: false,
             pending_operation: None,
             current_tab: Tab::Config,

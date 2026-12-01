@@ -10,8 +10,9 @@ use ratatui::{
 use crate::tui::app::events::MouseState;
 use crate::tui::component::SharedState;
 use crate::tui::shortcuts::{ShortcutBlock, gap, shortcut, shortcut_dimmed, space};
-use crate::tui::styles::{StatusLabels, dimmed_style, watcher_status_span};
+use crate::tui::styles::{StatusLabels, dimmed_style, status_pending_style, watcher_status_span};
 use crate::tui::tabs::home::state::HomeState;
+use crate::tui::text_util::truncate_start;
 
 const HOME_CONTENT_WIDTH: u16 = 46;
 
@@ -66,17 +67,20 @@ pub fn render(
 
     let available_update = state.available_update.as_deref();
     let has_update = available_update.is_some();
-    let content_height: u16 = if has_update { 16 } else { 15 };
+    // While the watcher waits to open a folder, two lines under the status say which.
+    let waiting = state.waiting.as_deref().filter(|_| shared.watcher_running);
+    let status_height: u16 = if waiting.is_some() { 3 } else { 1 };
+    let content_height: u16 = 14 + status_height + u16::from(has_update);
 
     let centered = center_rect(inner, HOME_CONTENT_WIDTH, content_height);
 
     let mut constraints = vec![
-        Constraint::Length(6), // Logo
-        Constraint::Length(1), // Status
-        Constraint::Length(1), // Separator line
-        Constraint::Length(3), // Description (2 lines + margin)
-        Constraint::Length(3), // Example box
-        Constraint::Length(1), // Repository URL + version
+        Constraint::Length(6),             // Logo
+        Constraint::Length(status_height), // Status (+ what it waits for)
+        Constraint::Length(1),             // Separator line
+        Constraint::Length(3),             // Description (2 lines + margin)
+        Constraint::Length(3),             // Example box
+        Constraint::Length(1),             // Repository URL + version
     ];
     if has_update {
         constraints.push(Constraint::Length(1)); // Update notification
@@ -94,17 +98,31 @@ pub fn render(
     let status_text = watcher_status_span(
         shared.pending_operation,
         shared.watcher_running,
+        shared.watcher_waiting,
         &StatusLabels {
             pending_prefix: "  ",
             pending_suffix: "  ",
             running: "  Running  ",
+            waiting: "  Waiting  ",
             stopped: "  Stopped  ",
         },
     );
 
-    let status_line = Line::from(vec![Span::raw("Watcher Status: "), status_text]);
+    let mut status_lines = vec![Line::from(vec![Span::raw("Watcher Status: "), status_text])];
+    if let Some(folder) = waiting {
+        let prefix = "Waiting to open ";
+        let room = (HOME_CONTENT_WIDTH as usize).saturating_sub(prefix.len());
+        status_lines.push(Line::from(vec![
+            Span::raw(prefix),
+            Span::styled(truncate_start(folder, room), status_pending_style()),
+        ]));
+        status_lines.push(Line::styled(
+            "macOS may be asking for permission",
+            dimmed_style(),
+        ));
+    }
 
-    let status = Paragraph::new(status_line).alignment(Alignment::Center);
+    let status = Paragraph::new(status_lines).alignment(Alignment::Center);
     f.render_widget(status, chunks[1]);
 
     // Separator line
@@ -158,4 +176,52 @@ fn center_rect(area: Rect, width: u16, height: u16) -> Rect {
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     Rect::new(x, y, width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tabs::Tab;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn draw(state: &mut HomeState, running: bool) -> String {
+        let shared = SharedState {
+            watcher_running: running,
+            watcher_waiting: state.waiting.is_some(),
+            async_op_pending: false,
+            pending_operation: None,
+            current_tab: Tab::Home,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut mouse = MouseState::default();
+        terminal
+            .draw(|f| render(state, f, f.area(), &shared, &mut mouse))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn shows_the_folder_the_watcher_waits_for() {
+        let mut state = HomeState::offline();
+        let plain = draw(&mut state, true);
+        assert!(plain.contains("Running"), "{plain}");
+        assert!(!plain.contains("Waiting"));
+
+        state.waiting = Some("~/Library/CloudStorage/Some Drive/아주 긴 폴더 이름".into());
+        let out = draw(&mut state, true);
+        assert!(out.contains("Waiting to open"), "{out}");
+        // Cut at the front to fit (wide characters show with a padding cell here).
+        assert!(out.contains("Waiting to open …/Some Drive/"), "{out}");
+        assert!(out.contains("macOS may be asking for permission"), "{out}");
+        // The rest of the page is still there.
+        assert!(out.contains("github.com/elgar328/nfd2nfc"), "{out}");
+    }
 }

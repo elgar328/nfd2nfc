@@ -10,7 +10,7 @@ use nfd2nfc_core::constants::{CONFIG_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules, validate_pattern};
 use nfd2nfc_core::utils::{
-    CONFIG_HASH_INVALID, abbreviate_home_path, current_config_hash, expand_tilde,
+    AccessWait, CONFIG_HASH_INVALID, abbreviate_home_path, current_config_hash, expand_tilde,
 };
 
 use crate::daemon_controller;
@@ -39,6 +39,10 @@ pub fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let watcher_running = daemon_controller::check_watcher_status();
+    // A watch folder it is waiting to open (macOS may be asking for access).
+    let waiting = watcher_running
+        .then(daemon_controller::watcher_waiting)
+        .flatten();
     let version = env!("CARGO_PKG_VERSION");
     let binary = std::env::current_exe()
         .ok()
@@ -106,6 +110,12 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
 
         let output = json!({
             "watcher": if watcher_running { "running" } else { "stopped" },
+            "waiting_to_open": waiting.as_ref().map(|w| json!({
+                "path": match w {
+                    AccessWait::Folder(path) => Some(abbreviate_home_path(path)),
+                    AccessWait::WatchFolders => None,
+                },
+            })),
             "version": version,
             "binary": binary,
             "watcher_binary": {
@@ -141,14 +151,14 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         });
         println!("{}", output);
     } else {
-        println!(
-            "Watcher:          {}",
-            if watcher_running {
-                "running"
-            } else {
-                "stopped"
-            }
-        );
+        match (&waiting, watcher_running) {
+            (Some(wait), _) => println!(
+                "Watcher:          running, waiting to open {} (macOS may be asking for permission)",
+                daemon_controller::wait_target(wait)
+            ),
+            (None, true) => println!("Watcher:          running"),
+            (None, false) => println!("Watcher:          stopped"),
+        }
         println!("Version:          {}", version);
         println!("Binary:           {}", binary);
 

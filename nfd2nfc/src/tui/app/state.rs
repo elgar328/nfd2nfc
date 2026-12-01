@@ -88,12 +88,14 @@ impl App {
             toast.push(e.user_message().to_string(), ToastLevel::Error);
         }
 
+        let mut home = HomeState::new();
+        home.waiting = waiting_text(watcher_running);
         Self {
             running: true,
             force_redraw: false,
             current_tab: Tab::Home,
             watcher_running,
-            home: HomeState::new(),
+            home,
             config,
             logs: LogsState::new(),
             browser: BrowserState::new(),
@@ -107,6 +109,7 @@ impl App {
     pub fn shared_state(&self) -> SharedState {
         SharedState {
             watcher_running: self.watcher_running,
+            watcher_waiting: self.home.waiting.is_some(),
             async_op_pending: self.async_operation.is_some(),
             pending_operation: self.async_operation.as_ref().map(|op| op.kind),
             current_tab: self.current_tab,
@@ -123,6 +126,7 @@ impl App {
             match result {
                 Ok(()) => {
                     self.watcher_running = op.kind.success_state();
+                    self.home.waiting = waiting_text(self.watcher_running);
                     self.show_toast(format!("Watcher {}", op.kind.past_tense()), false);
                 }
                 Err(e) => {
@@ -135,6 +139,7 @@ impl App {
         // Update watcher status only when no operation is pending, throttled to 1s interval
         if self.async_operation.is_none() && self.heartbeat_timer.ready() {
             self.watcher_running = daemon_controller::check_watcher_status();
+            self.home.waiting = waiting_text(self.watcher_running);
         }
 
         // Tick all tab components
@@ -190,4 +195,12 @@ impl App {
         self.current_tab = tab;
         self.force_redraw = true;
     }
+}
+
+/// The watch folder a running watcher is waiting to open, as shown on the Home tab.
+fn waiting_text(running: bool) -> Option<String> {
+    if !running {
+        return None;
+    }
+    daemon_controller::watcher_waiting().map(|w| daemon_controller::wait_target(&w))
 }

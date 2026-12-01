@@ -1,7 +1,9 @@
 use nfd2nfc_core::constants::{
     HEARTBEAT_MAX_AGE, HEARTBEAT_PATH, LEGACY_PLIST_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH,
 };
-use nfd2nfc_core::utils::{HeartbeatInfo, plist_program_path, xml_escape};
+use nfd2nfc_core::utils::{
+    AccessWait, HeartbeatInfo, abbreviate_home_path, plist_program_path, xml_escape,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -147,6 +149,21 @@ pub fn read_heartbeat_info() -> Option<HeartbeatInfo> {
         }
     };
     HeartbeatInfo::parse(&text)
+}
+
+/// The watch folder a running watcher has been waiting to open for a while (macOS
+/// may be asking the user for access), if any. Call only while it is running:
+/// `read_heartbeat_info` waits a moment when there is no heartbeat file.
+pub fn watcher_waiting() -> Option<AccessWait> {
+    read_heartbeat_info()?.waiting
+}
+
+/// How a wait is shown: the folder, or "the watch folders" when not known which.
+pub fn wait_target(wait: &AccessWait) -> String {
+    match wait {
+        AccessWait::Folder(path) => abbreviate_home_path(path),
+        AccessWait::WatchFolders => "the watch folders".to_string(),
+    }
 }
 
 /// Check if heartbeat file exists and was modified within max_age.

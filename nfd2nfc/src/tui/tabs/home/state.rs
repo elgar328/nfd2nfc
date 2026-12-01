@@ -6,6 +6,8 @@ use crate::version::check_latest_version;
 #[derive(Debug)]
 pub struct HomeState {
     pub available_update: Option<String>,
+    /// The watch folder a running watcher is waiting to open, as shown.
+    pub waiting: Option<String>,
     version_rx: Option<Receiver<Option<String>>>,
 }
 
@@ -17,7 +19,18 @@ impl HomeState {
         });
         Self {
             available_update: None,
+            waiting: None,
             version_rx: Some(rx),
+        }
+    }
+
+    /// Without the update check (no thread, no network).
+    #[cfg(test)]
+    pub fn offline() -> Self {
+        Self {
+            available_update: None,
+            waiting: None,
+            version_rx: None,
         }
     }
 
