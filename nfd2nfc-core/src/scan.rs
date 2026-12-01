@@ -940,6 +940,24 @@ mod tests {
         assert_eq!(nfd_names(&outside), vec![format!("a/b/{}", nfd("밖.txt"))]);
     }
 
+    /// A folder replaced by a symlink after it was read, while its items are being
+    /// renamed: the renames do not follow the link.
+    #[test]
+    fn folder_swapped_after_reading_is_not_followed_by_renames() {
+        let (_t, root) = temp_root();
+        let (_o, outside) = temp_root();
+        let a = mkdir(&root.join("a"));
+        touch(&a, &nfd("안.txt"));
+        let cell = rules(&[(&a, Watch)], &[]);
+        let (a2, moved) = (a.clone(), outside.join("a"));
+        on_first_read(move |_| {
+            fs::rename(&a2, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &a2).unwrap();
+        });
+        run_all(ScanJob::Tree(a.clone()), &cell, ScanOptions::default());
+        assert_eq!(nfd_names(&outside), vec![format!("a/{}", nfd("안.txt"))]);
+    }
+
     #[test]
     fn protected_folder_swapped_in_while_paused_is_not_read() {
         let (_t, root) = temp_root();

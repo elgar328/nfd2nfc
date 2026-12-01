@@ -365,6 +365,10 @@ fn name_kept(dir: &Path, old_name: &std::ffi::OsStr, new_name: &str, apfs: bool)
 ///
 /// On APFS, names that differ only in Unicode normalization refer to the same item,
 /// and the kernel's exclusive rename lets the item take another form of its name.
+///
+/// No symlink in `path` is followed (macOS 11 and later): callers pass the path an
+/// item was found at, and a folder on the way that has since been replaced by a
+/// symlink must not lead the rename somewhere else. Such a path counts as gone.
 pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     let (Some(dir), Some(old_name)) = (path.parent(), path.file_name()) else {
         return RenameOutcome::Gone;
@@ -391,7 +395,10 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     match rename_no_replace(path, &new_path, &source) {
         Ok(()) => {}
         Err(Refused::TargetExists) => return RenameOutcome::Skipped(SkipReason::TargetExists),
-        Err(Refused::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(Refused::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
             return RenameOutcome::Gone;
         }
         Err(Refused::Io(e)) => return RenameOutcome::Failed(e),
@@ -435,9 +442,33 @@ enum Refused {
     Io(std::io::Error),
 }
 
-/// Rename `from` to `to` without replacing a different item. The kernel refuses
-/// atomically with `RENAME_EXCL`; where a file system does not support it, the
-/// target is checked first (a small window remains there).
+/// `renamex_np` flag: fail if a symlink is met anywhere while resolving either
+/// path (the items themselves may be symlinks). Not in the `libc` crate.
+const RENAME_NOFOLLOW_ANY: libc::c_uint = 0x0000_0010;
+
+/// `renamex_np` without following symlinks in the paths. Where the flag is not
+/// known (`EINVAL` before macOS 11), a plain rename.
+fn rename_nofollow(from: &CStr, to: &CStr, flags: libc::c_uint) -> std::io::Result<()> {
+    // SAFETY: both are valid C strings.
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags | RENAME_NOFOLLOW_ANY) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINVAL) && flags == 0 {
+        // SAFETY: as above.
+        if unsafe { libc::rename(from.as_ptr(), to.as_ptr()) } == 0 {
+            return Ok(());
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    Err(err)
+}
+
+/// Rename `from` to `to` without replacing a different item and without following
+/// symlinks in the paths. The kernel refuses atomically with `RENAME_EXCL`; where
+/// a file system or OS does not support it, the target is checked first (a small
+/// window remains there).
 fn rename_no_replace(from: &Path, to: &Path, source: &fs::Metadata) -> Result<(), Refused> {
     let same_item = || {
         fs::symlink_metadata(to).is_ok_and(|t| (t.dev(), t.ino()) == (source.dev(), source.ino()))
@@ -448,21 +479,22 @@ fn rename_no_replace(from: &Path, to: &Path, source: &fs::Metadata) -> Result<()
     ) else {
         return Err(Refused::Io(std::io::ErrorKind::InvalidInput.into()));
     };
-    // SAFETY: both are valid C strings.
-    if unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
+    let err = match rename_nofollow(&c_from, &c_to, libc::RENAME_EXCL) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
     match err.raw_os_error() {
         // The new name finds the item itself (another form of the same name on a
         // volume that compares names loosely): a plain rename changes its form.
-        Some(libc::EEXIST) if same_item() => fs::rename(from, to).map_err(Refused::Io),
+        Some(libc::EEXIST) if same_item() => {
+            rename_nofollow(&c_from, &c_to, 0).map_err(Refused::Io)
+        }
         Some(libc::EEXIST) => Err(Refused::TargetExists),
         Some(libc::ENOTSUP | libc::EINVAL) => {
             if fs::symlink_metadata(to).is_ok() && !same_item() {
                 return Err(Refused::TargetExists);
             }
-            fs::rename(from, to).map_err(Refused::Io)
+            rename_nofollow(&c_from, &c_to, 0).map_err(Refused::Io)
         }
         _ => Err(Refused::Io(err)),
     }
@@ -496,7 +528,16 @@ pub fn normalize_single_file(
     }
 
     let new_name = target.convert(&actual_name);
-    let actual_path = target_path.with_file_name(&actual_name);
+    // The rename follows no symlink in the path, so start from the real folder.
+    let parent = match target_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = crate::utils::prefer_firmlink_path(
+        fs::canonicalize(parent)
+            .map_err(|e| NormalizerError::OpenError(target_path.display().to_string(), e))?,
+    );
+    let actual_path = parent.join(&actual_name);
 
     match rename_checked(&actual_path, &new_name) {
         RenameOutcome::Renamed(new_path) => Ok(Some(ConversionResult {
@@ -513,7 +554,7 @@ pub fn normalize_single_file(
         )),
         RenameOutcome::Failed(e) => Err(NormalizerError::RenameError {
             from: actual_path.display().to_string(),
-            to: target_path.with_file_name(&new_name).display().to_string(),
+            to: actual_path.with_file_name(&new_name).display().to_string(),
             source: e,
         }),
     }
@@ -795,6 +836,28 @@ mod tests {
         assert_eq!(planned.0.len(), 6);
     }
 
+    /// A name reached through a symlinked folder is still converted in Name mode,
+    /// while `rename_checked` itself refuses to follow it.
+    #[test]
+    fn name_mode_through_a_symlinked_folder() {
+        let t = TempDir::new().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        create_nfd_file(&real, "안.txt");
+        std::os::unix::fs::symlink(&real, root.join("lnk")).unwrap();
+        let via_link = root.join("lnk").join(nfd("안.txt"));
+        assert!(matches!(
+            rename_checked(&via_link, "안.txt"),
+            RenameOutcome::Gone
+        ));
+        let r = normalize_single_file(&via_link, NormalizationTarget::NFC)
+            .unwrap()
+            .expect("renamed");
+        assert_eq!(r.to, real.join("안.txt"));
+        assert_eq!(nfd_names_under(&real), 0);
+    }
+
     /// `link/` and `link/.` mean the folder the link points to, never a sibling
     /// that happens to have the target's name.
     #[test]
@@ -936,21 +999,23 @@ mod tests {
     #[test]
     fn rename_checked_converts_and_reports_gone() {
         let temp = TempDir::new().unwrap();
-        let path = create_nfd_file(temp.path(), "카페.txt");
+        // Real path: renames follow no symlink (`/var` is one).
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        let path = create_nfd_file(&dir, "카페.txt");
         let nfc = NormalizationTarget::NFC.convert(&path.file_name().unwrap().to_string_lossy());
         match rename_checked(&path, &nfc) {
-            RenameOutcome::Renamed(new) => assert_eq!(new, temp.path().join(&nfc)),
+            RenameOutcome::Renamed(new) => assert_eq!(new, dir.join(&nfc)),
             other => panic!("unexpected {other:?}"),
         }
         assert!(matches!(
-            rename_checked(&temp.path().join("missing"), "x"),
+            rename_checked(&dir.join("missing"), "x"),
             RenameOutcome::Gone
         ));
         // A different item with the target name is never overwritten.
-        File::create(temp.path().join("a")).unwrap();
-        File::create(temp.path().join("b")).unwrap();
+        File::create(dir.join("a")).unwrap();
+        File::create(dir.join("b")).unwrap();
         assert!(matches!(
-            rename_checked(&temp.path().join("a"), "b"),
+            rename_checked(&dir.join("a"), "b"),
             RenameOutcome::Skipped(SkipReason::TargetExists)
         ));
     }
