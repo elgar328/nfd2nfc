@@ -169,6 +169,8 @@ On first launch, the watcher service is automatically registered as a LaunchAgen
 
 ### Permissions
 
+When the watcher starts watching a folder protected by macOS privacy settings (such as Desktop or Documents), macOS may ask whether to allow access. Until you answer, the watcher waits; the TUI shows **Waiting** with the folder, and `nfd2nfc status` shows `running, waiting to open <folder>`.
+
 If macOS repeatedly prompts for folder access when the watcher converts files, grant **Full Disk Access** to the watcher binary:
 
 1. Run `which nfd2nfc-watcher` to find the binary path

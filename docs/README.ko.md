@@ -169,6 +169,8 @@ nfd2nfc
 
 ### 권한 설정
 
+Watcher가 macOS 개인정보 보호 설정으로 보호되는 폴더(데스크탑, 문서 등)를 감시하기 시작할 때 macOS가 접근 허용 여부를 물을 수 있습니다. 응답할 때까지 watcher는 기다리며, TUI에는 해당 폴더와 함께 **Waiting**이, `nfd2nfc status`에는 `running, waiting to open <폴더>`가 표시됩니다.
+
 Watcher가 파일을 변환할 때 macOS가 폴더 접근 권한을 반복적으로 요청한다면, watcher 바이너리에 **전체 디스크 접근 권한**을 부여하세요:
 
 1. `which nfd2nfc-watcher`를 실행하여 바이너리 경로 확인
