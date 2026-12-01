@@ -210,13 +210,14 @@ fn io_error_to_status(e: &std::io::Error) -> PathStatus {
 }
 
 /// Validate a single path string. Returns (canonical PathBuf if valid, status).
+/// A relative path (or empty text) is Not found: it would depend on the current
+/// directory of whichever process reads the config.
 pub(crate) fn validate_path(path_str: &str) -> (Option<PathBuf>, PathStatus) {
     let trimmed = path_str.trim();
-    if trimmed.is_empty() {
+    let expanded = expand_tilde(trimmed);
+    if !expanded.is_absolute() {
         return (None, PathStatus::NotFound);
     }
-
-    let expanded = expand_tilde(trimmed);
     let canonical = match fs::canonicalize(&expanded) {
         Ok(p) => prefer_firmlink_path(p),
         Err(e) => return (None, io_error_to_status(&e)),
@@ -1261,6 +1262,23 @@ mod tests {
             &entries,
             &watch
         ));
+    }
+
+    #[test]
+    fn relative_path_is_not_found() {
+        // Even when it names an existing folder in the current directory.
+        let cwd = std::env::current_dir().unwrap();
+        let name = cwd
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().is_dir());
+        let name = name.unwrap().file_name().into_string().unwrap();
+        for raw in [name.as_str(), ".", "./", ""] {
+            let entry = PathEntry::from_raw(raw.into(), Watch);
+            assert_eq!(entry.status, PathStatus::NotFound, "{raw:?}");
+            assert_eq!(entry.canonical, None, "{raw:?}");
+        }
     }
 
     #[test]

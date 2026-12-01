@@ -49,6 +49,11 @@ impl Home {
 
     /// Run `nfd2nfc <args>` with this home.
     fn run(&self, args: &[&str]) -> Output {
+        self.run_in(&self.path, args)
+    }
+
+    /// Run `nfd2nfc <args>` with this home, from the folder `dir`.
+    fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
         assert!(
             matches!(args.first(), Some(&"config") | Some(&"convert")),
             "only config and convert commands are run here: {args:?}"
@@ -59,6 +64,7 @@ impl Home {
         Command::new(env!("CARGO_BIN_EXE_nfd2nfc"))
             .args(args)
             .env("HOME", &self.path)
+            .current_dir(dir)
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -179,6 +185,44 @@ fn paths_add_list_remove() {
         home.json(&["config", "list", "--json"]),
         Value::Array(Vec::new())
     );
+}
+
+#[test]
+fn relative_paths_are_stored_absolute() {
+    let home = Home::new();
+    let w = home.join("w");
+    fs::create_dir_all(w.join("x")).unwrap();
+
+    let out = home.run_in(&w, &["config", "add", ".", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let added: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(added["added"]["path"], "~/w");
+    assert_eq!(added["added"]["status"], "active");
+
+    let out = home.run_in(
+        &w,
+        &["config", "add", "./x", "--action", "exclude", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let added: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(added["added"]["path"], "~/w/x");
+
+    // Read back from another folder: still the same entries.
+    let list = home.json(&["config", "list", "--json"]);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["path"], "~/w");
+    assert_eq!(list[0]["status"], "active");
+    assert_eq!(list[1]["path"], "~/w/x");
+    assert_eq!(list[1]["status"], "active");
 }
 
 #[test]
