@@ -1,7 +1,6 @@
 use crate::constants::CONFIG_PATH;
 use crate::protect::{self, ProtectPattern, ProtectRules};
 use crate::utils::{expand_tilde, prefer_firmlink_path};
-use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -15,8 +14,7 @@ pub use versions::CURRENT_VERSION;
 
 // === Public types ===
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathAction {
     /// Watch this directory and everything below it.
     Watch,
@@ -67,7 +65,7 @@ impl PathAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathStatus {
     Active,
     NotFound,
@@ -100,7 +98,7 @@ impl PathStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PathEntry {
     pub raw: String,
     pub action: PathAction,
@@ -110,7 +108,6 @@ pub struct PathEntry {
     pub overrides: Option<usize>,
     /// Absolute path the entry stands for while it has no canonical path (its folder
     /// does not exist), resolved as far as it exists.
-    #[serde(skip)]
     pub missing_path: Option<PathBuf>,
 }
 
@@ -234,7 +231,8 @@ pub(crate) fn validate_path(path_str: &str) -> (Option<PathBuf>, PathStatus) {
     }
 }
 
-/// Sort entries by their expanded path (stable, so duplicates keep their file order).
+/// Sort entries by their expanded path (stable: entries with the same text keep their
+/// file order).
 fn sort_paths(entries: &mut [PathEntry]) {
     entries.sort_by_cached_key(|e| expand_tilde(&e.raw));
 }

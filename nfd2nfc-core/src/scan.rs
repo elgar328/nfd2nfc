@@ -193,7 +193,6 @@ pub struct ScanStats {
     /// NFD names found that the rules allow converting (renamed, or counted in a dry run).
     pub converted: u64,
     pub skipped_dataless: u64,
-    pub skipped_other: u64,
     pub errors: u64,
     pub permission_errors: u64,
     pub first_error: Option<(PathBuf, String)>,
@@ -598,10 +597,7 @@ fn convert(path: &Path, name: &str, opts: ScanOptions, stats: &mut ScanStats) ->
             info!("NFD→NFC: {}", abbreviate_home_path(&new));
             Converted::Renamed(new)
         }
-        RenameOutcome::Skipped(_) => {
-            stats.skipped_other += 1;
-            Converted::Kept
-        }
+        RenameOutcome::Skipped(_) => Converted::Kept,
         RenameOutcome::Gone => Converted::Gone,
         RenameOutcome::Failed(e) => {
             stats.error(path, &e);

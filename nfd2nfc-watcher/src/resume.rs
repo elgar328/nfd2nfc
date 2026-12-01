@@ -6,7 +6,7 @@
 //! the watcher does the full startup scan as before.
 //!
 //! - Saved only when the stop was clean, everything was handled, and nothing went
-//!   wrong during the run (see `watcher.rs`).
+//!   wrong during the run (see `watcher/stop.rs`).
 //! - Used only when the build, the config text, the applied rules and the volume
 //!   are all unchanged, the last full scan is recent, and every watched folder is on
 //!   the internal data volume (changes made to other volumes on other computers are

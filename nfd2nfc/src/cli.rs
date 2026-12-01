@@ -322,10 +322,11 @@ fn get_watcher_binary_from_plist() -> (Option<String>, Option<String>, bool) {
     (Some(display_path), Some(raw_path), exists)
 }
 
-/// Check FDA by spawning the watcher binary with --check-fda.
+/// launchd label of the one-off FDA check job.
 const FDA_CHECK_LABEL: &str = "nfd2nfc-fda-check";
 
-/// Check FDA via launchctl submit to avoid inheriting terminal's TCC permissions.
+/// Check FDA by running the watcher binary with --check-fda, submitted through
+/// launchctl so that it does not inherit the terminal's TCC permissions.
 fn check_fda_via_watcher(watcher_path: &Option<String>) -> &'static str {
     let path = match watcher_path {
         Some(p) if Path::new(p).exists() => p,

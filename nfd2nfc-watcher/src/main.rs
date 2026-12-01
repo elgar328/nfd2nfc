@@ -7,7 +7,7 @@ mod watcher;
 use log::{debug, warn};
 use nfd2nfc_core::config;
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR};
-use nfd2nfc_core::logger::{LogBackend, init_logger};
+use nfd2nfc_core::logger::init_logger;
 use once_cell::sync::Lazy;
 
 #[tokio::main]
@@ -32,7 +32,7 @@ async fn main() {
     resume::init_build_id();
 
     let verbose = 3;
-    init_logger(LogBackend::OSLog, verbose);
+    init_logger(verbose);
 
     // Looking at a cloud placeholder must never download it.
     scanner::set_process_io_policy();

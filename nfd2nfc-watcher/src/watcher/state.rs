@@ -376,7 +376,9 @@ pub(super) fn abort_replay(
 ///
 /// The new stream starts before the old one stops and picks up where FSEvents is now
 /// (see `EventStream::start_replacement`). The old one is flushed and stopped before
-/// this returns, so its events are in the channel before anything newer. Only during
+/// this returns, so none of its events arrive later; until then they may come between
+/// the new stream's, which does no harm (events are merged per path, and each is
+/// checked against the disk). Only during
 /// a replay is the old stream abandoned instead, since it may still hold a long
 /// history; the replay is then given up.
 fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<bool> {
