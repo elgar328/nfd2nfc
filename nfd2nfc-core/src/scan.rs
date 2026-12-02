@@ -13,12 +13,13 @@
 //! changing a directory while iterating it is unspecified.
 
 use crate::config::{ActiveEntry, Config, PathAction, contains_entry, entry_for_children};
-use crate::dirread::{DirRead, SF_DATALESS, read_dir_checked};
+use crate::dirread::{DirItem, DirRead, SF_DATALESS, read_dir_checked};
 use crate::normalizer::{NormalizationTarget, RenameOutcome, rename_checked, stored_path};
 use crate::protect::{ProtectRules, norm_name, path_key};
 use crate::utils::abbreviate_home_path;
 use log::info;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::MetadataExt;
@@ -374,9 +375,26 @@ fn start_walk(
 
 /// A child worth a closer look: a folder, or an item whose name is not NFC.
 struct Candidate {
-    name: String,
+    name: OsString,
     is_dir: bool,
-    needs: bool,
+    /// The NFC name, when the name needs converting. A name that is not valid UTF-8
+    /// is never renamed (it has no normalization form), but its folder is walked.
+    new_name: Option<String>,
+}
+
+impl Candidate {
+    fn new(item: DirItem) -> Option<Self> {
+        let new_name = item
+            .name
+            .to_str()
+            .filter(|n| !n.is_ascii() && !is_nfc(n))
+            .map(|n| NormalizationTarget::NFC.convert(n));
+        (item.is_dir || new_name.is_some()).then_some(Candidate {
+            name: item.name,
+            is_dir: item.is_dir,
+            new_name,
+        })
+    }
 }
 
 fn walk(
@@ -425,13 +443,16 @@ fn walk(
             if rules.entry_dirs.contains(&child) {
                 continue;
             }
-            if rules.protect.name_match(&c.name).is_some() {
+            // Matched in the lossy form, as `ProtectRules::check` (and so
+            // `should_convert`) sees a name that is not valid UTF-8.
+            let lossy = c.name.to_string_lossy();
+            if rules.protect.name_match(&lossy).is_some() {
                 continue;
             }
             let child_key = match (&frame.key, &root_key) {
                 (Some(key), Some(root_key)) => {
                     let mut k = key.clone();
-                    k.push(norm_name(&c.name));
+                    k.push(norm_name(&lossy));
                     if rules.protect.path_match_exact(root_key, &k).is_some() {
                         continue;
                     }
@@ -441,7 +462,7 @@ fn walk(
             };
 
             let mut path = child;
-            let kept = c.needs && c.is_dir && contains_entry(&path, &rules.entries);
+            let kept = c.new_name.is_some() && c.is_dir && contains_entry(&path, &rules.entries);
             if kept && !opts.dry_run {
                 crate::config::note_kept_folder(&path);
             }
@@ -449,8 +470,11 @@ fn walk(
             // was read, so the current rules have the final say before a rename.
             // Folders pushed below carry the frame's generation and are checked
             // again when they are taken from the stack.
-            if c.needs && !kept && allowed_now(&path, cell) {
-                match convert(&path, &c.name, opts, &mut state.stats) {
+            if let Some(new_name) = &c.new_name
+                && !kept
+                && allowed_now(&path, cell)
+            {
+                match convert(&path, new_name, opts, &mut state.stats) {
                     Converted::Renamed(new) => path = new,
                     Converted::Kept => {}
                     Converted::Gone => continue,
@@ -541,22 +565,8 @@ fn read_candidates(frame: &Frame, device: u64, stats: &mut ScanStats) -> Option<
             return None;
         }
     };
-    let mut out = Vec::new();
-    for item in items {
-        stats.entries += 1;
-        let Some(name) = item.name.to_str() else {
-            continue;
-        };
-        let needs = !name.is_ascii() && !is_nfc(name);
-        if item.is_dir || needs {
-            out.push(Candidate {
-                name: name.to_string(),
-                is_dir: item.is_dir,
-                needs,
-            });
-        }
-    }
-    Some(out)
+    stats.entries += items.len() as u64;
+    Some(items.into_iter().filter_map(Candidate::new).collect())
 }
 
 enum Converted {
@@ -565,12 +575,12 @@ enum Converted {
     Gone,
 }
 
-fn convert(path: &Path, name: &str, opts: ScanOptions, stats: &mut ScanStats) -> Converted {
+fn convert(path: &Path, new_name: &str, opts: ScanOptions, stats: &mut ScanStats) -> Converted {
     if opts.dry_run {
         stats.converted += 1;
         return Converted::Kept;
     }
-    match rename_checked(path, &NormalizationTarget::NFC.convert(name)) {
+    match rename_checked(path, new_name) {
         RenameOutcome::Renamed(new) => {
             stats.converted += 1;
             info!("NFD→NFC: {}", abbreviate_home_path(&new));
@@ -595,7 +605,12 @@ fn convert_name(path: &Path, rules: &ScanRules, opts: ScanOptions) -> ScanStats 
         return stats;
     }
     if crate::config::should_convert(path, &rules.entries, &rules.protect) {
-        convert(path, name, opts, &mut stats);
+        convert(
+            path,
+            &NormalizationTarget::NFC.convert(name),
+            opts,
+            &mut stats,
+        );
     }
     stats
 }
@@ -1177,5 +1192,48 @@ mod tests {
             &Claim(claimed.clone()),
         );
         assert_eq!(nfd_names(&claimed).len(), 1);
+    }
+
+    /// A name that is not valid UTF-8 is never renamed, but its folder is walked.
+    /// (APFS refuses such names, so this is checked without a real folder.)
+    #[test]
+    fn non_utf8_names_are_walked_not_renamed() {
+        use std::os::unix::ffi::OsStringExt;
+        let item = |name: &[u8], is_dir| DirItem {
+            name: OsString::from_vec(name.to_vec()),
+            is_dir,
+        };
+        let dir = Candidate::new(item(b"bad\xff", true)).expect("folders are walked");
+        assert!(dir.new_name.is_none());
+        assert!(Candidate::new(item(b"bad\xff", false)).is_none());
+        assert!(Candidate::new(item(b"ascii.txt", false)).is_none());
+        let nfd_item = item(nfd("한글").as_bytes(), false);
+        assert_eq!(
+            Candidate::new(nfd_item).unwrap().new_name.as_deref(),
+            Some("한글")
+        );
+    }
+
+    /// The walk matches a name that is not valid UTF-8 the way `ProtectRules::check`
+    /// does (lossy), so both agree on what is protected.
+    #[test]
+    fn non_utf8_names_match_protect_patterns_like_check() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let rules = protect(&["*.app"]);
+        let root = Path::new("/w");
+        for name in [&b"x\xff.app"[..], b"x\xff.txt"] {
+            let name = OsStr::from_bytes(name);
+            assert_eq!(
+                rules.name_match(&name.to_string_lossy()).is_some(),
+                rules.check(root, &root.join(name)).is_some(),
+                "{name:?}"
+            );
+        }
+        assert!(
+            rules
+                .name_match(&OsStr::from_bytes(b"x\xff.app").to_string_lossy())
+                .is_some()
+        );
     }
 }
