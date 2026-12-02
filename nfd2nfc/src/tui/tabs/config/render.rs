@@ -92,6 +92,16 @@ fn path_description(idx: usize, entries: &[PathEntry]) -> String {
         PathStatus::Duplicate(n) => {
             format!("Same path as #{}. This rule is not applied.", n + 1)
         }
+        // An absolute exclude without a usable folder still applies, as a path rule.
+        PathStatus::NotFound if entry.missing_path.is_some() => {
+            "Path not found. Still excluded: applies if it is created later.".to_string()
+        }
+        PathStatus::NotADirectory if entry.missing_path.is_some() => {
+            "Not a directory. Still excluded as a path.".to_string()
+        }
+        PathStatus::PermissionDenied if entry.missing_path.is_some() => {
+            "Permission denied. Still excluded.".to_string()
+        }
         PathStatus::NotFound => "Path not found. This rule is not applied.".to_string(),
         PathStatus::NotADirectory => "Not a directory. This rule is not applied.".to_string(),
         PathStatus::PermissionDenied => "Permission denied. This rule is not applied.".to_string(),
@@ -244,7 +254,7 @@ pub fn render(
         render_add_modal(&mut state.modal, f, area, mouse);
     }
     if state.pattern_modal.show {
-        render_pattern_modal(&state.pattern_modal, &state.config, f, mouse);
+        render_pattern_modal(&mut state.pattern_modal, &state.config, f, mouse);
     }
 }
 
@@ -278,9 +288,11 @@ fn render_paths(
         .iter()
         .enumerate()
         .map(|(idx, entry)| {
-            let is_active = matches!(entry.status, PathStatus::Active);
+            // An exclude without a usable folder still applies (see `missing_path`).
+            let still_excluded = entry.missing_path.is_some();
+            let applies = matches!(entry.status, PathStatus::Active) || still_excluded;
             let abbreviated = abbreviate_home_path(Path::new(&entry.raw));
-            let path_cell = if is_active {
+            let path_cell = if applies {
                 Cell::from(abbreviated)
             } else {
                 Cell::from(Line::from(Span::styled(
@@ -300,11 +312,16 @@ fn render_paths(
                 Cell::from(format!("{}", idx + 1)),
                 path_cell,
                 Cell::from(entry.action.as_str()).style(action_style),
-                Cell::from(format!(
-                    "{} {}",
-                    entry.status.symbol(),
-                    entry.status.as_str()
-                )),
+                if still_excluded {
+                    Cell::from(format!("! {}", entry.status.as_str()))
+                        .style(Style::default().fg(Color::Yellow))
+                } else {
+                    Cell::from(format!(
+                        "{} {}",
+                        entry.status.symbol(),
+                        entry.status.as_str()
+                    ))
+                },
             ])
         })
         .collect();
@@ -488,6 +505,11 @@ mod tests {
         let modal = draw(&mut state);
         assert!(modal.contains("Add protect pattern"), "{}", modal);
         assert!(modal.contains("Paths must start with / or ~/"), "{}", modal);
+
+        let raw = state.config.protect[0].raw.clone();
+        state.pattern_modal.open_edit(0, &raw);
+        let edit = draw(&mut state);
+        assert!(edit.contains("[↵]Update"), "{}", edit);
     }
 
     #[test]
@@ -536,6 +558,73 @@ mod tests {
         let out = draw_at(&mut state, width, 24);
         // In the path box and in the list.
         assert_eq!(out.matches("TAIL").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn an_absolute_exclude_without_its_folder_still_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().join("missing");
+        let mut state = ConfigState::from_config(Config::default());
+        state
+            .config
+            .paths
+            .push(PathEntry::new(absolute.clone(), PathAction::Exclude));
+        state.config.paths.push(PathEntry::new(
+            std::path::PathBuf::from("rel/missing"),
+            PathAction::Exclude,
+        ));
+        state.config.refresh_statuses();
+        let index = |state: &ConfigState, raw: &str| {
+            state
+                .config
+                .paths
+                .iter()
+                .position(|e| e.raw == raw)
+                .unwrap()
+        };
+        // The drawn text, and whether the entry's row is struck through.
+        let shown = |state: &mut ConfigState, raw: &str| {
+            let idx = index(state, raw);
+            state.table_state.select(Some(idx));
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            let mut mouse = MouseState::default();
+            terminal
+                .draw(|f| render(state, f, f.area(), &shared(), &mut mouse))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let row = state.table_rows.y + idx as u16;
+            let crossed = (0..buffer.area.width)
+                .any(|x| buffer[(x, row)].modifier.contains(Modifier::CROSSED_OUT));
+            // The status cell: its symbol (two columns before "Not found") and whether
+            // it is yellow.
+            let cells: Vec<&str> = (0..buffer.area.width)
+                .map(|x| buffer[(x, row)].symbol())
+                .collect();
+            let status = (2..cells.len().saturating_sub(8))
+                .find(|&x| cells[x..x + 9].concat() == "Not found")
+                .map(|x| {
+                    let cell = &buffer[(x as u16 - 2, row)];
+                    (cell.symbol().to_string(), cell.fg == Color::Yellow)
+                });
+            let mut out = String::new();
+            for y in 0..buffer.area.height {
+                for x in 0..buffer.area.width {
+                    out.push_str(buffer[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            (out, crossed, status)
+        };
+
+        let (out, crossed, status) = shown(&mut state, &absolute.to_string_lossy());
+        assert!(out.contains("Still excluded"), "{out}");
+        assert!(!crossed, "{out}");
+        assert_eq!(status, Some(("!".to_string(), true)), "{out}");
+
+        let (out, crossed, status) = shown(&mut state, "rel/missing");
+        assert!(out.contains("This rule is not applied."), "{out}");
+        assert!(crossed, "{out}");
+        assert_eq!(status, Some(("✗".to_string(), false)), "{out}");
     }
 
     #[test]

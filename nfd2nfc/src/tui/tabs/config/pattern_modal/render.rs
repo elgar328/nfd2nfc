@@ -15,7 +15,7 @@ use crate::tui::shortcuts::{ShortcutBlock, gap, shortcut_bracketed, space};
 use crate::tui::tabs::config::pattern_modal::state::PatternModalState;
 
 pub fn render_pattern_modal(
-    modal: &PatternModalState,
+    modal: &mut PatternModalState,
     config: &Config,
     f: &mut Frame,
     mouse: &mut MouseState,
@@ -37,7 +37,7 @@ pub fn render_pattern_modal(
 
     let validation = modal.validation(config);
     let confirm_label = if modal.editing.is_some() {
-        "Save"
+        "Update"
     } else {
         "Add"
     };

@@ -23,7 +23,7 @@ pub fn handle_pattern_modal_key(
             (None, None)
         }
         KeyCode::Enter => {
-            if modal.validation(config).is_err() {
+            if modal.validate_now(config).is_err() {
                 return (None, None);
             }
             let value = modal.input.value().trim().to_string();
@@ -74,5 +74,29 @@ mod tests {
         let (action, result) = handle_pattern_modal_key(&mut modal, &config, KeyCode::Enter);
         assert!(action.is_some());
         assert!(matches!(result, Some(PatternModalResult::Edit(0, ref raw)) if raw == "*.changed"));
+    }
+
+    #[test]
+    fn enter_checks_the_input_again() {
+        let empty = Config {
+            paths: vec![],
+            protect: vec![],
+        };
+        let mut modal = PatternModalState::default();
+        modal.open_add();
+        modal.input = TextInput::new("*.x");
+        assert!(modal.validation(&empty).is_ok());
+        // Now in the list: Enter does not take the result checked before.
+        let listed = Config {
+            paths: vec![],
+            protect: vec![nfd2nfc_core::protect::ProtectPattern::new("*.x")],
+        };
+        let (action, result) = handle_pattern_modal_key(&mut modal, &listed, KeyCode::Enter);
+        assert!(action.is_none() && result.is_none());
+        assert!(modal.show);
+        assert_eq!(
+            modal.validation(&listed),
+            Err("Already in the list".to_string())
+        );
     }
 }

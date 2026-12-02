@@ -26,14 +26,16 @@ pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) 
 
     if state.modal.show {
         let (action, add_result) = modal_events::handle_modal_key(&mut state.modal, key);
-        if let Some(result) = add_result
-            && let Err(message) = state.add_path(result.path, result.action)
-        {
-            // Replace the modal's success toast with the error.
-            return Some(Action::ShowToast {
-                message,
-                is_error: true,
-            });
+        if let Some(result) = add_result {
+            // A folder already in the list keeps the modal open, to pick another one.
+            let (message, is_error) = match state.add_path(result.path, result.action) {
+                Ok(()) => {
+                    state.modal.show = false;
+                    ("Path added".to_string(), false)
+                }
+                Err(message) => (message, true),
+            };
+            return Some(Action::ShowToast { message, is_error });
         }
         return action.or(Some(Action::Consumed));
     }
@@ -166,4 +168,61 @@ pub fn handle_double_click(state: &mut ConfigState, x: u16, y: u16) -> Option<Ac
         state.edit_selected_pattern();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tabs::Tab;
+    use nfd2nfc_core::config::Config;
+
+    fn shared() -> SharedState {
+        SharedState {
+            watcher_running: false,
+            watcher_waiting: false,
+            watcher_stream_down: false,
+            pending_operation: None,
+            current_tab: Tab::Config,
+        }
+    }
+
+    #[test]
+    fn add_path_stays_open_for_a_folder_already_in_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let mut state = ConfigState::from_config(Config::default());
+        let open = |state: &mut ConfigState| {
+            state.modal.show = true;
+            state.modal.browser.enter_directory(dir.path());
+            let idx = state
+                .modal
+                .browser
+                .entries
+                .iter()
+                .position(|e| e.name == "a");
+            state.modal.browser.list_state.select(idx);
+        };
+
+        open(&mut state);
+        match handle_key(&mut state, KeyCode::Enter, &shared()) {
+            Some(Action::ShowToast { message, is_error }) => {
+                assert_eq!((message.as_str(), is_error), ("Path added", false));
+            }
+            _ => panic!("no toast"),
+        }
+        assert!(!state.modal.show);
+        assert_eq!(state.config.paths.len(), 1);
+
+        // The same folder again: an error, and the modal stays to pick another one.
+        open(&mut state);
+        match handle_key(&mut state, KeyCode::Enter, &shared()) {
+            Some(Action::ShowToast { message, is_error }) => {
+                assert!(message.starts_with("Path already in the list"), "{message}");
+                assert!(is_error);
+            }
+            _ => panic!("no toast"),
+        }
+        assert!(state.modal.show);
+        assert_eq!(state.config.paths.len(), 1);
+    }
 }

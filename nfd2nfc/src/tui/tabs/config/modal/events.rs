@@ -15,7 +15,8 @@ pub struct ModalAddResult {
 }
 
 /// Returns (Option<Action>, Option<ModalAddResult>)
-/// The caller is responsible for applying ModalAddResult to ConfigState.
+/// The caller applies ModalAddResult to ConfigState: it closes the modal, or keeps it
+/// open when the path is already in the list.
 pub fn handle_modal_key(
     modal: &mut AddModalState,
     key: KeyCode,
@@ -51,14 +52,7 @@ pub fn handle_modal_key(
                 .map(|e| e.path.clone())
                 .unwrap_or_else(|| modal.browser.current_dir.clone());
             let action = modal.action;
-            modal.show = false;
-            (
-                Some(Action::ShowToast {
-                    message: "Path added".to_string(),
-                    is_error: false,
-                }),
-                Some(ModalAddResult { path, action }),
-            )
+            (None, Some(ModalAddResult { path, action }))
         }
         KeyCode::Char('t') => {
             if modal.browser.selection_kind() == SelectionKind::Parent {
