@@ -395,9 +395,25 @@ fn volume_kind(volume: &Volume, dir: &Path) -> VolumeKind {
     kind
 }
 
-/// Volumes other than APFS where a rename to NFC was seen to keep the new name, so
-/// their directory listing is not read again after each rename.
-static VERIFIED_KEPT: Lazy<Mutex<HashSet<VolumeKey>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+/// Volumes other than APFS where a rename was seen to keep the new name, per
+/// direction (`true`: to an NFC name), so their directory listing is not read again
+/// after each rename in that direction.
+static VERIFIED_KEPT: Lazy<Mutex<HashSet<(VolumeKey, bool)>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
+
+fn is_verified(key: &(VolumeKey, bool)) -> bool {
+    VERIFIED_KEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
+}
+
+fn mark_verified(key: (VolumeKey, bool)) {
+    VERIFIED_KEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+}
 
 /// Remember that `volume` keeps old names. Only for local volumes other than APFS:
 /// on APFS a mismatch means someone else renamed the item in between, and over the
@@ -437,7 +453,7 @@ fn name_kept(dir: &Path, old_name: &std::ffi::OsStr, new_name: &str, apfs: bool)
 /// different item or do nothing (HFS+, case-sensitive APFS, volumes found to keep
 /// old names). After a rename the stored name is checked, because some volumes
 /// report success without changing it: always on APFS (cheap), and elsewhere until
-/// a rename to NFC is seen to stick on that volume.
+/// a rename in the same direction (to NFC or to NFD) is seen to stick on that volume.
 ///
 /// On APFS, names that differ only in Unicode normalization refer to the same item,
 /// and the kernel's exclusive rename lets the item take another form of its name.
@@ -470,16 +486,9 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
         Err(Refused::Io(e)) => return RenameOutcome::Failed(e),
     }
     let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
-    // Other volumes are checked until one rename to NFC is seen to stick.
-    let nfc = is_nfc(new_name);
-    let verified = !apfs
-        && nfc
-        && volume.as_ref().is_some_and(|v| {
-            VERIFIED_KEPT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&v.key)
-        });
+    // Other volumes are checked until one rename in this direction is seen to stick.
+    let key = volume.as_ref().map(|v| (v.key.clone(), is_nfc(new_name)));
+    let verified = !apfs && key.as_ref().is_some_and(is_verified);
     if !verified {
         match name_kept(dir, old_name, new_name, apfs) {
             Some(false) => {
@@ -488,12 +497,9 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
                 }
                 return RenameOutcome::Skipped(SkipReason::NotKept);
             }
-            Some(true) if !apfs && nfc => {
-                if let Some(v) = &volume {
-                    VERIFIED_KEPT
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(v.key.clone());
+            Some(true) if !apfs => {
+                if let Some(key) = key {
+                    mark_verified(key);
                 }
             }
             _ => {}
@@ -909,6 +915,20 @@ mod tests {
         assert_eq!(nfd_names_under(&outside), 1);
     }
 
+    /// A rename seen to stick in one direction does not vouch for the other.
+    #[test]
+    fn verified_per_direction() {
+        let key = VolumeKey {
+            dev: u64::MAX - 100,
+            fstype: "smbfs".to_string(),
+            mount: PathBuf::from("/nonexistent/verified-per-direction-test"),
+        };
+        assert!(!is_verified(&(key.clone(), true)));
+        mark_verified((key.clone(), true));
+        assert!(is_verified(&(key.clone(), true)));
+        assert!(!is_verified(&(key, false)));
+    }
+
     /// Volumes that are never renamed on are known from their file system type.
     #[test]
     fn volume_kind_by_file_system_type() {
@@ -1083,6 +1103,9 @@ mod tests {
                     is_nfc(&stored),
                     is_nfc(&listed)
                 );
+                // And back to NFD (checked separately from renames to NFC).
+                let back = rename_checked(&dir.join(&name), &nfd_name);
+                println!("{} {kind} back to NFD: {back:?}", dir.display());
                 clean();
             }
         }
