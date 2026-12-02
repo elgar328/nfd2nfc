@@ -63,24 +63,57 @@ const HOUSEKEEPING_INTERVAL: Duration = HEARTBEAT_INTERVAL;
 /// folders, a watch path that appeared).
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The background tasks the watcher cannot do without.
+struct Tasks {
+    heartbeat: Option<JoinHandle<()>>,
+    watchdog: Option<JoinHandle<()>>,
+}
+
+impl Tasks {
+    /// Resolves once one of them panicked, with its name. One that ends normally (the
+    /// watchdog after noticing a replaced binary) is no longer watched.
+    async fn failure(&mut self) -> (&'static str, JoinError) {
+        let Tasks {
+            heartbeat,
+            watchdog,
+        } = self;
+        loop {
+            let (name, result) = tokio::select! {
+                r = async { heartbeat.as_mut().unwrap().await }, if heartbeat.is_some() => {
+                    *heartbeat = None;
+                    ("heartbeat", r)
+                }
+                r = async { watchdog.as_mut().unwrap().await }, if watchdog.is_some() => {
+                    *watchdog = None;
+                    ("binary watchdog", r)
+                }
+                else => std::future::pending().await,
+            };
+            if let Err(e) = result {
+                return (name, e);
+            }
+        }
+    }
+}
+
 /// Wait for blocking setup work, but stop at once on SIGTERM (nothing to save yet: the
-/// startup scan has not started). `None` if the work panicked.
+/// startup scan has not started), or when a background task failed. `None` if the
+/// work panicked.
 async fn or_stop<T>(
     sigterm: &mut Option<Signal>,
     heartbeat: &Mutex<String>,
+    tasks: &mut Tasks,
     task: JoinHandle<T>,
 ) -> Option<T> {
-    let result = match sigterm {
-        Some(sig) => tokio::select! {
-            result = task => result,
-            _ = sig.recv() => {
-                info!("Stopping.");
-                stop_heartbeat(heartbeat);
-                restarts::clean_stop();
-                std::process::exit(crate::exit_code::STOP);
-            }
-        },
-        None => task.await,
+    let result = tokio::select! {
+        result = task => result,
+        _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
+            info!("Stopping.");
+            stop_heartbeat(heartbeat);
+            restarts::clean_stop();
+            std::process::exit(crate::exit_code::STOP);
+        }
+        (name, e) = tasks.failure() => task_failed(name, e, heartbeat),
     };
     result.ok()
 }
@@ -163,8 +196,7 @@ fn spawn_revalidation(
 }
 
 /// A task the watcher cannot do without (heartbeat, binary watchdog) panicked: exit
-/// with an error so the service is started again. A panic during setup is acted on
-/// once the event loop runs.
+/// with an error so the service is started again.
 fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
     error!(
         "The {} task failed ({}). Exiting to be started again.",
@@ -181,6 +213,7 @@ fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
 async fn setup(
     loaded: Loaded,
     sigterm: &mut Option<Signal>,
+    tasks: &mut Tasks,
     sink: &Sink,
     heartbeat: &Mutex<String>,
 ) -> (Active, ScanQueue) {
@@ -194,6 +227,7 @@ async fn setup(
     or_stop(
         sigterm,
         heartbeat,
+        tasks,
         tokio::task::spawn_blocking(move || access::probe(&probe_roots, &[], true)),
     )
     .await;
@@ -236,6 +270,7 @@ async fn setup(
     let started = or_stop(
         sigterm,
         heartbeat,
+        tasks,
         tokio::task::spawn_blocking(move || {
             let _wait = access::begin(None, true);
             EventStream::start(&stream_roots, stream_sink, since, 0)
@@ -320,19 +355,21 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // Holds the hash of the applied config, which the heartbeat publishes.
     let heartbeat = Arc::new(Mutex::new(loaded.hash.clone()));
     let config_changed = Arc::new(Notify::new());
-    let mut heartbeat_task = Some(spawn_heartbeat_task(
-        heartbeat.clone(),
-        config_changed.clone(),
-        stamp,
-    ));
     let binary_replaced = Arc::new(Notify::new());
-    let mut watchdog_task = spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
+    let mut tasks = Tasks {
+        heartbeat: Some(spawn_heartbeat_task(
+            heartbeat.clone(),
+            config_changed.clone(),
+            stamp,
+        )),
+        watchdog: spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone()),
+    };
     tokio::spawn(async {
         tokio::time::sleep(restarts::STABLE_AFTER).await;
         restarts::stable();
     });
 
-    let (mut active, queue) = setup(loaded, &mut sigterm, &sink, &heartbeat).await;
+    let (mut active, queue) = setup(loaded, &mut sigterm, &mut tasks, &sink, &heartbeat).await;
 
     // Config reads and path checks run off the event loop (canonicalize can stall on
     // network volumes); their results come back here.
@@ -410,24 +447,43 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
                 std::process::exit(crate::exit_code::STOP);
             }
-            result = async { heartbeat_task.as_mut().unwrap().await }, if heartbeat_task.is_some() => {
-                heartbeat_task = None;
-                if let Err(e) = result {
-                    task_failed("heartbeat", e, &heartbeat);
-                }
-            }
-            result = async { watchdog_task.as_mut().unwrap().await }, if watchdog_task.is_some() => {
-                // Ends normally after noticing a replaced binary.
-                watchdog_task = None;
-                if let Err(e) = result {
-                    task_failed("binary watchdog", e, &heartbeat);
-                }
-            }
+            (name, e) = tasks.failure() => task_failed(name, e, &heartbeat),
             _ = binary_replaced.notified() => {
                 info!("The watcher binary was replaced. Restarting with the new one.");
                 shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
                 binary::restart(sigterm.as_mut()).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_background_task_is_reported_by_name() {
+        let pause = Duration::from_millis(100);
+        // The watchdog ends normally (a replaced binary); the heartbeat panics later.
+        let mut tasks = Tasks {
+            heartbeat: Some(tokio::spawn(async move {
+                tokio::time::sleep(pause).await;
+                panic!("test panic");
+            })),
+            watchdog: Some(tokio::spawn(async {})),
+        };
+        let (name, e) = tasks.failure().await;
+        assert_eq!(name, "heartbeat");
+        assert!(e.is_panic());
+        assert!(tasks.heartbeat.is_none() && tasks.watchdog.is_none());
+
+        // Tasks that end normally, or none at all, never resolve.
+        let mut tasks = Tasks {
+            heartbeat: Some(tokio::spawn(async {})),
+            watchdog: None,
+        };
+        assert!(tokio::time::timeout(pause, tasks.failure()).await.is_err());
+        assert!(tasks.heartbeat.is_none());
+        assert!(tokio::time::timeout(pause, tasks.failure()).await.is_err());
     }
 }
