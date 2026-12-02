@@ -328,7 +328,9 @@ fn load_rules(path: &Path) -> Result<ProtectRules, String> {
 /// Run a conversion (on a worker thread).
 pub fn run_conversion(request: &ConversionRequest) -> Result<ConvertSummary, String> {
     let path = &request.path;
-    if request.mode == BrowserMode::NameOnly || !path.is_dir() {
+    // The mode was chosen by the kind shown (`start_conversion`): a folder that was
+    // replaced by a file fails as not a directory rather than being renamed.
+    if request.mode == BrowserMode::NameOnly {
         let result = normalize_single_file(path, request.target).map_err(|e| e.to_string())?;
         return Ok(ConvertSummary {
             converted: usize::from(result.is_some()),
@@ -400,4 +402,37 @@ pub struct ConvertSummary {
     pub protected: usize,
     /// Folders left alone because their contents are not downloaded.
     pub not_downloaded: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(path: PathBuf, mode: BrowserMode) -> ConversionRequest {
+        ConversionRequest {
+            path,
+            mode,
+            target: NormalizationTarget::NFC,
+            rules: ProtectRules::empty(),
+        }
+    }
+
+    #[test]
+    fn the_mode_taken_at_the_start_decides() {
+        let dir = tempfile::tempdir().unwrap();
+        // Shown as a file, now a folder: only its own name is looked at.
+        let folder = dir.path().join("x");
+        std::fs::create_dir(&folder).unwrap();
+        let nfd = folder.join("\u{1100}\u{1161}.txt");
+        std::fs::write(&nfd, "").unwrap();
+        let summary = run_conversion(&request(folder, BrowserMode::NameOnly)).unwrap();
+        assert_eq!(summary.converted, 0);
+        assert!(nfd.exists());
+
+        // Shown as a folder, now a file: not converted.
+        let file = dir.path().join("f");
+        std::fs::write(&file, "").unwrap();
+        let err = run_conversion(&request(file, BrowserMode::TopLevel)).unwrap_err();
+        assert!(err.contains("Not a directory"), "{err}");
+    }
 }
