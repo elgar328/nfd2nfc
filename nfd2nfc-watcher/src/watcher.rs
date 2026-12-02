@@ -25,6 +25,7 @@ use events::{
 };
 use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task, stop_heartbeat};
 use log::{debug, error, info, warn};
+use nfd2nfc_core::config::ActiveEntry;
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL};
 use nfd2nfc_core::scan::{RulesCell, ScanRules, rules_fingerprint, with_inodes};
 use state::{
@@ -207,6 +208,21 @@ fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
     std::process::exit(crate::exit_code::FATAL);
 }
 
+/// The entries with the inodes of their folders (see `with_inodes`), and the devices
+/// of the watch folders for the resume check (`u64::MAX` when unreadable).
+fn entry_folders(entries: &[ActiveEntry]) -> (Vec<(ActiveEntry, u64)>, Vec<u64>) {
+    let devs = entries
+        .iter()
+        .filter(|e| e.action.is_watch())
+        .map(|e| {
+            std::fs::metadata(&e.canonical)
+                .map(|m| m.dev())
+                .unwrap_or(u64::MAX)
+        })
+        .collect();
+    (with_inodes(entries), devs)
+}
+
 /// Open the watch folders, decide between a history replay and a full startup scan,
 /// and start the event stream. A stop requested meanwhile ends the process (see
 /// `or_stop`).
@@ -222,31 +238,28 @@ async fn setup(
     let roots = watch_roots(&entries);
 
     // Before the resume state is taken: a stop while waiting leaves it for the next
-    // start. Folder inodes are looked up after the wait.
-    let probe_roots = roots.clone();
-    or_stop(
+    // start. The entry folders are looked up in the same task after the wait, so a
+    // stalled volume does not hold up a stop either.
+    let (probe_roots, probe_entries) = (roots.clone(), entries.clone());
+    let looked_up = or_stop(
         sigterm,
         heartbeat,
         tasks,
-        tokio::task::spawn_blocking(move || access::probe(&probe_roots, &[], true)),
+        tokio::task::spawn_blocking(move || {
+            access::probe(&probe_roots, &[], true);
+            entry_folders(&probe_entries)
+        }),
     )
     .await;
-
-    let root_inodes = with_inodes(&entries);
+    // Only if that task panicked: no devices means no resume (a full scan), and inode
+    // 0 makes the first revalidation rescan the watch folders once.
+    let (root_inodes, entry_devs) =
+        looked_up.unwrap_or_else(|| (entries.iter().map(|e| (e.clone(), 0)).collect(), Vec::new()));
     let protect = config.watch_protect_rules();
 
     // Resume from the last run's change history when nothing is uncertain.
     let saved = resume::take();
     let fingerprint = rules_fingerprint(&root_inodes, &protect);
-    let entry_devs = entries
-        .iter()
-        .filter(|e| e.action.is_watch())
-        .map(|e| {
-            std::fs::metadata(&e.canonical)
-                .map(|m| m.dev())
-                .unwrap_or(u64::MAX)
-        })
-        .collect();
     let now = resume::Now {
         version: resume::build_id(),
         config_hash: &loaded.hash,
@@ -460,6 +473,30 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_folders_give_inodes_and_watch_devices() {
+        use nfd2nfc_core::config::PathAction;
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let meta = std::fs::metadata(&dir).unwrap();
+        let entry = |p: &std::path::Path, action| ActiveEntry {
+            canonical: p.to_path_buf(),
+            action,
+            dev: 0,
+        };
+        let missing = dir.join("missing");
+        let entries = vec![
+            entry(&dir, PathAction::Watch),
+            entry(&missing, PathAction::WatchTopLevel),
+            entry(&dir.join("ex"), PathAction::Exclude),
+        ];
+        let (inodes, devs) = entry_folders(&entries);
+        assert_eq!(inodes[0], (entries[0].clone(), meta.ino()));
+        assert_eq!(inodes[1].1, 0);
+        // Exclude entries have no device in the resume check.
+        assert_eq!(devs, vec![meta.dev(), u64::MAX]);
+    }
 
     #[tokio::test]
     async fn a_failed_background_task_is_reported_by_name() {
