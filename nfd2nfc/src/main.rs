@@ -66,7 +66,7 @@ enum LogAction {
     /// Show past logs for a time period (default if no subcommand)
     Show {
         /// Time range (e.g., 5m, 1h, 30m)
-        #[arg(long, default_value = "30m")]
+        #[arg(long, default_value = cli::DEFAULT_LAST)]
         last: String,
         /// Output as JSON
         #[arg(long)]

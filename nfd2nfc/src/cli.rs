@@ -1444,17 +1444,28 @@ fn cmd_convert_execute(
 
 // === Log ===
 
+/// The period `log show` covers when none is given.
+pub(crate) const DEFAULT_LAST: &str = "30m";
+
 fn cmd_log(action: Option<LogAction>) -> Result<(), Box<dyn std::error::Error>> {
+    let action = action.unwrap_or(LogAction::Show {
+        last: DEFAULT_LAST.to_string(),
+        json: false,
+    });
     match action {
-        None | Some(LogAction::Show { .. }) => {
-            let (last, json) = match action {
-                Some(LogAction::Show { last, json }) => (last, json),
-                _ => ("30m".to_string(), false),
-            };
-            cmd_log_show(&last, json)
-        }
-        Some(LogAction::Stream { json }) => cmd_log_stream(json),
+        LogAction::Show { last, json } => cmd_log_show(&last, json),
+        LogAction::Stream { json } => cmd_log_stream(json),
     }
+}
+
+/// A log entry as JSON: the full timestamp (`2026-12-02 11:23:45.123456+0900`), the
+/// level (`default`, `info`, `debug`, `error`, `fault`) and the message.
+fn log_entry_json(e: &log_service::LogEntry) -> serde_json::Value {
+    json!({
+        "timestamp": e.full_timestamp,
+        "level": e.level.to_lowercase(),
+        "message": e.message,
+    })
 }
 
 fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1462,10 +1473,7 @@ fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>
         log_service::get_log_history(last).map_err(|e| format!("Failed to get logs: {}", e))?;
 
     if json {
-        let items: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|e| json!({"timestamp": e.display_time, "message": e.message}))
-            .collect();
+        let items: Vec<serde_json::Value> = entries.iter().map(log_entry_json).collect();
         println!("{}", json!(items));
     } else if entries.is_empty() {
         println!("No logs found for the last {}.", last);
@@ -1482,13 +1490,33 @@ fn cmd_log_stream(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (_stream, entries) = log_service::LogStream::start()?;
     for entry in entries {
         if json {
-            println!(
-                "{}",
-                json!({"timestamp": entry.display_time, "message": entry.message})
-            );
+            println!("{}", log_entry_json(&entry));
         } else {
             println!("{} {}", entry.display_time, entry.message);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_entries_as_json() {
+        let entry = log_service::LogEntry {
+            display_time: "12-02 11:23:45".to_string(),
+            full_timestamp: "2026-12-02 11:23:45.123456+0900".to_string(),
+            message: "NFD→NFC: ~/a".to_string(),
+            level: "Default".to_string(),
+        };
+        assert_eq!(
+            log_entry_json(&entry),
+            json!({
+                "timestamp": "2026-12-02 11:23:45.123456+0900",
+                "level": "default",
+                "message": "NFD→NFC: ~/a",
+            })
+        );
+    }
 }
