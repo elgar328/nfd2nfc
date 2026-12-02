@@ -1625,6 +1625,29 @@ action = "watch_top_level"
     }
 
     #[test]
+    fn v2_duplicate_paths_keep_the_recursive_watch() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        let text = format!(
+            "[[paths]]\npath = \"{0}\"\naction = \"watch\"\nmode = \"children\"\n\n\
+             [[paths]]\npath = \"{0}\"\naction = \"watch\"\nmode = \"recursive\"\n",
+            dir.display()
+        );
+        let (config, version) = parse_config_text(&text).unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(config.paths[0].action, Watch);
+        assert_eq!(config.paths[0].status, PathStatus::Active);
+        assert_eq!(config.paths[1].action, WatchTopLevel);
+        assert_eq!(config.paths[1].status, PathStatus::Duplicate(0));
+        let deep = dir.join("a/b");
+        assert!(should_convert(
+            &deep,
+            &config.active_entries(),
+            &ProtectRules::empty()
+        ));
+    }
+
+    #[test]
     fn misplaced_protect_patterns_is_an_error() {
         let result = parse_config_text(
             r#"

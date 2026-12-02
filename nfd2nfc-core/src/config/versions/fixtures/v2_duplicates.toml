@@ -1,0 +1,21 @@
+# Written by nfd2nfc 2.x. For one path 2.x applied the first entry's action, and
+# among entries with that action the recursive one: here the third entry.
+[[paths]]
+path = "/nonexistent/d"
+action = "watch"
+mode = "children"
+
+[[paths]]
+path = "/nonexistent/o"
+action = "watch"
+mode = "recursive"
+
+[[paths]]
+path = "/nonexistent/d"
+action = "ignore"
+mode = "recursive"
+
+[[paths]]
+path = "/nonexistent/d/"
+action = "watch"
+mode = "recursive"

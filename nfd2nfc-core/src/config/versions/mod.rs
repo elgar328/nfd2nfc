@@ -145,6 +145,25 @@ mode = "recursive"
     }
 
     #[test]
+    fn v2_duplicates_keep_the_applied_entry_first() {
+        let (file, _) = parse(include_str!("fixtures/v2_duplicates.toml")).unwrap();
+        let paths: Vec<(&str, v3::Action)> = file
+            .paths
+            .iter()
+            .map(|e| (e.path.as_str(), e.action))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("/nonexistent/d/", v3::Action::Watch),
+                ("/nonexistent/d", v3::Action::WatchTopLevel),
+                ("/nonexistent/o", v3::Action::Watch),
+                ("/nonexistent/d", v3::Action::Exclude),
+            ]
+        );
+    }
+
+    #[test]
     fn all_fixtures_upgrade_to_the_same_file() {
         let (v2, _) = parse(include_str!("fixtures/v2_basic.toml")).unwrap();
         let (v3u, _) = parse(include_str!("fixtures/v3_unversioned.toml")).unwrap();
