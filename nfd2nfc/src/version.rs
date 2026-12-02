@@ -16,15 +16,19 @@ pub fn is_newer_than_current(latest: &str) -> bool {
 }
 
 /// Compare two semver strings. Returns true if `latest` is strictly newer than `current`.
+/// A pre-release (`3.0.0-rc.1`) is older than its release (`3.0.0`); pre-releases of
+/// the same version are not ordered among themselves.
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u64, u64, u64) {
-        let mut parts = s.split('.');
-        let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        (major, minor, patch)
+    let key = |s: &str| -> (u64, u64, u64, bool) {
+        let (core, pre) = match s.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (s, None),
+        };
+        let mut parts = core.split('.');
+        let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        (next(), next(), next(), pre.is_none())
     };
-    parse(latest) > parse(current)
+    key(latest) > key(current)
 }
 
 #[cfg(test)]
@@ -39,5 +43,14 @@ mod tests {
         assert!(!is_newer("2.0.0", "2.0.0"));
         assert!(!is_newer("1.9.9", "2.0.0"));
         assert!(!is_newer("2.0.0", "2.0.1"));
+    }
+
+    #[test]
+    fn a_release_is_newer_than_its_pre_releases() {
+        assert!(is_newer("3.0.0", "3.0.0-rc.1"));
+        assert!(is_newer("3.0.1", "3.0.0-rc.1"));
+        assert!(!is_newer("3.0.0-rc.2", "3.0.0"));
+        assert!(!is_newer("3.0.0-rc.2", "3.0.0-rc.1"));
+        assert!(!is_newer("2.9.9", "3.0.0-rc.1"));
     }
 }
