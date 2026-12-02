@@ -1,5 +1,6 @@
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{Paragraph, Wrap};
+use unicode_normalization::UnicodeNormalization;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Number of lines `text` takes in a `Paragraph` wrapped (`Wrap { trim }`) to
@@ -56,9 +57,14 @@ fn wrap_line(text: &str, max_width: usize, lines: &mut Vec<String>) {
 }
 
 /// Keep the end of `text` within `max_width` columns, with "…" in front when cut.
+/// The text is shown in NFC, and a cut never leaves a combining mark in front.
 pub fn truncate_start(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_string();
+    let text: String = text.nfc().collect();
+    if UnicodeWidthStr::width(text.as_str()) <= max_width {
+        return text;
+    }
+    if max_width == 0 {
+        return String::new();
     }
     let mut kept = Vec::new();
     let mut width = 1; // the "…"
@@ -69,6 +75,10 @@ pub fn truncate_start(text: &str, max_width: usize) -> String {
         }
         width += w;
         kept.push(c);
+    }
+    // A mark whose base was cut off would show on its own.
+    while kept.last().is_some_and(|c| c.width() == Some(0)) {
+        kept.pop();
     }
     std::iter::once('…').chain(kept.into_iter().rev()).collect()
 }
@@ -112,6 +122,17 @@ mod tests {
             UnicodeWidthStr::width(truncate_start("가나다라", 4).as_str()),
             3
         );
+    }
+
+    #[test]
+    fn truncate_start_never_leaves_a_lone_mark() {
+        assert_eq!(truncate_start("abc", 0), "");
+        // "가나" decomposed: shown composed, and never "…ᅡ나".
+        let nfd = "\u{1100}\u{1161}\u{1102}\u{1161}";
+        assert_eq!(truncate_start(nfd, 3), "…\u{B098}");
+        assert_eq!(truncate_start(nfd, 4), "\u{AC00}\u{B098}");
+        // A mark without a composed form goes with its base.
+        assert_eq!(truncate_start("xa\u{0328}\u{0301}", 1), "…");
     }
 
     #[test]

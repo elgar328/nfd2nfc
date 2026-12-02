@@ -67,8 +67,12 @@ pub fn render(
 
     let available_update = state.available_update.as_deref();
     let has_update = available_update.is_some();
-    // While the watcher waits to open a folder, two lines under the status say which.
-    let waiting = state.waiting.as_deref().filter(|_| shared.watcher_running);
+    // While the watcher waits to open a folder, two lines under the status say which
+    // (not while a watcher operation runs: the state is not read again meanwhile).
+    let waiting = state
+        .waiting
+        .as_deref()
+        .filter(|_| shared.watcher_running && shared.pending_operation.is_none());
     let status_height: u16 = if waiting.is_some() { 3 } else { 1 };
     let content_height: u16 = 14 + status_height + u16::from(has_update);
 
@@ -133,7 +137,7 @@ pub fn render(
 
     // Description text
     let description = Paragraph::new(
-        "Automatically converts NFD filename to NFC\n\
+        "Automatically converts NFD filenames to NFC\n\
          for seamless cross-platform compatibility.",
     )
     .alignment(Alignment::Center)
@@ -183,15 +187,24 @@ fn center_rect(area: Rect, width: u16, height: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::app::state::PendingWatcherOperation;
     use crate::tui::tabs::Tab;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn draw(state: &mut HomeState, running: bool) -> String {
+        draw_pending(state, running, None)
+    }
+
+    fn draw_pending(
+        state: &mut HomeState,
+        running: bool,
+        pending_operation: Option<PendingWatcherOperation>,
+    ) -> String {
         let shared = SharedState {
             watcher_running: running,
             watcher_waiting: state.waiting.is_some(),
             watcher_stream_down: state.stream_down,
-            pending_operation: None,
+            pending_operation,
             current_tab: Tab::Home,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
@@ -225,6 +238,15 @@ mod tests {
         assert!(out.contains("macOS may be asking for permission"), "{out}");
         // The rest of the page is still there.
         assert!(out.contains("github.com/elgar328/nfd2nfc"), "{out}");
+    }
+
+    #[test]
+    fn hides_the_wait_during_a_watcher_operation() {
+        let mut state = HomeState::offline();
+        state.waiting = Some("~/Desktop".into());
+        let out = draw_pending(&mut state, true, Some(PendingWatcherOperation::Stopping));
+        assert!(out.contains("Stopping..."), "{out}");
+        assert!(!out.contains("Waiting to open"), "{out}");
     }
 
     #[test]
