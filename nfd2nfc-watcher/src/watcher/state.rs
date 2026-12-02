@@ -462,7 +462,13 @@ fn replace_stream(
                 }
                 replay_cut = true;
             } else {
+                // Its wrap notice may come while it is flushed, and the stream is gone
+                // before the next `check_ids_wrapped`.
+                let progress = old.as_ref().map(|o| o.progress().clone());
                 drop(old);
+                if progress.is_some_and(|p| p.take_wrap()) {
+                    rescan_after_wrap(active, queue);
+                }
             }
             if std::mem::take(&mut active.stream_failed) {
                 info!("The file system event stream watches the configured paths again.");
@@ -604,9 +610,13 @@ pub(super) fn check_ids_wrapped(active: &Active, queue: &ScanQueue) {
     let Some(stream) = &active.stream else {
         return;
     };
-    if !stream.progress().take_wrap() {
-        return;
+    if stream.progress().take_wrap() {
+        rescan_after_wrap(active, queue);
     }
+}
+
+/// Event ids wrapped around: mark the run dirty and rescan every watch path.
+fn rescan_after_wrap(active: &Active, queue: &ScanQueue) {
     warn!("File system event ids wrapped around. Rescanning watch paths.");
     mark_dirty(&active.dirty, "event ids wrapped around");
     let (_, rules) = queue.rules().snapshot();
@@ -919,6 +929,39 @@ mod tests {
         let queue = new_queue();
         check_ids_wrapped(&active, &queue);
         assert!(queue.pending_jobs().is_empty());
+    }
+
+    #[test]
+    fn a_wrap_on_a_replaced_stream_is_not_lost() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let sink = test_sink();
+        let mut active = empty_active(0);
+        jobs_after_apply(
+            &mut active,
+            config_of(&[(a.as_path(), PathAction::Watch)], &[]),
+            &sink,
+        );
+        let progress = active.stream.as_ref().unwrap().progress().clone();
+        progress.ids_wrapped.store(true, Ordering::Release);
+        // Another folder: the stream is replaced before housekeeping sees the wrap.
+        let both = config_of(
+            &[
+                (a.as_path(), PathAction::Watch),
+                (b.as_path(), PathAction::Watch),
+            ],
+            &[],
+        );
+        let jobs = jobs_after_apply(&mut active, both, &sink);
+        assert!(active.dirty.load(Ordering::Acquire));
+        assert!(
+            jobs.contains(&format!("{:?}", ScanJob::Tree(a.clone()))),
+            "{jobs:?}"
+        );
+        assert!(!progress.take_wrap());
     }
 
     #[test]
