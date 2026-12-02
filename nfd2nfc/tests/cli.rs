@@ -838,6 +838,48 @@ fn refuses_to_change_a_broken_config() {
 
     let err = home.usage_error(&["config", "add", "~/a", "--action", "bogus"]);
     assert!(err.contains("invalid value 'bogus'"), "{err}");
+
+    // `config check` cannot tell what the watcher does (it keeps an earlier config).
+    let err = home.fails(&["config", "check", "~/a", "--json"]);
+    assert!(
+        err.contains("Config file format is invalid")
+            && err.contains("Fix ~/.config/nfd2nfc/config.toml first."),
+        "{err}"
+    );
+}
+
+/// A config file from a newer version is read for listing (with a warning) but never
+/// changed.
+#[test]
+fn refuses_to_change_a_newer_config() {
+    let home = Home::new();
+    fs::create_dir_all(home.config_dir()).unwrap();
+    fs::create_dir(home.join("a")).unwrap();
+    let newer = "config_version = 99\n";
+    fs::write(home.config_file(), newer).unwrap();
+
+    for args in [
+        &["config", "add", "~/a"][..],
+        &["config", "remove", "1"],
+        &["config", "protect", "add", "*.foo"],
+        &["config", "protect", "reset"],
+    ] {
+        let err = home.fails(args);
+        assert!(
+            err.contains("written by a newer version of nfd2nfc")
+                && err.contains("Upgrade nfd2nfc to change it."),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(fs::read_to_string(home.config_file()).unwrap(), newer);
+
+    let out = home.run(&["config", "list"]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("Warning: Config file was written by a newer version"),
+        "{stderr}"
+    );
 }
 
 /// Option values are checked by clap: exit status 2 and the possible values; mode
