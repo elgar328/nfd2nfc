@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
-use nfd2nfc_core::config::load_config;
+use nfd2nfc_core::config::{ConfigError, load_protect_rules_from};
+use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::normalizer::{
     ConversionError, NormalizationTarget, normalize_directory, normalize_single_file,
 };
@@ -74,7 +75,11 @@ pub struct BrowserState {
     pub mode: BrowserMode,
     /// Skip items matching protect patterns in folder conversions. Not persisted.
     pub protect: bool,
-    pub rules: ProtectRules,
+    /// The saved protect patterns, or why a folder conversion with Protect on is
+    /// refused (the config cannot be read, so the user's own patterns are unknown).
+    pub rules: Result<ProtectRules, String>,
+    /// The config file the rules are read from.
+    pub config_path: PathBuf,
     /// Whether the Browser tab was active on the previous tick.
     pub was_active: bool,
     /// The entry the last single click selected. A double-click opens this one: the
@@ -135,7 +140,8 @@ impl BrowserState {
             action: BrowserAction::Convert,
             mode: BrowserMode::NameOnly,
             protect: true,
-            rules: load_config().0.protect_rules(),
+            rules: load_rules(&CONFIG_PATH),
+            config_path: CONFIG_PATH.clone(),
             was_active: false,
             clicked: None,
             converting: None,
@@ -144,7 +150,7 @@ impl BrowserState {
 
     /// Reload protect patterns from the saved config.
     pub fn reload_rules(&mut self) {
-        self.rules = load_config().0.protect_rules();
+        self.rules = load_rules(&self.config_path);
     }
 
     /// Protection applies to folder conversions (Top level only / Recursive).
@@ -166,8 +172,20 @@ impl BrowserState {
                 true,
             ));
         }
+        // Without the saved patterns nothing can be told about protected items (in
+        // Name only mode, where protection does not apply, nothing is shown).
+        let rules = match &self.rules {
+            Ok(rules) => rules,
+            Err(_) if self.protect_applicable() => {
+                return Some((
+                    "⚠ Protect patterns unavailable: the config cannot be read".to_string(),
+                    true,
+                ));
+            }
+            Err(_) => return None,
+        };
         let root = Path::new("/");
-        if let Some(pattern) = self.rules.check(root, &self.dir_browser.current_dir) {
+        if let Some(pattern) = rules.check(root, &self.dir_browser.current_dir) {
             return Some((
                 format!(
                     "⚠ Inside protected \"{}\": conversion bypasses it",
@@ -177,7 +195,7 @@ impl BrowserState {
             ));
         }
         let entry = self.dir_browser.selected_entry().filter(|e| !e.is_parent)?;
-        let pattern = self.rules.check(root, &entry.path)?;
+        let pattern = rules.check(root, &entry.path)?;
         Some((
             format!(
                 "⚠ Protected item (\"{}\"): conversion bypasses it",
@@ -225,21 +243,30 @@ impl BrowserState {
         if self.converting.is_some() {
             return Err("A conversion is still running".to_string());
         }
-        let entry = self
+        let (path, name, is_dir) = self
             .dir_browser
             .selected_entry()
+            .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
             .ok_or_else(|| "Conversion failed: no item selected".to_string())?;
-        let request = ConversionRequest {
-            path: entry.path.clone(),
-            mode: self.mode,
-            target: action.to_target(),
-            rules: if self.protect {
-                self.rules.clone()
-            } else {
-                ProtectRules::empty()
-            },
+        // By the kind shown: an item that became a folder since is not walked.
+        let mode = if is_dir {
+            self.mode
+        } else {
+            BrowserMode::NameOnly
         };
-        let name = entry.name.clone();
+        let rules = if mode == BrowserMode::NameOnly || !self.protect {
+            ProtectRules::empty()
+        } else {
+            // Read again: the config may have been fixed or changed meanwhile.
+            self.reload_rules();
+            self.rules.clone()?
+        };
+        let request = ConversionRequest {
+            path,
+            mode,
+            target: action.to_target(),
+            rules,
+        };
         let (tx, rx) = mpsc::channel();
         terminal::spawn_worker(terminal::CONVERSION_THREAD, move || {
             let _ = tx.send(run_conversion(&request));
@@ -284,6 +311,18 @@ pub fn name_action(form: UnicodeForm) -> Option<BrowserAction> {
         UnicodeForm::NFC => Some(BrowserAction::Reverse),
         UnicodeForm::ASCII => None,
     }
+}
+
+/// The saved protect rules (the defaults if there is no config file), or the message
+/// refusing a folder conversion with Protect on.
+fn load_rules(path: &Path) -> Result<ProtectRules, String> {
+    load_protect_rules_from(path).map_err(|e| {
+        let hint = match e {
+            ConfigError::TooNew(_) => "Upgrade nfd2nfc",
+            _ => "Fix the config file",
+        };
+        format!("{}. {hint}, or press p to turn Protect off.", e.describe())
+    })
 }
 
 /// Run a conversion (on a worker thread).

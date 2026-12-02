@@ -91,7 +91,6 @@ mod tests {
     use crate::tui::tabs::{BrowserState, ConfigState, HomeState, LogsState, Tab};
     use crate::tui::toast::{ToastLevel, ToastState};
     use nfd2nfc_core::config::{Config, PathAction, PathEntry};
-    use nfd2nfc_core::protect::ProtectRules;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn shared(tab: Tab) -> SharedState {
@@ -126,7 +125,8 @@ mod tests {
         converting.dir_browser.enter_directory(dir.path());
         converting.dir_browser.select_next();
         converting.mode = BrowserMode::TopLevel;
-        converting.rules = ProtectRules::empty();
+        converting.config_path = dir.path().join("config.toml");
+        std::fs::write(&converting.config_path, "protect_patterns = []\n").unwrap();
         // Not polled here, so it stays "running" while drawn.
         converting.start_conversion(BrowserAction::Convert).unwrap();
         let entry = |message: &str| LogEntry {

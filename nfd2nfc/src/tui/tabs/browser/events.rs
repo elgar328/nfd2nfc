@@ -217,6 +217,85 @@ mod tests {
         state.auto_adjust_mode();
     }
 
+    /// A config file without protect patterns (not the patterns of whoever runs the
+    /// test), in `dir`.
+    fn no_patterns_config(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "protect_patterns = []\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_folder_conversion_with_protect_needs_a_readable_config() {
+        let _lock = crate::tui::terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("d");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("\u{1100}\u{1161}.txt"), "").unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "not valid toml [").unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = config.clone();
+        state.dir_browser.enter_directory(dir.path());
+        select(&mut state, "d");
+        state.mode = BrowserMode::TopLevel;
+        state.reload_rules();
+
+        let out = draw(&mut state, 80, 24);
+        assert!(out.contains("Protect patterns unavailable"), "{out}");
+        let refused = |state: &mut BrowserState| match state.handle_key(KeyCode::Enter, &shared()) {
+            Some(Action::ShowToast {
+                message,
+                is_error: true,
+            }) => message,
+            _ => panic!("not refused"),
+        };
+        let message = refused(&mut state);
+        assert!(
+            message.starts_with("Config file format is invalid (")
+                && message.ends_with("Fix the config file, or press p to turn Protect off."),
+            "{message}"
+        );
+        assert!(state.converting.is_none());
+        std::fs::write(&config, "config_version = 99\n").unwrap();
+        let message = refused(&mut state);
+        assert!(message.contains("Upgrade nfd2nfc"), "{message}");
+
+        // Fixed while the tab is open: read again at Enter.
+        std::fs::write(&config, "protect_patterns = []\n").unwrap();
+        assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
+        assert_eq!(finish(&mut state), ("Converted 1".to_string(), false));
+
+        // With Protect off the config is not needed.
+        std::fs::write(&config, "not valid toml [").unwrap();
+        std::fs::write(folder.join("\u{1102}\u{1161}.txt"), "").unwrap();
+        state.handle_key(KeyCode::Char('p'), &shared());
+        assert!(!state.protect);
+        assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
+        assert_eq!(finish(&mut state), ("Converted 1".to_string(), false));
+    }
+
+    #[test]
+    fn a_file_converts_by_its_name_whatever_the_mode() {
+        let _lock = crate::tui::terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("\u{1100}\u{1161}.txt"), "").unwrap();
+        let mut state = BrowserState::new();
+        // Unreadable, but a file conversion does not use protect patterns.
+        state.config_path = dir.path().join("config.toml");
+        std::fs::write(&state.config_path, "not valid toml [").unwrap();
+        state.dir_browser.enter_directory(dir.path());
+        select(&mut state, "\u{1100}\u{1161}.txt");
+        state.mode = BrowserMode::TopLevel;
+        assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
+        assert_eq!(finish(&mut state), ("Converted 1".to_string(), false));
+        assert!(dir.path().join("\u{AC00}.txt").exists());
+    }
+
     #[test]
     fn mixed_names_convert_to_nfc() {
         let _lock = crate::tui::terminal::WORKER_TEST_LOCK
@@ -228,6 +307,7 @@ mod tests {
         std::fs::create_dir(dir.path().join(mixed)).unwrap();
         std::fs::write(dir.path().join(format!("{mixed}.txt")), "").unwrap();
         let mut state = BrowserState::new();
+        state.config_path = no_patterns_config(dir.path());
         state.dir_browser.enter_directory(dir.path());
 
         // A folder: its own name can be converted, so Name only stays.
@@ -279,7 +359,7 @@ mod tests {
         state.mode = BrowserMode::TopLevel;
         state.action = BrowserAction::Convert;
         // Not the protect patterns of whoever runs the test.
-        state.rules = nfd2nfc_core::protect::ProtectRules::empty();
+        state.config_path = no_patterns_config(dir.path());
 
         assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
         assert!(state.converting.is_some());
