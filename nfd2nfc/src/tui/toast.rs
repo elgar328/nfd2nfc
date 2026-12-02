@@ -122,10 +122,14 @@ impl ToastState {
             let line_count = text_util::wrapped_height(&toast.message, inner_width, true);
             let toast_height = line_count.saturating_add(2); // + top and bottom border
 
-            // Stop if toast would exceed content area
-            if current_y + toast_height > content_area.y + content_area.height {
+            // A toast taller than the room left is cut (its start shows) rather than
+            // left out; none is drawn below it.
+            let room = (content_area.y + content_area.height).saturating_sub(current_y);
+            let cut = toast_height > room;
+            if cut && room < 3 {
                 break;
             }
+            let toast_height = toast_height.min(room);
 
             let offset = match toast.phase {
                 ToastPhase::Display => 0,
@@ -173,6 +177,9 @@ impl ToastState {
             f.render_widget(Clear, toast_rect);
             f.render_widget(paragraph, toast_rect);
 
+            if cut {
+                break;
+            }
             current_y += toast_height;
         }
     }
@@ -209,6 +216,24 @@ mod tests {
             .collect();
         // The last line ("1)") is drawn too.
         assert!(out.contains("1)"), "{out}");
+    }
+
+    #[test]
+    fn a_toast_taller_than_the_screen_is_cut() {
+        let mut toasts = ToastState::new();
+        toasts.push(format!("start {}", "word ".repeat(400)), ToastLevel::Error);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| toasts.render(f, f.area())).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let out: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(out.contains("start word"), "{out}");
     }
 
     #[test]

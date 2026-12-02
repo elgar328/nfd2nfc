@@ -245,6 +245,23 @@ mod tests {
             "{message}"
         );
         assert!(state.converting.is_none());
+        // Shown whole in a toast at 80x24, even for a long broken line.
+        std::fs::write(&config, format!("{} = [", "x".repeat(300))).unwrap();
+        let message = refused(&mut state);
+        assert!(!message.contains('\n'), "{message}");
+        let mut toast = crate::tui::toast::ToastState::new();
+        toast.push(message, crate::tui::toast::ToastLevel::Error);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| toast.render(f, crate::tui::app::render::layout(f.area()).content))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let out: String = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].symbol().to_string())
+            .collect();
+        assert!(out.contains("Protect off."), "{out}");
+
         std::fs::write(&config, "config_version = 99\n").unwrap();
         let message = refused(&mut state);
         assert!(message.contains("Upgrade nfd2nfc"), "{message}");
