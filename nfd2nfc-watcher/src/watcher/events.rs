@@ -273,7 +273,8 @@ fn process_path(path: PathBuf, flags: u32, rules: &ScanRules, h: &Handling) -> N
     }
 }
 
-/// Queue arrival scans for the folders that still exist, off the event loop.
+/// Queue arrival scans off the event loop (`request_arrival` checks that each is
+/// still a folder).
 fn spawn_arrival_checks(checks: Vec<ArrivalCheck>, h: &Handling) {
     if checks.is_empty() {
         return;
@@ -281,9 +282,7 @@ fn spawn_arrival_checks(checks: Vec<ArrivalCheck>, h: &Handling) {
     let queue = h.queue.clone();
     spawn_counted(h, move || {
         for (path, created_only) in checks {
-            if std::fs::symlink_metadata(&path).is_ok() {
-                queue.request_arrival(path, created_only);
-            }
+            queue.request_arrival(path, created_only);
         }
     });
 }

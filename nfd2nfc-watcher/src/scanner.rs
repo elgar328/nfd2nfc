@@ -233,20 +233,23 @@ impl ScanQueue {
         }
     }
 
-    /// Queue a scan of a folder that appeared. A folder reported again as created
+    /// Queue a scan of a folder that appeared: nothing if it is gone or no longer a
+    /// folder (a link to one is not followed). A folder reported again as created
     /// right after its scan is not scanned twice.
     pub fn request_arrival(&self, dir: PathBuf, created_only: bool) {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
         if created_only {
-            let generation = self.inner.rules.generation();
-            let key = std::fs::symlink_metadata(&dir)
-                .ok()
-                .map(|m| (dir.clone(), m.ino(), generation));
+            let key = (dir.clone(), meta.ino(), self.inner.rules.generation());
             let state = self.lock();
-            if let Some(key) = key
-                && state
-                    .recent_created
-                    .get(&key)
-                    .is_some_and(|t| t.elapsed() < RECENT_CREATED_TTL)
+            if state
+                .recent_created
+                .get(&key)
+                .is_some_and(|t| t.elapsed() < RECENT_CREATED_TTL)
             {
                 return;
             }
@@ -916,6 +919,25 @@ mod tests {
         assert!(!covers(&tree("/w"), &ScanJob::Children("/w/t".into()), &r));
         // A tree does not cover its own folder's name.
         assert!(!covers(&tree("/w/a"), &ScanJob::Name("/w/a".into()), &r));
+    }
+
+    #[test]
+    fn arrivals_only_for_folders() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        let q = queue(rules(&[(dir.to_str().unwrap(), PathAction::Watch)]));
+        for path in [file, link, dir.join("missing")] {
+            q.request_arrival(path, false);
+        }
+        assert!(pending_dirs(&q, FAST).is_empty());
+        q.request_arrival(sub.clone(), true);
+        assert_eq!(pending_dirs(&q, FAST), vec![sub]);
     }
 
     #[test]
