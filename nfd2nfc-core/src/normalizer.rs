@@ -612,8 +612,9 @@ fn rename_checked_in(path: &Path, new_name: &str, not_kept: Option<&NotKeptMemo>
 
 /// What [`rename_checked`] would do, without renaming (dry runs): the item is
 /// looked up, then the volume and a different item that has the new name are
-/// checked. A volume that keeps the old name is known only once a rename in the
-/// same direction shows it, unless its file system type tells.
+/// checked; a new name that cannot be looked up fails, as the rename would. A volume
+/// that keeps the old name is known only once a rename in the same direction shows
+/// it, unless its file system type tells.
 fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
     let source = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -635,11 +636,15 @@ fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
         }
     }
     let new_path = dir.join(new_name);
-    match fs::symlink_metadata(&new_path) {
-        Ok(t) if !same_item(&t, &source) || other_link_named(path, &new_path, &source, apfs) => {
+    match name_holder(fs::symlink_metadata(&new_path)) {
+        Ok(Some(t))
+            if !same_item(&t, &source) || other_link_named(path, &new_path, &source, apfs) =>
+        {
             RenameOutcome::Skipped(SkipReason::TargetExists)
         }
-        _ => RenameOutcome::Renamed(new_path),
+        Ok(_) => RenameOutcome::Renamed(new_path),
+        Err(e) if is_gone(&e) => RenameOutcome::Gone,
+        Err(e) => RenameOutcome::Failed(e),
     }
 }
 
@@ -793,8 +798,20 @@ impl Drop for DeviceTurn {
     }
 }
 
+/// The item that has a name, from its lookup: `None` only when nothing has it. Any
+/// other lookup error leaves the name unknown, so it is not free.
+fn name_holder(lookup: std::io::Result<fs::Metadata>) -> std::io::Result<Option<fs::Metadata>> {
+    match lookup {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Where the kernel cannot refuse an existing target itself: check it, then rename,
 /// one at a time per device in this process (other processes can still race it).
+/// Only a missing name counts as free: any other lookup error refuses the rename (an
+/// error showing the item is gone is reported as gone by the caller).
 fn rename_after_check(
     from: &Path,
     to: &Path,
@@ -804,10 +821,12 @@ fn rename_after_check(
     c_to: &CStr,
 ) -> Result<(), Refused> {
     let _turn = DeviceTurn::wait_for(source.dev());
-    match fs::symlink_metadata(to) {
-        Ok(t) if same_item(&t, source) => rename_onto_itself(from, to, source, apfs, c_from, c_to),
-        Ok(_) => Err(Refused::TargetExists),
-        Err(_) => rename_nofollow(c_from, c_to, 0).map_err(Refused::Io),
+    match name_holder(fs::symlink_metadata(to)).map_err(Refused::Io)? {
+        Some(t) if same_item(&t, source) => {
+            rename_onto_itself(from, to, source, apfs, c_from, c_to)
+        }
+        Some(_) => Err(Refused::TargetExists),
+        None => rename_nofollow(c_from, c_to, 0).map_err(Refused::Io),
     }
 }
 
@@ -980,7 +999,8 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
 /// nor descended into; they are reported in `skipped`. Pass `ProtectRules::empty()`
 /// to disable protection.
 /// With `dry_run`, nothing is renamed: `converted` lists what would be, and `errors`
-/// the items that would be skipped for their volume or an existing name.
+/// the items that would be skipped for their volume or an existing name, or whose
+/// new name cannot be looked up.
 pub fn normalize_directory(
     target_folder: &Path,
     recursive: bool,
@@ -1589,6 +1609,43 @@ mod tests {
             predict_rename(&dir, &file, "안.txt"),
             RenameOutcome::Renamed(_)
         ));
+    }
+
+    #[test]
+    fn only_a_missing_name_is_free() {
+        let err = |code| Err(std::io::Error::from_raw_os_error(code));
+        assert!(matches!(name_holder(err(libc::ENOENT)), Ok(None)));
+        for code in [libc::EIO, libc::EACCES, libc::ENOTDIR] {
+            match name_holder(err(code)) {
+                Err(e) => assert_eq!(e.raw_os_error(), Some(code)),
+                Ok(_) => panic!("errno {code} counted as free"),
+            }
+        }
+        let temp = TempDir::new().unwrap();
+        assert!(matches!(
+            name_holder(fs::symlink_metadata(temp.path())),
+            Ok(Some(_))
+        ));
+    }
+
+    /// A new name that cannot be looked up (too long here) is not free: the prediction
+    /// fails, as the rename does.
+    #[test]
+    fn predict_rename_fails_on_a_name_it_cannot_look_up() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        let x = dir.join("x");
+        File::create(&x).unwrap();
+        let too_long = "a".repeat(256);
+        match predict_rename(&dir, &x, &too_long) {
+            RenameOutcome::Failed(e) => assert_eq!(e.raw_os_error(), Some(libc::ENAMETOOLONG)),
+            other => panic!("unexpected {other:?}"),
+        }
+        match rename_checked(&x, &too_long) {
+            RenameOutcome::Failed(e) => assert_eq!(e.raw_os_error(), Some(libc::ENAMETOOLONG)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(x.exists());
     }
 
     /// Renames that check the target themselves never replace each other.
