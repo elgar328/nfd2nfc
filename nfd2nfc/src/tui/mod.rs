@@ -1,6 +1,7 @@
 pub mod app;
 pub mod component;
 pub mod dir_browser;
+pub mod file_stamp;
 pub mod shortcuts;
 pub mod styles;
 pub mod tabs;

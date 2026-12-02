@@ -9,6 +9,7 @@ use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::protect::ProtectPattern;
 
 use crate::tui::component::{SharedState, next_index, prev_index};
+use crate::tui::file_stamp::FileStamp;
 use crate::tui::tabs::Tab;
 use crate::tui::tabs::config::modal::state::AddModalState;
 use crate::tui::tabs::config::pattern_modal::state::PatternModalState;
@@ -64,16 +65,6 @@ impl ItemKey {
             .collect();
         matches.get(self.nth).or(matches.last()).copied()
     }
-}
-
-/// What tells that the config file changed: its identity, size and modification
-/// time (through a symlink).
-type FileStamp = (u64, u64, u64, i64, i64);
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
 
 /// Selected items, so selection survives re-sorting.
@@ -381,7 +372,7 @@ impl ConfigState {
         }
         // Taken before reading, so that a change during the read is seen next time.
         // A file that cannot be read is tried again only once it changes.
-        let stamp = file_stamp(path);
+        let stamp = FileStamp::of(path);
         if stamp == self.reload_stamp {
             return false;
         }
@@ -580,6 +571,18 @@ mod tests {
         file.save_to_file(&path).unwrap();
         assert!(state.reload_unchanged_at(&path));
         assert!(state.config.paths.is_empty());
+    }
+
+    #[test]
+    fn reloads_a_file_made_readable_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path, mut state) = setup();
+        assert!(state.reload_unchanged_at(&path));
+        // Unreadable, then readable again by a permission change only.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        state.reload_unchanged_at(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(state.reload_unchanged_at(&path));
     }
 
     #[test]
