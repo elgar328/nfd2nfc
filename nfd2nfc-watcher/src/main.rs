@@ -47,12 +47,22 @@ async fn main() {
     init_logger(verbose);
     install_panic_hook();
 
-    // Looking at a cloud placeholder must never download it.
-    scanner::set_process_io_policy();
-
     // Force HOME_DIR initialization via lazy singleton.
     // If HOME is not set, exit normally (code 0) to prevent auto-restart.
     Lazy::force(&HOME_DIR);
+
+    // The cache folder holds the heartbeat and the restart budget's files.
+    if let Some(parent) = HEARTBEAT_PATH.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        warn!("Failed to create heartbeat directory: {}", e);
+    }
+    // As early as possible, so a failure in anything after counts (see `restarts`).
+    // Stops here after repeated failures.
+    watcher::restarts::check_at_start();
+
+    // Looking at a cloud placeholder must never download it.
+    scanner::set_process_io_policy();
 
     // Load the configuration file. On error, use empty config (no watch paths);
     // the file is checked again whenever it changes. Its stamp is taken first, so a
@@ -63,14 +73,6 @@ async fn main() {
         warn!("Config load issue: {}", e);
     }
 
-    // Initialize heartbeat: create directory and initial file
-    if let Some(parent) = HEARTBEAT_PATH.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        warn!("Failed to create heartbeat directory: {}", e);
-    }
-    // Stops here after repeated failures (see `restarts`).
-    watcher::restarts::check_at_start();
     if let Err(e) = watcher::write_heartbeat(&watcher::heartbeat_text(&loaded.hash, None, false)) {
         warn!("Failed to write initial heartbeat file: {}", e);
     }
