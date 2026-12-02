@@ -509,12 +509,20 @@ pub fn note_kept_folder(path: &Path) {
 /// Whether the watcher should convert `path`: it must be covered by a watch rule,
 /// not protected below that rule's directory, and not contain any entry's directory.
 pub fn should_convert(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules) -> bool {
-    match effective_entry(path, entries) {
-        Some(e) if e.action.is_watch() => {
-            rules.check(&e.canonical, path).is_none() && !contains_entry(path, entries)
-        }
-        _ => false,
-    }
+    converting_entry(path, entries, rules).is_some()
+}
+
+/// The watch entry that decides to convert `path`, if [`should_convert`] holds.
+fn converting_entry<'a>(
+    path: &Path,
+    entries: &'a [ActiveEntry],
+    rules: &ProtectRules,
+) -> Option<&'a ActiveEntry> {
+    effective_entry(path, entries).filter(|e| {
+        e.action.is_watch()
+            && rules.check(&e.canonical, path).is_none()
+            && !contains_entry(path, entries)
+    })
 }
 
 /// Whether `path` is on the volume of `entry`'s folder: a watch path does not reach
@@ -530,8 +538,7 @@ pub fn on_entry_volume(path: &Path, entry: &ActiveEntry) -> bool {
 /// [`should_convert`], and the item is on the volume of the entry that decides it.
 /// Reads the item's metadata, so it is meant right before a rename.
 pub fn should_convert_on_disk(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules) -> bool {
-    should_convert(path, entries, rules)
-        && effective_entry(path, entries).is_some_and(|e| on_entry_volume(path, e))
+    converting_entry(path, entries, rules).is_some_and(|e| on_entry_volume(path, e))
 }
 
 /// The device of `path`, or of its nearest existing ancestor; `None` if none can be
