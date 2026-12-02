@@ -14,8 +14,12 @@ use std::any::Any;
 /// Exit codes of the watcher service. The launchd plist restarts it after a nonzero
 /// exit (or a crash) and never after exit 0.
 pub(crate) mod exit_code {
-    /// A task the watcher cannot run without failed: restart.
+    /// Stopped on purpose (stop request, binary removed): not started again.
+    pub const STOP: i32 = 0;
+    /// A task the watcher cannot run without failed: started again.
     pub const FATAL: i32 = 70;
+    /// The new binary could not be started yet: started again.
+    pub const RETRY_LATER: i32 = 75;
 }
 
 #[tokio::main]

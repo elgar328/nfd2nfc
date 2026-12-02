@@ -10,6 +10,7 @@
 use super::heartbeat::stop_heartbeat;
 use super::state::end_startup_scan;
 use crate::exe::{self, ExeStamp};
+use crate::exit_code;
 use log::{error, info, warn};
 use nfd2nfc_core::constants::{HEARTBEAT_INTERVAL, PLIST_PATH};
 use nfd2nfc_core::utils::plist_program_path;
@@ -148,11 +149,7 @@ pub(super) fn spawn_binary_watchdog(
                 Verdict::Removed => {
                     info!("Binary removed. Cleaning up plist and exiting.");
                     stop_heartbeat(&heartbeat);
-                    if plist_runs(path) {
-                        let _ = std::fs::remove_file(&*PLIST_PATH);
-                    }
-                    end_startup_scan();
-                    std::process::exit(0);
+                    removed(path);
                 }
                 Verdict::Replaced => {
                     replaced.notify_one();
@@ -161,6 +158,17 @@ pub(super) fn spawn_binary_watchdog(
             }
         }
     }))
+}
+
+/// The executable is gone (uninstalled): unregister the service if it still runs
+/// `path`, and stop for good. Not a crash, so the startup scan's crash guard is reset
+/// as on a clean stop. Call after the heartbeat was stopped.
+fn removed(path: &Path) -> ! {
+    if plist_runs(path) {
+        let _ = std::fs::remove_file(&*PLIST_PATH);
+    }
+    end_startup_scan();
+    std::process::exit(exit_code::STOP);
 }
 
 /// Start the new executable in place of this process (same process id, so launchd
@@ -178,25 +186,32 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
         )
     {
         info!("Stopping.");
-        std::process::exit(0);
+        std::process::exit(exit_code::STOP);
     }
-    if let Some(path) = exe::path() {
-        for attempt in 1..=EXEC_ATTEMPTS {
-            // Returns only on failure.
-            let e = std::process::Command::new(path)
-                .args(std::env::args_os().skip(1))
-                .exec();
-            warn!(
-                "Could not start the new binary (attempt {} of {}): {}",
-                attempt, EXEC_ATTEMPTS, e
-            );
-            if attempt < EXEC_ATTEMPTS {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
+    let Some(path) = exe::path() else {
+        error!("Could not restart on the new binary: its path is unknown. Stopping.");
+        std::process::exit(exit_code::STOP);
+    };
+    for attempt in 1..=EXEC_ATTEMPTS {
+        // Returns only on failure.
+        let e = std::process::Command::new(path)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        warn!(
+            "Could not start the new binary (attempt {} of {}): {}",
+            attempt, EXEC_ATTEMPTS, e
+        );
+        if attempt < EXEC_ATTEMPTS {
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-    error!("Could not restart on the new binary. Stopping; start the watcher again from nfd2nfc.");
-    std::process::exit(0);
+    // Removed meanwhile: as when the watchdog finds it gone.
+    if matches!(path.try_exists(), Ok(false)) {
+        info!("Binary removed. Cleaning up plist and exiting.");
+        removed(path);
+    }
+    error!("Could not restart on the new binary. Exiting to be started again.");
+    std::process::exit(exit_code::RETRY_LATER);
 }
 
 #[cfg(test)]

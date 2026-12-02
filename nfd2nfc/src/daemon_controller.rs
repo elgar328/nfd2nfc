@@ -231,8 +231,13 @@ pub(crate) fn plist_watcher_path() -> Option<String> {
 
 /// The launchd plist for the watcher service.
 fn plist_content() -> Result<String, String> {
-    let watcher_path = watcher_binary_path()?;
-    Ok(format!(
+    Ok(plist_for(&watcher_binary_path()?))
+}
+
+/// The plist that runs `watcher`. launchd starts the watcher again after a crash or
+/// an exit with an error, never after a normal exit (a stop, or a removed binary).
+fn plist_for(watcher: &Path) -> String {
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -246,6 +251,8 @@ fn plist_content() -> Result<String, String> {
     </array>
     <key>KeepAlive</key>
     <dict>
+        <key>SuccessfulExit</key>
+        <false/>
         <key>Crashed</key>
         <true/>
     </dict>
@@ -255,8 +262,8 @@ fn plist_content() -> Result<String, String> {
 </plist>
 "#,
         label = NFD2NFC_SERVICE_LABEL,
-        watcher = xml_escape(&watcher_path.display().to_string()),
-    ))
+        watcher = xml_escape(&watcher.display().to_string()),
+    )
 }
 
 /// Generate the launchd plist file for the watcher service.
@@ -398,6 +405,19 @@ pub fn try_restart_watcher() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn plist_restarts_only_after_a_failure() {
+        let plist = plist_for(Path::new("/opt/a&b/nfd2nfc-watcher"));
+        let keep_alive = &plist[plist.find("<key>KeepAlive</key>").unwrap()..];
+        let keep_alive = &keep_alive[..keep_alive.find("</dict>").unwrap()];
+        assert!(keep_alive.contains("<key>SuccessfulExit</key>\n        <false/>"));
+        assert!(keep_alive.contains("<key>Crashed</key>\n        <true/>"));
+        assert_eq!(
+            plist_program_path(&plist).as_deref(),
+            Some("/opt/a&b/nfd2nfc-watcher")
+        );
+    }
 
     #[test]
     fn waits_until_the_service_is_gone() {

@@ -73,7 +73,7 @@ async fn or_stop<T>(
             _ = sig.recv() => {
                 info!("Stopping.");
                 stop_heartbeat(heartbeat);
-                std::process::exit(0);
+                std::process::exit(crate::exit_code::STOP);
             }
         },
         None => task.await,
@@ -197,12 +197,12 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 e
             );
             stop_heartbeat(&heartbeat);
-            std::process::exit(0);
+            std::process::exit(crate::exit_code::STOP);
         }
         None => {
             error!("Starting the file system event stream failed unexpectedly. Exiting.");
             stop_heartbeat(&heartbeat);
-            std::process::exit(0);
+            std::process::exit(crate::exit_code::STOP);
         }
     };
     log_watch_summary("started", &entries);
@@ -344,7 +344,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
                 info!("Stopping.");
                 shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
-                std::process::exit(0);
+                std::process::exit(crate::exit_code::STOP);
             }
             result = async { heartbeat_task.as_mut().unwrap().await }, if heartbeat_task.is_some() => {
                 heartbeat_task = None;
