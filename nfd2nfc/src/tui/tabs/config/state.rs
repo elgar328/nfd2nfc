@@ -14,7 +14,8 @@ use crate::tui::tabs::config::modal::state::AddModalState;
 use crate::tui::tabs::config::pattern_modal::state::PatternModalState;
 use crate::tui::tick_timer::TickTimer;
 
-const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+/// Statuses only change when folders appear or vanish (edits refresh them at once).
+const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,16 @@ impl ItemKey {
     }
 }
 
+/// What tells that the config file changed: its identity, size and modification
+/// time (through a symlink).
+type FileStamp = (u64, u64, u64, i64, i64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
 /// Selected items, so selection survives re-sorting.
 struct Selection {
     path: Option<ItemKey>,
@@ -87,6 +98,8 @@ pub struct ConfigState {
     /// the table may have scrolled under the pointer since (the description box
     /// grows with the selection).
     pub clicked_pattern: Option<ItemKey>,
+    /// The file's stamp when the lists were last reloaded from it.
+    reload_stamp: Option<FileStamp>,
     status_refresh_timer: TickTimer,
     config_reload_timer: TickTimer,
 }
@@ -104,6 +117,7 @@ impl ConfigState {
             protect_changed: false,
             table_rows: Rect::default(),
             clicked_pattern: None,
+            reload_stamp: None,
             status_refresh_timer: TickTimer::new(STATUS_REFRESH_INTERVAL),
             config_reload_timer: TickTimer::new(CONFIG_RELOAD_INTERVAL),
         };
@@ -359,27 +373,37 @@ impl ConfigState {
         Ok(())
     }
 
-    /// Pick up external edits to the file for lists without unsaved changes.
-    fn reload_unchanged_at(&mut self, path: &Path) {
+    /// Pick up external edits to the file for lists without unsaved changes, if the
+    /// file changed since the last time. Returns whether the lists were reloaded.
+    fn reload_unchanged_at(&mut self, path: &Path) -> bool {
         if self.paths_changed && self.protect_changed {
-            return;
+            return false;
         }
+        // Taken before reading, so that a change during the read is seen next time.
+        // A file that cannot be read is tried again only once it changes.
+        let stamp = file_stamp(path);
+        if stamp == self.reload_stamp {
+            return false;
+        }
+        self.reload_stamp = stamp;
         let (file, err) = load_config_from(path);
-        if err.is_none() {
-            self.replace_lists(file, !self.paths_changed, !self.protect_changed);
+        if err.is_some() {
+            return false;
         }
+        self.replace_lists(file, !self.paths_changed, !self.protect_changed);
+        true
     }
 
     pub fn poll(&mut self, shared: &SharedState) {
         if shared.current_tab == Tab::Config {
             self.modal.tick();
             if !self.any_modal_open() {
-                if self.status_refresh_timer.ready() {
+                // A reload refreshes the statuses too.
+                let reloaded =
+                    self.config_reload_timer.ready() && self.reload_unchanged_at(&CONFIG_PATH);
+                if self.status_refresh_timer.ready() && !reloaded {
                     let sel = self.selection();
                     self.refresh_keep_selection(sel);
-                }
-                if self.config_reload_timer.ready() {
-                    self.reload_unchanged_at(&CONFIG_PATH);
                 }
             }
         }
@@ -536,7 +560,7 @@ mod tests {
         // The periodic refresh and a reload keep the second ones selected.
         let sel = state.selection();
         state.refresh_keep_selection(sel);
-        state.reload_unchanged_at(&path);
+        assert!(state.reload_unchanged_at(&path));
         assert_eq!(state.table_state.selected(), Some(1));
         assert_eq!(state.protect_table_state.selected(), Some(1));
 
@@ -544,6 +568,18 @@ mod tests {
         state.delete_selected();
         assert_eq!(state.config.paths.len(), 1);
         assert_eq!(state.table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn reloads_only_a_changed_file() {
+        let (_dir, path, mut state) = setup();
+        assert!(state.reload_unchanged_at(&path));
+        assert!(!state.reload_unchanged_at(&path), "unchanged file");
+        let (mut file, _) = load_config_from(&path);
+        file.paths.clear();
+        file.save_to_file(&path).unwrap();
+        assert!(state.reload_unchanged_at(&path));
+        assert!(state.config.paths.is_empty());
     }
 
     #[test]
