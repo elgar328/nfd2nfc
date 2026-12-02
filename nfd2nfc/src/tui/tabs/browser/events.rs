@@ -6,7 +6,8 @@ use crate::tui::dir_browser::{SelectionKind, UnicodeForm};
 use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState};
 
 pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState) -> Option<Action> {
-    // While a conversion runs, its settings stay as they were when it started.
+    // While a conversion runs, no second one starts and the settings are not
+    // changed by hand (the running one uses what was set when it started).
     if state.converting.is_some() {
         match key {
             KeyCode::Enter => {

@@ -187,7 +187,8 @@ pub fn render(
         ),
     };
 
-    // Click areas: Action clickable for dirs except DirUnicode+NameOnly; Mode clickable for dirs only
+    // Click areas, none while a conversion runs: Action for folders except a
+    // Unicode-named one in Name only mode; Mode for folders; Protect where it applies.
     let action_clickable = !busy
         && kind.is_dir()
         && !(kind == SelectionKind::DirUnicode && state.mode == BrowserMode::NameOnly);
