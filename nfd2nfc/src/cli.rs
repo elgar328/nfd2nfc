@@ -5,6 +5,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 
 use clap::ValueEnum;
 use serde_json::json;
+use unicode_width::UnicodeWidthStr;
 
 use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, PLIST_PATH};
@@ -752,7 +753,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                     entry_label(&config, *entry)
                 ),
                 Decision::OtherVolume { entry } => format!(
-                    "not converted: on another volume than {}; add that volume's folder as its own entry to convert it",
+                    "not converted: on a different volume from {}; add that volume's folder as its own entry to convert it",
                     entry_label(&config, *entry)
                 ),
                 Decision::NotWatched => "not watched".to_string(),
@@ -843,7 +844,7 @@ fn list_label(paths: &[PathEntry]) -> impl Fn(usize) -> String + '_ {
 }
 
 /// For a dry run: names an entry of the changed list `after` by its number in the
-/// list as it is now (`map`, see `match_before`), or as the new entry.
+/// list as it is now (`map`, see `index_before`), or as the new entry.
 fn current_label<'a>(
     after: &'a [PathEntry],
     map: &'a [Option<usize>],
@@ -1261,25 +1262,23 @@ fn pattern_to_json(p: &ProtectPattern) -> serde_json::Value {
     })
 }
 
-fn print_pattern(p: &ProtectPattern, width: usize) {
-    println!(
-        "{:<width$}  {:<4}  {}{}",
+/// One `config protect list` line, the pattern padded to `width` terminal columns
+/// (wide characters take two, combining marks none).
+fn pattern_line(p: &ProtectPattern, width: usize) -> String {
+    let pad = " ".repeat(width.saturating_sub(p.raw.width()));
+    format!(
+        "{}{pad}  {:<4}  {}{}",
         p.raw,
         pattern_kind_str(p),
         pattern_status_to_str(&p.status),
         note_suffix(pattern_note(p), "  "),
-        width = width
-    );
+    )
 }
 
 fn print_patterns(patterns: &[ProtectPattern]) {
-    let width = patterns
-        .iter()
-        .map(|p| p.raw.chars().count())
-        .max()
-        .unwrap_or(0);
+    let width = patterns.iter().map(|p| p.raw.width()).max().unwrap_or(0);
     for p in patterns {
-        print_pattern(p, width);
+        println!("{}", pattern_line(p, width));
     }
 }
 
@@ -2065,6 +2064,27 @@ Update:           up to date
             "No logs found since the last boot."
         );
         assert_eq!(no_logs_message("30m"), "No logs found for the last 30m.");
+    }
+
+    #[test]
+    fn protect_list_aligns_wide_patterns() {
+        use unicode_normalization::UnicodeNormalization;
+        let nfd: String = "한글*".nfd().collect();
+        let patterns = [
+            ProtectPattern::new("한글*.txt"),
+            ProtectPattern::new("*.app"),
+            ProtectPattern::new(&nfd),
+        ];
+        let width = patterns.iter().map(|p| p.raw.width()).max().unwrap();
+        assert_eq!(width, 9);
+        let columns: Vec<usize> = patterns
+            .iter()
+            .map(|p| {
+                let line = pattern_line(p, width);
+                line[..line.find("  name").unwrap()].width()
+            })
+            .collect();
+        assert_eq!(columns, [9, 9, 9]);
     }
 
     #[test]

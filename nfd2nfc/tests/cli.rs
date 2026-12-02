@@ -527,7 +527,7 @@ fn watch_path_on_a_volume_inside_another() {
     assert_eq!(checks[1]["decision"], "convert");
     let out = home.run(&["config", "check", "/dev/null"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("on another volume than #1"), "{text}");
+    assert!(text.contains("on a different volume from #1"), "{text}");
 }
 
 #[test]
