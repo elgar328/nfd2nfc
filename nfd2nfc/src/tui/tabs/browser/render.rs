@@ -20,6 +20,7 @@ use crate::tui::styles::{
 };
 use crate::tui::tabs::browser::state::{BrowserAction, BrowserState};
 use nfd2nfc_core::utils::abbreviate_home_path;
+use unicode_width::UnicodeWidthStr;
 
 pub fn render(
     state: &mut BrowserState,
@@ -234,6 +235,21 @@ pub fn render(
         ]
     };
 
+    // While a conversion runs the options cannot be changed: all of them gray.
+    let dim = |spans: Vec<Span<'static>>| -> Vec<Span<'static>> {
+        if busy {
+            spans.into_iter().map(|s| s.style(dimmed_style())).collect()
+        } else {
+            spans
+        }
+    };
+    let (action_spans, separator_spans, mode_spans, protect_spans) = (
+        dim(action_spans),
+        dim(separator_spans),
+        dim(mode_spans),
+        dim(protect_spans),
+    );
+
     let option_items: Vec<(Vec<Span>, Option<KeyCode>)> = vec![
         (
             action_spans,
@@ -266,14 +282,15 @@ pub fn render(
     // Row 1: a running conversion, or the protect notice (if any); row 2: options.
     // The area height stays 2 lines.
     let notice = match &state.converting {
-        Some(job) => Some((
-            format!(
-                "◐ Converting {}… {}s",
-                job.name,
-                job.started.elapsed().as_secs()
-            ),
-            false,
-        )),
+        Some(job) => {
+            // The name is cut to keep the seconds in view.
+            let prefix = "◐ Converting ";
+            let suffix = format!("… {}s", job.started.elapsed().as_secs());
+            let room =
+                usize::from(options_area.width).saturating_sub(prefix.width() + suffix.width());
+            let name = text_util::truncate_end(&job.name, room);
+            Some((format!("{prefix}{name}{suffix}"), false))
+        }
         None => state.protect_notice(),
     };
     if let Some((message, danger)) = notice {

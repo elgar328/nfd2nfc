@@ -188,7 +188,7 @@ impl BrowserState {
         if let Some(pattern) = rules.check(root, &self.dir_browser.current_dir) {
             return Some((
                 format!(
-                    "⚠ Inside protected \"{}\": conversion bypasses it",
+                    "⚠ Inside protected \"{}\": conversion bypasses protection",
                     shorten(pattern)
                 ),
                 false,
@@ -198,7 +198,7 @@ impl BrowserState {
         let pattern = rules.check(root, &entry.path)?;
         Some((
             format!(
-                "⚠ Protected item (\"{}\"): conversion bypasses it",
+                "⚠ Protected item (\"{}\"): conversion bypasses protection",
                 shorten(pattern)
             ),
             false,
@@ -360,7 +360,7 @@ fn summary_message(summary: &ConvertSummary, base: &Path) -> (String, bool) {
     }
     if summary.not_downloaded > 0 {
         notes.push(format!(
-            "{} not downloaded skipped",
+            "{} skipped as not downloaded",
             count(summary.not_downloaded, "folder")
         ));
     }

@@ -342,6 +342,55 @@ mod tests {
         );
     }
 
+    /// The cells of row `y` with the text `needle`, if found.
+    fn find_in_row(buffer: &ratatui::buffer::Buffer, y: u16, needle: &str) -> Option<u16> {
+        let row: Vec<&str> = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        let chars: Vec<char> = needle.chars().collect();
+        (0..row.len())
+            .find(|&x| {
+                chars
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| row.get(x + i).is_some_and(|s| *s == c.to_string()))
+            })
+            .map(|x| x as u16)
+    }
+
+    #[test]
+    fn a_running_conversion_grays_the_options_and_shows_the_seconds() {
+        let _lock = crate::tui::terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let long = "n".repeat(100);
+        std::fs::create_dir(dir.path().join(&long)).unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = no_patterns_config(dir.path());
+        state.dir_browser.enter_directory(dir.path());
+        select(&mut state, &long);
+        state.mode = BrowserMode::TopLevel;
+        state.start_conversion(BrowserAction::Convert).unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        let mut mouse = MouseState::default();
+        terminal
+            .draw(|f| state.render(f, f.area(), &shared(), &mut mouse))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // The options are on the row above the bottom border, the notice above it.
+        let options_y = buffer.area.height - 2;
+        let x = find_in_row(&buffer, options_y, "ode: ").expect("no Mode option");
+        assert_eq!(buffer[(x, options_y)].fg, ratatui::style::Color::DarkGray);
+        let notice: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, options_y - 1)].symbol())
+            .collect();
+        assert!(notice.contains("Converting nnn"), "{notice}");
+        assert!(notice.contains("… 0s"), "{notice}");
+        finish(&mut state);
+    }
+
     #[test]
     fn converts_in_the_background() {
         let _lock = crate::tui::terminal::WORKER_TEST_LOCK

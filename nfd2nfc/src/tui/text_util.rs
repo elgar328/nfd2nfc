@@ -64,6 +64,17 @@ pub fn truncate_start(text: &str, max_width: usize) -> String {
     std::iter::once('…').chain(kept.into_iter().rev()).collect()
 }
 
+/// The start of `text` that fits in `max_width` columns (no marker added).
+pub fn truncate_end(text: &str, max_width: usize) -> String {
+    let mut width = 0;
+    text.chars()
+        .take_while(|c| {
+            width += c.width().unwrap_or(0);
+            width <= max_width
+        })
+        .collect()
+}
+
 /// Resolve a mouse click to a list item index.
 ///
 /// `rows` is the area the list items were drawn in (one line each), `offset` the
@@ -92,6 +103,14 @@ mod tests {
             UnicodeWidthStr::width(truncate_start("가나다라", 4).as_str()),
             3
         );
+    }
+
+    #[test]
+    fn truncate_end_keeps_the_start_by_display_width() {
+        assert_eq!(truncate_end("abc", 2), "ab");
+        assert_eq!(truncate_end("abc", 5), "abc");
+        assert_eq!(truncate_end("가나", 3), "가");
+        assert_eq!(truncate_end("x", 0), "");
     }
 
     #[test]
