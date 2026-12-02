@@ -1029,7 +1029,7 @@ mod tests {
 
     /// Create a file with NFD filename in the given directory.
     fn create_nfd_file(dir: &Path, name: &str) -> PathBuf {
-        let nfd_name: String = name.nfd().collect();
+        let nfd_name = nfd(name);
         let path = dir.join(&nfd_name);
         File::create(&path).unwrap();
         path
@@ -1049,7 +1049,7 @@ mod tests {
     #[test]
     fn name_mode_parent_component_renames_that_folder() {
         let temp = TempDir::new().unwrap();
-        let nfd_dir = temp.path().join("폴더".nfd().collect::<String>());
+        let nfd_dir = temp.path().join(nfd("폴더"));
         fs::create_dir(&nfd_dir).unwrap();
         let sub = nfd_dir.join("sub");
         fs::create_dir(&sub).unwrap();
@@ -1075,7 +1075,7 @@ mod tests {
         for dir in dirs.split(':').map(PathBuf::from) {
             for (kind, is_dir) in [("file", false), ("folder", true)] {
                 let name = format!("볼륨{kind}");
-                let nfd_name: String = name.nfd().collect();
+                let nfd_name = nfd(&name);
                 let path = dir.join(&nfd_name);
                 let clean = || {
                     for p in [dir.join(&name), path.clone()] {
@@ -1114,7 +1114,7 @@ mod tests {
     #[test]
     fn test_get_actual_file_name_returns_nfd() {
         let temp = TempDir::new().unwrap();
-        let nfd_name: String = "카페.txt".nfd().collect();
+        let nfd_name = nfd("카페.txt");
         let path = temp.path().join(&nfd_name);
         File::create(&path).unwrap();
 
@@ -1128,13 +1128,13 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let target = temp.path().join("target.txt");
         File::create(&target).unwrap();
-        let link_name: String = "링크".nfd().collect();
+        let link_name = nfd("링크");
         let link = temp.path().join(&link_name);
         std::os::unix::fs::symlink(&target, &link).unwrap();
         // The link's own name, not its target's.
         assert_eq!(get_actual_file_name(&link).unwrap(), link_name);
 
-        let fifo_name: String = "파이프".nfd().collect();
+        let fifo_name = nfd("파이프");
         let fifo = temp.path().join(&fifo_name);
         let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
@@ -1250,7 +1250,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
 
         // Create nested structure with NFD names
-        let sub = temp.path().join("서브폴더".nfd().collect::<String>());
+        let sub = temp.path().join(nfd("서브폴더"));
         fs::create_dir(&sub).unwrap();
         create_nfd_file(temp.path(), "파일1.txt");
         create_nfd_file(&sub, "파일2.txt");
@@ -1311,7 +1311,7 @@ mod tests {
         let hidden = root.join(".hidden");
         fs::create_dir(&hidden).unwrap();
         create_nfd_file(&hidden, "한글");
-        let normal = root.join("일반".nfd().collect::<String>());
+        let normal = root.join(nfd("일반"));
         fs::create_dir(&normal).unwrap();
         create_nfd_file(&normal, "한글.txt");
     }

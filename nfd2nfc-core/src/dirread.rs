@@ -7,6 +7,8 @@
 //! one. Here the folder is opened without following any symlink in the path and
 //! compared with what was checked before anything is read.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io;
@@ -77,6 +79,7 @@ pub(crate) fn is_gone(e: &io::Error) -> bool {
 /// checking only the last component where `O_NOFOLLOW_ANY` is not known.
 fn open_dir(path: &CStr) -> io::Result<libc::c_int> {
     let base = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `path` is a valid NUL-terminated C string.
     let fd = unsafe { libc::open(path.as_ptr(), base | libc::O_NOFOLLOW_ANY) };
     if fd >= 0 {
         return Ok(fd);
@@ -85,6 +88,7 @@ fn open_dir(path: &CStr) -> io::Result<libc::c_int> {
     if err.raw_os_error() != Some(libc::EINVAL) {
         return Err(err);
     }
+    // SAFETY: as above.
     let fd = unsafe { libc::open(path.as_ptr(), base | libc::O_NOFOLLOW) };
     if fd >= 0 {
         Ok(fd)
@@ -99,9 +103,11 @@ struct OpenDir(*mut libc::DIR);
 impl OpenDir {
     /// Take ownership of `fd` (closed on failure too).
     fn from_fd(fd: libc::c_int) -> io::Result<Self> {
+        // SAFETY: `fd` is an open descriptor we own; on success the stream owns it.
         let dirp = unsafe { libc::fdopendir(fd) };
         if dirp.is_null() {
             let err = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so `fd` is still ours to close.
             unsafe { libc::close(fd) };
             return Err(err);
         }
@@ -109,11 +115,14 @@ impl OpenDir {
     }
 
     fn fd(&self) -> libc::c_int {
+        // SAFETY: `self.0` is an open directory stream until drop.
         unsafe { libc::dirfd(self.0) }
     }
 
     fn stat(&self) -> io::Result<libc::stat> {
+        // SAFETY: `stat` is a plain C struct; all-zero is a valid value.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` is writable and the descriptor is open.
         if unsafe { libc::fstat(self.fd(), &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -123,9 +132,12 @@ impl OpenDir {
     fn read_all(&self) -> io::Result<Vec<DirItem>> {
         let mut out = Vec::new();
         loop {
+            // SAFETY: `__error` returns this thread's errno location.
             unsafe { *libc::__error() = 0 };
+            // SAFETY: `self.0` is an open directory stream.
             let ent = unsafe { libc::readdir(self.0) };
             if ent.is_null() {
+                // SAFETY: as above, read right after `readdir` on the same thread.
                 let errno = unsafe { *libc::__error() };
                 if errno != 0 {
                     return Err(io::Error::from_raw_os_error(errno));
@@ -133,6 +145,8 @@ impl OpenDir {
                 return Ok(out);
             }
             // Copy the name before the next readdir call reuses the buffer.
+            // SAFETY: a non-null `readdir` result points to a valid entry until the next
+            // call on this stream, and `d_name` holds `d_namlen` bytes.
             let (name, d_type) = unsafe {
                 let ent = &*ent;
                 let bytes = std::slice::from_raw_parts(
@@ -158,7 +172,10 @@ impl OpenDir {
         let Ok(c_name) = CString::new(name.to_os_string().into_vec()) else {
             return false;
         };
+        // SAFETY: `stat` is a plain C struct; all-zero is a valid value.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the descriptor is open, `c_name` is a valid C string and `st` is
+        // writable.
         let rc = unsafe {
             libc::fstatat(
                 self.fd(),
@@ -173,6 +190,7 @@ impl OpenDir {
 
 impl Drop for OpenDir {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is open and closed only here.
         unsafe { libc::closedir(self.0) };
     }
 }

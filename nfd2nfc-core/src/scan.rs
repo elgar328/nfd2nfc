@@ -302,34 +302,35 @@ fn check_start(dir: &Path, rules: &ScanRules, want_recursive: bool) -> Option<St
 /// Run one job. Renames go through `rename_checked`, so nothing is overwritten.
 pub fn run(job: ScanJob, cell: &RulesCell, opts: ScanOptions, ctl: &dyn WalkControl) -> RunResult {
     let (generation, rules) = cell.snapshot();
-    let job = match job {
-        ScanJob::Resume(state) => ScanJob::Resume(state),
-        other => {
-            // Entries are compared byte by byte, while a job path may come from
-            // config text in another letter case or Unicode form.
-            let Some(path) = stored_path(other.dir()).ok() else {
+    // Entries are compared byte by byte, while a job path may come from config text
+    // in another letter case or Unicode form.
+    let stored = |p: &Path| stored_path(p).ok();
+    match job {
+        ScanJob::Resume(state) => walk(*state, cell, opts, ctl),
+        ScanJob::Name(p) => {
+            let Some(path) = stored(&p) else {
                 return RunResult::default();
             };
-            match other {
-                ScanJob::Tree(_) => ScanJob::Tree(path),
-                ScanJob::Children(_) => ScanJob::Children(path),
-                _ => ScanJob::Name(path),
+            RunResult {
+                stats: convert_name(&path, &rules, opts),
+                ..Default::default()
             }
         }
-    };
-    match job {
-        ScanJob::Name(path) => RunResult {
-            stats: convert_name(&path, &rules, opts),
-            ..Default::default()
-        },
-        ScanJob::Tree(dir) => {
+        ScanJob::Tree(p) => {
+            let Some(dir) = stored(&p) else {
+                return RunResult::default();
+            };
             let nested = nested_jobs(&dir, &rules);
             let mut result = start_walk(dir, true, generation, &rules, cell, opts, ctl);
             result.follow_ups.extend(nested);
             result
         }
-        ScanJob::Children(dir) => start_walk(dir, false, generation, &rules, cell, opts, ctl),
-        ScanJob::Resume(state) => walk(*state, cell, opts, ctl),
+        ScanJob::Children(p) => {
+            let Some(dir) = stored(&p) else {
+                return RunResult::default();
+            };
+            start_walk(dir, false, generation, &rules, cell, opts, ctl)
+        }
     }
 }
 
@@ -818,16 +819,8 @@ mod tests {
         p
     }
 
-    fn rules(entries: &[(&Path, PathAction)], patterns: &[&str]) -> RulesCell {
-        let entries = entries
-            .iter()
-            .map(|(p, a)| ActiveEntry {
-                canonical: p.to_path_buf(),
-                action: *a,
-            })
-            .collect();
-        let ps: Vec<ProtectPattern> = patterns.iter().map(|p| ProtectPattern::new(p)).collect();
-        RulesCell::new(ScanRules::from_parts(entries, ProtectRules::new(&ps)))
+    fn rules(list: &[(&Path, PathAction)], patterns: &[&str]) -> RulesCell {
+        RulesCell::new(ScanRules::from_parts(entries(list), protect(patterns)))
     }
 
     /// Run a job and all its follow-ups to completion.
@@ -1195,10 +1188,6 @@ mod tests {
         let entry = |p: &str, a| ActiveEntry {
             canonical: PathBuf::from(p),
             action: a,
-        };
-        let protect = |ps: &[&str]| {
-            let ps: Vec<ProtectPattern> = ps.iter().map(|p| ProtectPattern::new(p)).collect();
-            ProtectRules::new(&ps)
         };
         let base = rules_fingerprint(&[(entry("/w", Watch), 1)], &protect(&["*.app"]));
         assert_eq!(
