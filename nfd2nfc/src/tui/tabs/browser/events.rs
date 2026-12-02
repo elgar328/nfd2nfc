@@ -143,7 +143,6 @@ mod tests {
             watcher_running: false,
             watcher_waiting: false,
             watcher_stream_down: false,
-            async_op_pending: false,
             pending_operation: None,
             current_tab: Tab::Browser,
         }

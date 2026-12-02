@@ -5,7 +5,7 @@ use crate::tui::tabs::home::state::HomeState;
 
 pub fn handle_key(_state: &mut HomeState, key: KeyCode, shared: &SharedState) -> Option<Action> {
     // Ignore keys while operation is in progress
-    if shared.async_op_pending {
+    if shared.pending_operation.is_some() {
         return None;
     }
 

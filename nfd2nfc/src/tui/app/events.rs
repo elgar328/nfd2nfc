@@ -134,7 +134,7 @@ impl MouseState {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Common key handling (was in tabs/mod.rs)
+// Common key handling
 // ─────────────────────────────────────────────────────────────
 
 /// Handles common keys shared across all tabs (quit, tab switch, number keys).

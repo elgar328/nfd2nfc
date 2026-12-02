@@ -31,7 +31,7 @@ pub fn render(
     mouse: &mut MouseState,
 ) {
     // Build shortcuts for title_bottom (dimmed during pending operations)
-    let items = if shared.async_op_pending {
+    let items = if shared.pending_operation.is_some() {
         vec![
             space(),
             shortcut_dimmed("S", "tart/Stop"),
@@ -191,7 +191,6 @@ mod tests {
             watcher_running: running,
             watcher_waiting: state.waiting.is_some(),
             watcher_stream_down: state.stream_down,
-            async_op_pending: false,
             pending_operation: None,
             current_tab: Tab::Home,
         };

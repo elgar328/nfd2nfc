@@ -39,7 +39,7 @@ impl<'a> ShortcutBlock<'a> {
 
     /// Render the block with shortcuts and return the inner area for content.
     pub fn render(self, f: &mut Frame, area: Rect, mouse: &mut MouseState) -> Rect {
-        let bottom_y = area.y + area.height - 1;
+        let bottom_y = area.bottom().saturating_sub(1);
         let base_x = area.x + 1;
 
         let shortcut_spans = mouse.add_shortcuts(self.items, base_x, bottom_y);

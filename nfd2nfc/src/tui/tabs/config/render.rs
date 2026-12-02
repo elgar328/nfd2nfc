@@ -38,8 +38,8 @@ const PROTECT_TABLE_WIDTHS: [Constraint; 3] = [
 
 use crate::tui::app::events::MouseState;
 use crate::tui::component::SharedState;
-use crate::tui::shortcuts::{ShortcutBlock, gap, space};
-use crate::tui::styles::{bold_fg, inactive_style, key_style, label_style};
+use crate::tui::shortcuts::{ShortcutBlock, gap, shortcut, shortcut_bracketed, space};
+use crate::tui::styles::{bold_fg, inactive_style, key_style};
 use crate::tui::tabs::config::modal::render::render_add_modal;
 use crate::tui::tabs::config::pattern_modal::render::render_pattern_modal;
 use crate::tui::tabs::config::state::{ConfigState, ConfigView};
@@ -204,77 +204,31 @@ pub fn render(
 ) {
     // Register click areas only when no modal is shown
     let register = !state.any_modal_open();
-    let reg = |code: KeyCode| if register { Some(code) } else { None };
+    let reg =
+        |(spans, code): (Vec<Span<'static>>, Option<KeyCode>)| (spans, code.filter(|_| register));
+    let protect = state.view == ConfigView::Protect;
 
-    let mut items: Vec<(Vec<Span>, Option<KeyCode>)> = vec![
-        space(),
-        (
-            vec![
-                Span::styled("A", key_style()),
-                Span::styled("dd", label_style()),
-            ],
-            reg(KeyCode::Char('a')),
-        ),
-        gap(),
-    ];
-    if state.view == ConfigView::Protect {
-        items.push((
-            vec![
-                Span::styled("E", key_style()),
-                Span::styled("dit", label_style()),
-            ],
-            reg(KeyCode::Char('e')),
-        ));
-        items.push(gap());
+    let mut items: Vec<(Vec<Span>, Option<KeyCode>)> =
+        vec![space(), reg(shortcut("A", "dd", KeyCode::Char('a'))), gap()];
+    if protect {
+        items.extend([reg(shortcut("E", "dit", KeyCode::Char('e'))), gap()]);
     }
-    items.push((
-        vec![
-            Span::styled("D", key_style()),
-            Span::styled("elete", label_style()),
-        ],
-        reg(KeyCode::Char('d')),
-    ));
-    items.push(gap());
-    if state.view == ConfigView::Protect {
-        items.push((
-            vec![
-                Span::styled("R", key_style()),
-                Span::styled("estore defaults", label_style()),
-            ],
-            reg(KeyCode::Char('r')),
-        ));
-        items.push(gap());
+    items.extend([reg(shortcut("D", "elete", KeyCode::Char('d'))), gap()]);
+    if protect {
+        items.extend([
+            reg(shortcut("R", "estore defaults", KeyCode::Char('r'))),
+            gap(),
+        ]);
     }
-
     if state.current_changed() {
-        items.push((
-            vec![
-                Span::styled("S", key_style()),
-                Span::styled("ave", label_style()),
-            ],
-            reg(KeyCode::Char('s')),
-        ));
-        items.push(gap());
-        items.push((
-            vec![
-                Span::styled("[", label_style()),
-                Span::styled("⎋", key_style()),
-                Span::styled("]", label_style()),
-                Span::styled("Cancel", label_style()),
-            ],
-            reg(KeyCode::Esc),
-        ));
-        items.push(gap());
+        items.extend([
+            reg(shortcut("S", "ave", KeyCode::Char('s'))),
+            gap(),
+            reg(shortcut_bracketed("⎋", "Cancel", KeyCode::Esc)),
+            gap(),
+        ]);
     }
-
-    items.push((
-        vec![
-            Span::styled("Q", key_style()),
-            Span::styled("uit", label_style()),
-        ],
-        reg(KeyCode::Char('q')),
-    ));
-    items.push(space());
+    items.extend([reg(shortcut("Q", "uit", KeyCode::Char('q'))), space()]);
 
     let inner = ShortcutBlock::new(Line::default())
         .title_items(title_items(state, register))
@@ -459,7 +413,6 @@ mod tests {
             watcher_running: false,
             watcher_waiting: false,
             watcher_stream_down: false,
-            async_op_pending: false,
             pending_operation: None,
             current_tab: Tab::Config,
         }

@@ -8,13 +8,14 @@ pub use config::ConfigState;
 use crossterm::event::KeyCode;
 pub use home::HomeState;
 pub use logs::LogsState;
+use strum::IntoEnumIterator;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum Tab {
-    Home = 0,
-    Config = 1,
-    Logs = 2,
-    Browser = 3,
+    Home,
+    Config,
+    Logs,
+    Browser,
 }
 
 impl Tab {
@@ -36,10 +37,6 @@ impl Tab {
         }
     }
 
-    pub fn index(&self) -> usize {
-        *self as usize
-    }
-
     pub fn key(&self) -> KeyCode {
         match self {
             Tab::Home => KeyCode::Char('1'),
@@ -50,13 +47,7 @@ impl Tab {
     }
 
     pub fn from_key(key: KeyCode) -> Option<Tab> {
-        match key {
-            KeyCode::Char('1') => Some(Tab::Home),
-            KeyCode::Char('2') => Some(Tab::Config),
-            KeyCode::Char('3') => Some(Tab::Logs),
-            KeyCode::Char('4') => Some(Tab::Browser),
-            _ => None,
-        }
+        Tab::iter().find(|tab| tab.key() == key)
     }
 
     pub fn next(self) -> Self {

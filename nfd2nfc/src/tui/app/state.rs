@@ -116,7 +116,6 @@ impl App {
             watcher_running: self.watcher_running,
             watcher_waiting: self.home.waiting.is_some(),
             watcher_stream_down: self.home.stream_down,
-            async_op_pending: self.async_operation.is_some(),
             pending_operation: self.async_operation.as_ref().map(|op| op.kind),
             current_tab: self.current_tab,
         }

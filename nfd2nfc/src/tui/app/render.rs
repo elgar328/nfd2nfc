@@ -43,7 +43,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_header(f: &mut Frame, app: &mut App) {
     let area = layout(f.area()).header;
-    let current_idx = app.current_tab.index();
+    let current = app.current_tab;
     let divider = " │ ";
 
     // Status indicator (shows pending operation if in progress)
@@ -77,7 +77,7 @@ fn draw_header(f: &mut Frame, app: &mut App) {
     items.push((vec![Span::raw(" ")], None));
     items.extend(Tab::iter().enumerate().flat_map(|(i, tab)| {
         let superscript_style = key_style();
-        let title_style = if tab.index() == current_idx {
+        let title_style = if tab == current {
             bold_fg(Color::LightCyan)
         } else {
             Style::default().fg(Color::White)

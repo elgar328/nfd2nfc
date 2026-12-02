@@ -79,3 +79,80 @@ async fn run_app(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::events::MouseState;
+    use crate::tui::component::{SharedState, TabComponent};
+    use crate::tui::tabs::config::state::ConfigView;
+    use crate::tui::tabs::{BrowserState, ConfigState, HomeState, Tab};
+    use crate::tui::toast::{ToastLevel, ToastState};
+    use nfd2nfc_core::config::{Config, PathAction, PathEntry};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn shared(tab: Tab) -> SharedState {
+        SharedState {
+            watcher_running: true,
+            watcher_waiting: false,
+            watcher_stream_down: false,
+            pending_operation: None,
+            current_tab: tab,
+        }
+    }
+
+    /// Every tab, the Config modals and a toast draw at any size, down to an empty
+    /// terminal, without panicking (overflow checks are on in tests).
+    #[test]
+    fn draws_at_tiny_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let mut config = Config::default();
+        config
+            .paths
+            .push(PathEntry::new(dir.path().to_path_buf(), PathAction::Watch));
+        let mut config = ConfigState::from_config(config);
+        let mut home = HomeState::offline();
+        let mut browser = BrowserState::new();
+        browser.dir_browser.enter_directory(dir.path());
+        let mut toast = ToastState::new();
+        toast.push(
+            "A message long enough to wrap".to_string(),
+            ToastLevel::Error,
+        );
+
+        for width in 0..40 {
+            for height in 0..14 {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                let mut mouse = MouseState::default();
+                for step in 0..4 {
+                    config.view = if step % 2 == 0 {
+                        ConfigView::Paths
+                    } else {
+                        ConfigView::Protect
+                    };
+                    config.modal.show = step == 2;
+                    if step == 3 {
+                        config.pattern_modal.open_add();
+                    } else {
+                        config.pattern_modal.close();
+                    }
+                    terminal
+                        .draw(|f| {
+                            let area = app::render::layout(f.area()).content;
+                            config.render(f, area, &shared(Tab::Config), &mut mouse);
+                        })
+                        .unwrap();
+                }
+                terminal
+                    .draw(|f| {
+                        let area = app::render::layout(f.area()).content;
+                        home.render(f, area, &shared(Tab::Home), &mut mouse);
+                        browser.render(f, area, &shared(Tab::Browser), &mut mouse);
+                        toast.render(f, area);
+                    })
+                    .unwrap();
+            }
+        }
+    }
+}
