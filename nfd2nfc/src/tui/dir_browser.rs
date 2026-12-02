@@ -104,6 +104,8 @@ pub struct DirBrowser {
     dirs_only: bool,
     /// Where the list items were drawn in the last render, for mouse hit tests.
     pub list_rows: Rect,
+    /// The entry the last single click selected (see `open_clicked`).
+    clicked: Option<PathBuf>,
     auto_refresh_timer: TickTimer,
     /// The folder's stamp when it was last read, and when that was.
     read_stamp: Option<DirStamp>,
@@ -138,6 +140,7 @@ impl DirBrowser {
             show_hidden: false,
             dirs_only,
             list_rows: Rect::default(),
+            clicked: None,
             auto_refresh_timer: TickTimer::new(AUTO_REFRESH_INTERVAL),
             read_stamp: None,
             read_at: Instant::now(),
@@ -348,6 +351,39 @@ impl DirBrowser {
         )
     }
 
+    /// Select the entry drawn at `pos`, and remember it for a double-click.
+    pub fn click(&mut self, pos: Position) {
+        self.clicked = None;
+        if let Some(idx) = self.clicked_index(pos) {
+            self.list_state.select(Some(idx));
+            self.clicked = self.entries.get(idx).map(|e| e.path.clone());
+        }
+    }
+
+    /// Open the entry the last single click selected, if it is still selected (a
+    /// double-click is two clicks at the same place; the list may have moved under
+    /// the pointer since, as the path box grows with a long path).
+    pub fn open_clicked(&mut self) {
+        let Some(clicked) = self.clicked.take() else {
+            return;
+        };
+        let Some(entry) = self.selected_entry().filter(|e| e.path == clicked) else {
+            return;
+        };
+        if entry.is_parent {
+            self.go_parent();
+        } else if entry.is_dir {
+            let path = entry.path.clone();
+            self.enter_directory(&path);
+        }
+    }
+
+    /// Nothing is drawn yet (a modal just opened): no hits until the next render.
+    pub fn reset_hits(&mut self) {
+        self.list_rows = Rect::default();
+        self.clicked = None;
+    }
+
     pub fn toggle_hidden(&mut self) {
         // The selection is kept by `refresh`.
         self.show_hidden = !self.show_hidden;
@@ -425,6 +461,31 @@ mod tests {
         assert_eq!(names, ["..", "a", "b", "link", "A.txt"]);
         assert!(browser.entries[3].is_dir);
         assert!(!browser.entries[4].is_dir);
+    }
+
+    #[test]
+    fn open_clicked_follows_the_first_click() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let mut browser = DirBrowser::new();
+        browser.enter_directory(dir.path());
+        browser.list_rows = Rect::new(0, 0, 20, 5);
+        // Row 0 is "..", row 1 "a".
+        browser.click(Position { x: 1, y: 1 });
+        // The list moved down a line under the pointer.
+        browser.list_rows.y = 1;
+        browser.open_clicked();
+        assert!(
+            browser.current_dir.ends_with("a"),
+            "{:?}",
+            browser.current_dir
+        );
+        // Used up: a second one does nothing.
+        let here = browser.current_dir.clone();
+        browser.open_clicked();
+        assert_eq!(browser.current_dir, here);
     }
 
     #[test]

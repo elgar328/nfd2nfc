@@ -507,6 +507,32 @@ mod tests {
     }
 
     #[test]
+    fn add_path_box_shows_a_long_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("p");
+        let child = parent.join(format!("{}TAIL", "x".repeat(20)));
+        std::fs::create_dir_all(&child).unwrap();
+        let mut state = ConfigState::from_config(Config::default());
+        state.modal.show = true;
+        state.modal.browser.enter_directory(&parent);
+        state.modal.browser.list_state.select(Some(1));
+        let shown = abbreviate_home_path(&child.canonicalize().unwrap());
+        // A width at which the selected path needs two lines (modal border and
+        // path box border on each side).
+        let width = (40..200)
+            .find(|&w| {
+                let inner = crate::tui::tabs::config::modal::modal_area(Rect::new(0, 0, w, 24))
+                    .width
+                    .saturating_sub(4);
+                text_util::wrapped_height(&shown, inner, false) == 2
+            })
+            .expect("no width with two lines");
+        let out = draw_at(&mut state, width, 24);
+        // In the path box and in the list.
+        assert_eq!(out.matches("TAIL").count(), 2, "{out}");
+    }
+
+    #[test]
     fn description_box_fits_its_wrapped_text() {
         let mut state = ConfigState::from_config(Config::default());
         state.switch_view(ConfigView::Protect);

@@ -1,5 +1,5 @@
 use crossterm::event::KeyCode;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Position;
 
 use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::tabs::config::modal::events as modal_events;
@@ -60,7 +60,7 @@ pub fn handle_key(state: &mut ConfigState, key: KeyCode, _shared: &SharedState) 
                 ConfigView::Paths => {
                     state.modal.show = true;
                     // Nothing is drawn there yet: no hits until the next render.
-                    state.modal.browser.list_rows = Rect::default();
+                    state.modal.browser.reset_hits();
                     state.modal.browser.refresh();
                 }
                 ConfigView::Protect => state.pattern_modal.open_add(),

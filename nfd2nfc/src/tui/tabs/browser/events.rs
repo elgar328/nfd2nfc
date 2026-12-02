@@ -87,28 +87,14 @@ pub fn handle_scroll(state: &mut BrowserState, direction: ScrollDirection) -> Op
 }
 
 pub fn handle_mouse_click(state: &mut BrowserState, x: u16, y: u16) -> Option<Action> {
-    state.clicked = None;
-    if let Some(idx) = state.dir_browser.clicked_index(Position { x, y }) {
-        state.dir_browser.list_state.select(Some(idx));
-        state.clicked = state.dir_browser.entries.get(idx).map(|e| e.path.clone());
-    }
+    state.dir_browser.click(Position { x, y });
     None
 }
 
 /// Open the entry the first click selected (a double-click is two clicks at the
 /// same place, so the first one was a single click).
 pub fn handle_double_click(state: &mut BrowserState, _x: u16, _y: u16) -> Option<Action> {
-    let clicked = state.clicked.take()?;
-    let entry = state
-        .dir_browser
-        .selected_entry()
-        .filter(|e| e.path == clicked)?;
-    if entry.is_parent {
-        state.dir_browser.go_parent();
-    } else if entry.is_dir {
-        let path = entry.path.clone();
-        state.dir_browser.enter_directory(&path);
-    }
+    state.dir_browser.open_clicked();
     None
 }
 

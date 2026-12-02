@@ -82,10 +82,6 @@ pub struct BrowserState {
     pub config_path: PathBuf,
     /// Whether the Browser tab was active on the previous tick.
     pub was_active: bool,
-    /// The entry the last single click selected. A double-click opens this one: the
-    /// list may have moved under the pointer since (the path box grows with a long
-    /// path).
-    pub clicked: Option<PathBuf>,
     /// The conversion running in the background, if any.
     pub converting: Option<ConvertJob>,
 }
@@ -143,7 +139,6 @@ impl BrowserState {
             rules: load_rules(&CONFIG_PATH),
             config_path: CONFIG_PATH.clone(),
             was_active: false,
-            clicked: None,
             converting: None,
         }
     }

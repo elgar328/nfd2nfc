@@ -87,22 +87,13 @@ pub fn handle_modal_scroll(
 }
 
 pub fn handle_modal_mouse_click(modal: &mut AddModalState, x: u16, y: u16) -> Option<Action> {
-    if let Some(index) = modal.browser.clicked_index(Position { x, y }) {
-        modal.browser.list_state.select(Some(index));
-    }
+    modal.browser.click(Position { x, y });
     None
 }
 
-pub fn handle_modal_double_click(modal: &mut AddModalState, x: u16, y: u16) -> Option<Action> {
-    if let Some(index) = modal.browser.clicked_index(Position { x, y })
-        && let Some(entry) = modal.browser.entries.get(index)
-    {
-        if entry.is_parent {
-            modal.browser.go_parent();
-        } else if entry.is_dir {
-            let path = entry.path.clone();
-            modal.browser.enter_directory(&path);
-        }
-    }
+/// Open the folder the first click selected (the list may have moved since: the
+/// path box grows with a long path).
+pub fn handle_modal_double_click(modal: &mut AddModalState, _x: u16, _y: u16) -> Option<Action> {
+    modal.browser.open_clicked();
     None
 }

@@ -8,6 +8,7 @@ use crate::tui::styles::{
     reverse_value_style,
 };
 use crate::tui::tabs::config::modal::state::AddModalState;
+use crate::tui::text_util;
 use crossterm::event::KeyCode;
 use nfd2nfc_core::config::PathAction;
 use nfd2nfc_core::utils::abbreviate_home_path;
@@ -76,11 +77,13 @@ pub fn render_add_modal(
             .unwrap_or(&modal.browser.current_dir),
     );
 
-    // Height: border(2) + path line(1)
-    let path_box_height = 3u16;
+    // Height: the wrapped path (1 to 3 lines) and the borders.
+    let path_lines =
+        text_util::wrapped_height(&current_path, inner.width.saturating_sub(2), false).clamp(1, 3);
+    let path_box_height = path_lines + 2;
 
     let chunks = Layout::vertical([
-        Constraint::Length(path_box_height), // Current path + description
+        Constraint::Length(path_box_height), // Selected path
         Constraint::Min(5),                  // File browser
         Constraint::Length(2),               // Options
     ])
