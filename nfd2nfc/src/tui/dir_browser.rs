@@ -1,5 +1,5 @@
-use std::cmp::Ordering;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -199,8 +199,18 @@ impl DirBrowser {
             let mut items: Vec<BrowserEntry> = entries
                 .filter_map(|entry| entry.ok())
                 .filter_map(|entry| {
+                    // Hidden items first, by the listed name: a leading dot is the
+                    // same in every normalization form.
+                    if !show_hidden && entry.file_name().as_bytes().first() == Some(&b'.') {
+                        return None;
+                    }
                     let path = entry.path();
-                    let is_dir = path.is_dir();
+                    // The type from the listing; only a symlink needs a stat (a link
+                    // to a folder is shown as a folder).
+                    let is_dir = match entry.file_type() {
+                        Ok(t) if !t.is_symlink() => t.is_dir(),
+                        _ => path.is_dir(),
+                    };
                     if dirs_only && !is_dir {
                         return None;
                     }
@@ -211,11 +221,6 @@ impl DirBrowser {
                     } else {
                         path.file_name()?.to_string_lossy().to_string()
                     };
-
-                    // Filter hidden files (dotfiles)
-                    if !show_hidden && name.starts_with('.') {
-                        return None;
-                    }
 
                     let form = detect_unicode_form(&name);
 
@@ -230,11 +235,7 @@ impl DirBrowser {
                 .collect();
 
             // Sort: directories first, then by name
-            items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            });
+            items.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
             self.entries = items;
         }
@@ -348,14 +349,9 @@ impl DirBrowser {
     }
 
     pub fn toggle_hidden(&mut self) {
-        let selected_path = self.selected_entry().map(|e| e.path.clone());
+        // The selection is kept by `refresh`.
         self.show_hidden = !self.show_hidden;
         self.refresh();
-        if let Some(path) = selected_path
-            && let Some(idx) = self.entries.iter().position(|e| e.path == path)
-        {
-            self.list_state.select(Some(idx));
-        }
     }
 }
 
@@ -406,6 +402,29 @@ mod tests {
             browser.selected_entry().map(|e| e.name.as_str()),
             Some("src")
         );
+        // A visible selection stays when hidden items come and go.
+        browser.toggle_hidden();
+        browser.toggle_hidden();
+        assert_eq!(
+            browser.selected_entry().map(|e| e.name.as_str()),
+            Some("src")
+        );
+    }
+
+    #[test]
+    fn lists_links_to_folders_as_folders_and_folders_first() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("b")).unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("A.txt"), "").unwrap();
+        fs::write(dir.path().join(".hidden"), "").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("link")).unwrap();
+        let mut browser = DirBrowser::new();
+        browser.enter_directory(dir.path());
+        let names: Vec<_> = browser.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "a", "b", "link", "A.txt"]);
+        assert!(browser.entries[3].is_dir);
+        assert!(!browser.entries[4].is_dir);
     }
 
     #[test]
