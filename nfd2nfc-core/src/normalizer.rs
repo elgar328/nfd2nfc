@@ -468,6 +468,37 @@ fn learn_not_kept(volume: &Volume, key: RenameKey) {
     }
 }
 
+/// Network volumes that did not keep renames in one direction, remembered only
+/// within one folder conversion. A mismatch over the network may come from a stale
+/// client cache, so it is never remembered for good (and the watcher checks every
+/// rename), but a folder conversion should not read the folder again for each item:
+/// after two such renames in a row the rest of that conversion skips them.
+#[derive(Default)]
+struct NotKeptMemo(Mutex<HashMap<RenameKey, u8>>);
+
+impl NotKeptMemo {
+    /// How many renames in a row are needed before the rest are skipped.
+    const IN_A_ROW: u8 = 2;
+
+    fn known(&self, key: &RenameKey) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|&n| n >= Self::IN_A_ROW)
+    }
+
+    fn record(&self, key: &RenameKey, kept: bool) {
+        let mut streaks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if kept {
+            streaks.remove(key);
+        } else {
+            let n = streaks.entry(key.clone()).or_default();
+            *n = n.saturating_add(1);
+        }
+    }
+}
+
 /// Whether the volume now stores `new_name` (rather than `old_name`) in `dir`, or
 /// `None` if that cannot be told. APFS reports stored names through getattrlist;
 /// other file systems (exFAT, FAT) may echo the name that was looked up, so their
@@ -502,6 +533,12 @@ fn name_kept(dir: &Path, old_name: &std::ffi::OsStr, new_name: &str, apfs: bool)
 /// item was found at, and a folder on the way that has since been replaced by a
 /// symlink must not lead the rename somewhere else. Such a path counts as gone.
 pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
+    rename_checked_in(path, new_name, None)
+}
+
+/// [`rename_checked`] within a folder conversion, which remembers network volumes
+/// that do not keep renames in `not_kept`.
+fn rename_checked_in(path: &Path, new_name: &str, not_kept: Option<&NotKeptMemo>) -> RenameOutcome {
     let Some(old_name) = path.file_name() else {
         return RenameOutcome::Gone;
     };
@@ -532,6 +569,13 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     if seen == Some(false) {
         return RenameOutcome::Skipped(SkipReason::NotKept);
     }
+    // The memo of this conversion, for network volumes (`learn_not_kept` keeps local ones).
+    let memo = not_kept
+        .zip(key.as_ref())
+        .filter(|_| volume.as_ref().is_some_and(|v| !v.local && !apfs));
+    if memo.is_some_and(|(m, key)| m.known(key)) {
+        return RenameOutcome::Skipped(SkipReason::NotKept);
+    }
     let verified = seen == Some(true);
     match rename_no_replace(path, &new_path, &source, apfs) {
         Ok(()) => {}
@@ -543,12 +587,18 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     if !verified {
         match name_kept(dir, old_name, new_name, apfs) {
             Some(false) => {
+                if let Some((m, key)) = memo {
+                    m.record(key, false);
+                }
                 if let (Some(v), Some(key)) = (&volume, key) {
                     learn_not_kept(v, key);
                 }
                 return RenameOutcome::Skipped(SkipReason::NotKept);
             }
             Some(true) if !apfs => {
+                if let Some((m, key)) = memo {
+                    m.record(key, true);
+                }
                 if let Some(key) = key {
                     mark_verified(key);
                 }
@@ -837,6 +887,9 @@ struct Walk<'a> {
     recursive: bool,
     protect: &'a ProtectRules,
     dry_run: bool,
+    /// Network volumes seen not to keep renames during this walk (a dry run renames
+    /// nothing, so it never fills it).
+    not_kept: NotKeptMemo,
 }
 
 /// Items a folder walk passes over without a report: gone meanwhile, or the mount
@@ -866,7 +919,7 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
             let outcome = if walk.dry_run {
                 predict_rename(dir, &path, &new_name)
             } else {
-                rename_checked(&path, &new_name)
+                rename_checked_in(&path, &new_name, Some(&walk.not_kept))
             };
             if left_out_of_walk(&outcome) {
                 return EntryOutcome::Processed(Ok(None), None);
@@ -956,6 +1009,7 @@ pub fn normalize_directory(
         recursive,
         protect,
         dry_run,
+        not_kept: NotKeptMemo::default(),
     };
 
     let mut queue = VecDeque::new();
@@ -1123,6 +1177,33 @@ mod tests {
             learn_not_kept(&other, (other.key.clone(), false));
             assert_eq!(seen_kept(&(other.key, false)), None, "{fstype}");
         }
+    }
+
+    /// A folder conversion skips renames a network volume does not keep only after
+    /// two in a row; one that sticks starts the count again.
+    #[test]
+    fn not_kept_memo_needs_two_in_a_row() {
+        let key: RenameKey = (
+            VolumeKey {
+                dev: u64::MAX - 102,
+                fstype: "smbfs".to_string(),
+                mount: PathBuf::from("/nonexistent/not-kept-memo-test"),
+            },
+            true,
+        );
+        let other = (key.0.clone(), false);
+        let memo = NotKeptMemo::default();
+        memo.record(&key, false);
+        assert!(!memo.known(&key));
+        memo.record(&key, true);
+        memo.record(&key, false);
+        assert!(!memo.known(&key));
+        memo.record(&key, false);
+        assert!(memo.known(&key));
+        // Per direction, and only for this memo (one conversion).
+        assert!(!memo.known(&other));
+        assert!(!NotKeptMemo::default().known(&key));
+        assert_eq!(seen_kept(&key), None);
     }
 
     /// Volumes that are never renamed on are known from their file system type.
