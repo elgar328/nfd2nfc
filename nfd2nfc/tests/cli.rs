@@ -704,6 +704,82 @@ fn convert_folder_mode_on_a_file() {
     assert!(home.join(&nfd("파일.txt")).exists());
 }
 
+/// With protection on, a folder conversion needs the user's protect patterns: a config
+/// that cannot be read is refused (dry runs too), not replaced by the defaults.
+/// `--no-protect` and Name mode do not read the patterns.
+#[test]
+fn convert_refuses_unreadable_config_with_protect() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let w = home.join("w");
+    fs::create_dir_all(w.join(".hid")).unwrap();
+    fs::write(w.join(nfd("한글.txt")), "").unwrap();
+    fs::write(w.join(".hid").join(nfd("숨김.txt")), "").unwrap();
+    fs::create_dir_all(home.config_dir()).unwrap();
+    let before = names_in(&w);
+
+    let refused = |text: &str, hint: &str| {
+        fs::write(home.config_file(), text).unwrap();
+        for args in [
+            &["convert", "~/w", "--mode", "recursive"][..],
+            &[
+                "convert",
+                "~/w",
+                "--mode",
+                "top_level",
+                "--dry-run",
+                "--json",
+            ],
+        ] {
+            let out = home.run(args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(&format!("{hint}, or use --no-protect")),
+                "{args:?}: {err}"
+            );
+        }
+        assert_eq!(fs::read_to_string(home.config_file()).unwrap(), text);
+    };
+    refused("garbage = [", "Fix ~/.config/nfd2nfc/config.toml");
+    let err = home.fails(&["convert", "~/w", "--mode", "recursive"]);
+    assert!(
+        err.starts_with("Error: Config file format is invalid (Parse error"),
+        "{err}"
+    );
+    refused("config_version = 99\n", "Upgrade nfd2nfc");
+
+    // A file that cannot be read at all.
+    fs::write(home.config_file(), "config_version = 3\n").unwrap();
+    fs::set_permissions(home.config_file(), fs::Permissions::from_mode(0o000)).unwrap();
+    let out = home.run(&["convert", "~/w", "--mode", "recursive", "--dry-run"]);
+    fs::set_permissions(home.config_file(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("Failed to read config file") && err.contains("or use --no-protect"),
+        "{err}"
+    );
+    assert_eq!(names_in(&w), before);
+
+    fs::write(home.config_file(), "garbage = [").unwrap();
+    let unprotected = home.json(&[
+        "convert",
+        "~/w",
+        "--mode",
+        "recursive",
+        "--no-protect",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(unprotected["count"], 2);
+    let one = format!("~/w/{}", nfd("한글.txt"));
+    let name = home.json(&["convert", &one, "--dry-run", "--json"]);
+    assert_eq!(name["count"], 1);
+    assert_eq!(names_in(&w), before);
+}
+
 #[test]
 fn convert_errors_exit_with_1() {
     use std::os::unix::fs::PermissionsExt;

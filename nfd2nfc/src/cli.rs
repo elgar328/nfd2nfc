@@ -674,6 +674,21 @@ fn load_config_for_read() -> Config {
     config
 }
 
+/// Protect rules for a folder conversion. Refuses when the config cannot be read:
+/// the default patterns would leave out the user's own.
+fn protect_rules_for_convert() -> Result<ProtectRules, String> {
+    config::load_protect_rules().map_err(|e| {
+        let hint = match e {
+            config::ConfigError::TooNew(_) => "Upgrade nfd2nfc".to_string(),
+            _ => format!("Fix {}", abbreviate_home_path(&CONFIG_PATH)),
+        };
+        format!(
+            "{}. {hint}, or use --no-protect to convert without protect patterns.",
+            e.describe()
+        )
+    })
+}
+
 /// Load the config for a command that modifies and saves it.
 /// Refuses on a load error so that a broken file is never overwritten.
 fn load_config_for_edit() -> Result<Config, Box<dyn std::error::Error>> {
@@ -1358,7 +1373,7 @@ fn cmd_convert(
             let rules = if no_protect {
                 ProtectRules::empty()
             } else {
-                load_config_for_read().protect_rules()
+                protect_rules_for_convert()?
             };
             (fs::canonicalize(&expanded)?, rules)
         }

@@ -235,6 +235,12 @@ impl ConfigError {
             ConfigError::InvalidVersion(_) => "Config file version is invalid",
         }
     }
+
+    /// `"<user message> (<details>)"`: how a load error is shown, e.g. when a folder
+    /// conversion is refused (see `load_protect_rules`) in the CLI and the TUI.
+    pub fn describe(&self) -> String {
+        format!("{} ({self})", self.user_message())
+    }
 }
 
 // === Path validation and statuses ===
@@ -703,6 +709,23 @@ pub fn load_config_from(path: &Path) -> (Config, Option<ConfigError>) {
     match parse_config_text(&content) {
         Ok((config, _)) => (config, None),
         Err(e) => (Config::default(), Some(e)),
+    }
+}
+
+/// Protect rules for a manual folder conversion (Browser, `nfd2nfc convert`): the
+/// saved patterns, or the defaults when there is no config file. A file that cannot
+/// be read (any load error, `TooNew` included) is an error, not the defaults: the
+/// user's own patterns would be missing. Callers refuse the conversion with
+/// `ConfigError::describe` and a hint (fix the file, or convert without protection).
+pub fn load_protect_rules() -> Result<ProtectRules, ConfigError> {
+    load_protect_rules_from(&CONFIG_PATH)
+}
+
+/// `load_protect_rules` for the config file at `path`.
+pub fn load_protect_rules_from(path: &Path) -> Result<ProtectRules, ConfigError> {
+    match load_config_from(path) {
+        (config, None) => Ok(config.protect_rules()),
+        (_, Some(e)) => Err(e),
     }
 }
 
@@ -2011,6 +2034,43 @@ action = "exclude"
 
         fs::write(&path, "config_version = 99\n").unwrap();
         assert!(migrate_config_at(&path).unwrap().is_none());
+    }
+
+    /// Manual folder conversions get the saved patterns, the defaults without a file,
+    /// and an error (never the defaults) when the file cannot be read.
+    #[test]
+    fn load_protect_rules_needs_a_readable_config() {
+        let temp = TempDir::new().unwrap();
+        let root = Path::new("/r");
+        let path = temp.path().join("config.toml");
+
+        let rules = load_protect_rules_from(&path).unwrap();
+        assert!(rules.check(root, &root.join(".x")).is_some());
+
+        fs::write(
+            &path,
+            "config_version = 3\nprotect_patterns = [\"*.foo\"]\n",
+        )
+        .unwrap();
+        let rules = load_protect_rules_from(&path).unwrap();
+        assert!(rules.check(root, &root.join("a.foo")).is_some());
+        assert!(rules.check(root, &root.join(".x")).is_none());
+
+        fs::write(&path, "garbage = [").unwrap();
+        let err = load_protect_rules_from(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)));
+        assert!(
+            err.describe()
+                .starts_with("Config file format is invalid (Parse error"),
+            "{}",
+            err.describe()
+        );
+
+        fs::write(&path, "config_version = 99\n").unwrap();
+        assert!(matches!(
+            load_protect_rules_from(&path),
+            Err(ConfigError::TooNew(99))
+        ));
     }
 
     #[test]
