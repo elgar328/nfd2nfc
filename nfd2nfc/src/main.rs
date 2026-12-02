@@ -5,6 +5,7 @@ mod tui;
 mod version;
 
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 use cli::{ActionArg, ConvertMode, TargetArg};
 
@@ -185,6 +186,13 @@ enum ProtectAction {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
+    // Everything below uses the home folder (config, plist and heartbeat paths).
+    // Without one, core would exit with 0 (right for the watcher under launchd).
+    if let Err(msg) = require_home(nfd2nfc_core::constants::find_home_dir()) {
+        eprintln!("Error: {msg}");
+        std::process::exit(1);
+    }
+
     // Rewrite a config file from an older version once, before any command reads it.
     let migration_note = match nfd2nfc_core::config::migrate_config() {
         Ok(Some(migration)) => Some((
@@ -221,9 +229,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// Fails without a home folder.
+fn require_home(home: Option<PathBuf>) -> Result<PathBuf, &'static str> {
+    home.ok_or("cannot find the home folder (HOME is not set and the user database has none)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_folder_is_required() {
+        assert!(require_home(None).is_err());
+        assert_eq!(require_home(Some("/x".into())), Ok(PathBuf::from("/x")));
+    }
 
     #[test]
     fn arguments_are_consistent() {

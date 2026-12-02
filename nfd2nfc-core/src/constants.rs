@@ -38,10 +38,19 @@ pub static RUNNING_MARKER_PATH: LazyLock<PathBuf> =
 pub static UNCLEAN_EXITS_PATH: LazyLock<PathBuf> =
     LazyLock::new(|| HEARTBEAT_PATH.with_file_name("unclean-exits"));
 
-pub static HOME_DIR: LazyLock<PathBuf> = LazyLock::new(|| match dirs::home_dir() {
+/// The user's home folder: `$HOME`, else the user database. `None` if neither has
+/// one.
+pub fn find_home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// The home folder. Without one the process exits here with 0: the watcher relies on
+/// this (launchd does not start it again after exit 0). nfd2nfc checks
+/// [`find_home_dir`] first and exits with an error instead.
+pub static HOME_DIR: LazyLock<PathBuf> = LazyLock::new(|| match find_home_dir() {
     Some(path) => path,
     None => {
-        eprintln!("HOME environment variable is not set.");
+        eprintln!("No home folder: HOME is not set and the user database has none.");
         // Exit normally to prevent auto-restart.
         process::exit(0);
     }

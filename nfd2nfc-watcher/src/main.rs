@@ -47,8 +47,8 @@ async fn main() {
     init_logger(verbose);
     install_panic_hook();
 
-    // Force HOME_DIR initialization via lazy singleton.
-    // If HOME is not set, exit normally (code 0) to prevent auto-restart.
+    // Without a home folder (see `HOME_DIR`) this exits with 0, so launchd does not
+    // start the watcher again.
     LazyLock::force(&HOME_DIR);
 
     // The cache folder holds the heartbeat and the restart budget's files.
