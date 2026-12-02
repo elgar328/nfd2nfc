@@ -46,6 +46,7 @@ pub const CHANNEL_CAPACITY: usize = 1024;
 pub struct RawEvent {
     pub path: PathBuf,
     pub flags: u32,
+    /// The event id (the tests check stream handovers with it).
     pub id: u64,
 }
 

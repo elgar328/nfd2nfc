@@ -1,7 +1,7 @@
 //! Stopping cleanly: stop the heartbeat and save the resume point when everything
 //! up to it was handled.
 
-use super::events::{Handling, Seen, handle_pending, mark_dirty, merge_batch};
+use super::events::{Handling, Pending, handle_pending, mark_dirty, merge_batch};
 use super::heartbeat::stop_heartbeat;
 use super::restarts;
 use super::state::{Active, end_startup_scan};
@@ -9,8 +9,6 @@ use crate::fsevents::{Batch, Sink};
 use crate::resume::{self, ResumeState};
 use log::{debug, warn};
 use nfd2nfc_core::scan::rules_fingerprint;
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -21,7 +19,7 @@ fn resume_state(
     active: &Active,
     h: &Handling,
     rx: &mpsc::Receiver<Batch>,
-    pending: &HashMap<PathBuf, Seen>,
+    pending: &Pending,
     sink: &Sink,
 ) -> Option<ResumeState> {
     if !active.coverage_ok || active.dirty.load(Ordering::Acquire) || h.queue.dirty() {
@@ -65,7 +63,7 @@ pub(super) async fn shut_down(
     active: &Active,
     h: &Handling,
     rx: &mut mpsc::Receiver<Batch>,
-    pending: &mut HashMap<PathBuf, Seen>,
+    pending: &mut Pending,
     sink: &Sink,
 ) {
     stop_heartbeat(heartbeat);
@@ -80,7 +78,7 @@ async fn save_on_stop(
     active: &Active,
     h: &Handling,
     rx: &mut mpsc::Receiver<Batch>,
-    pending: &mut HashMap<PathBuf, Seen>,
+    pending: &mut Pending,
     sink: &Sink,
 ) {
     // Nothing to wait for when saving is already ruled out.

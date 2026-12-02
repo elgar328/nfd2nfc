@@ -20,7 +20,8 @@ use crate::resume;
 use crate::scanner::{Kind, ScanQueue, rescan_jobs};
 use binary::spawn_binary_watchdog;
 use events::{
-    Backlog, Handling, Seen, handle_pending, mark_dirty, merge_batch, spawn_counted, spawn_rescans,
+    Backlog, Handling, Pending, handle_pending, mark_dirty, merge_batch, spawn_counted,
+    spawn_rescans,
 };
 use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task, stop_heartbeat};
 use log::{debug, error, info, warn};
@@ -30,9 +31,7 @@ use state::{
     Active, Apply, Background, Loaded, Replay, abort_replay, check_replay, handle_background,
     log_watch_summary, retry_stream, start_full_scan, stream_down, watch_roots,
 };
-use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -359,7 +358,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // The debounce tick runs only while events are pending, so an idle watcher does
     // not wake up for it; after a quiet spell the first tick is due at once (Skip), so
     // the first event waits for nothing.
-    let mut pending: HashMap<PathBuf, Seen> = HashMap::new();
+    let mut pending = Pending::new();
     let mut debounce_timer = tokio::time::interval(DEBOUNCE_DURATION);
     debounce_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // The rest of the regular work (see `housekeeping`) also runs without events.

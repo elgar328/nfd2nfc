@@ -133,3 +133,21 @@ pub(super) fn stop_heartbeat(heartbeat: &Mutex<String>) {
     STOPPING.store(true, Ordering::Release);
     let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_text_reads_back() {
+        let wait = AccessWait::Folder("/Users/a/Desktop".into());
+        let info = HeartbeatInfo::parse(&heartbeat_text("h", Some(wait.clone()), false)).unwrap();
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.config_hash, "h");
+        assert_eq!(info.waiting, Some(wait));
+        assert!(!info.stream_down);
+        let info = HeartbeatInfo::parse(&heartbeat_text("h", None, true)).unwrap();
+        assert_eq!(info.waiting, None);
+        assert!(info.stream_down);
+    }
+}

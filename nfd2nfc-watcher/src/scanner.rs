@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub const STARTUP_DELAY: Duration = Duration::from_secs(5);
+const STARTUP_DELAY: Duration = Duration::from_secs(5);
 const ARRIVAL_SETTLE: Duration = Duration::from_secs(1);
 const RESCAN_SETTLE: Duration = Duration::from_secs(1);
 const CONFIG_SETTLE: Duration = Duration::from_millis(500);

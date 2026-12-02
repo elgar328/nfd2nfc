@@ -15,11 +15,8 @@ use std::time::{Duration, Instant};
 use tokio::spawn;
 use tokio::sync::Semaphore;
 
-/// What the events for one path reported, merged over a debounce window.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Seen {
-    pub flags: u32,
-}
+/// Paths with the flags their events reported, OR-merged over a debounce window.
+pub(crate) type Pending = HashMap<PathBuf, u32>;
 
 /// What `merge_batch` found besides the merged paths: places where changes may have
 /// gone unreported.
@@ -45,7 +42,7 @@ impl Merged {
 /// Flags of the same path are OR-ed, so a later event never hides what an earlier
 /// one reported. Every folder that was renamed, created or cloned is scanned later,
 /// wherever it came from.
-pub(crate) fn merge_batch(pending: &mut HashMap<PathBuf, Seen>, batch: Batch) -> Merged {
+pub(crate) fn merge_batch(pending: &mut Pending, batch: Batch) -> Merged {
     let mut merged = Merged::default();
     for event in batch {
         if event.has(fsevents::DROPPED) {
@@ -56,7 +53,7 @@ pub(crate) fn merge_batch(pending: &mut HashMap<PathBuf, Seen>, batch: Batch) ->
             merged.root_changed.push(event.path);
             continue;
         }
-        pending.entry(event.path).or_default().flags |= event.flags;
+        *pending.entry(event.path).or_default() |= event.flags;
     }
     merged
 }
@@ -179,15 +176,11 @@ pub(super) enum Next {
 
 /// Handle the merged events of every pending path, then queue the disk work they
 /// need off the event loop.
-pub(super) fn handle_pending(
-    pending: &mut HashMap<PathBuf, Seen>,
-    rules: &ScanRules,
-    h: &Handling,
-) {
+pub(super) fn handle_pending(pending: &mut Pending, rules: &ScanRules, h: &Handling) {
     let mut checks = Vec::new();
     let mut rescans = HashSet::new();
-    for (path, seen) in pending.drain() {
-        match process_path(path, seen, rules, h) {
+    for (path, flags) in pending.drain() {
+        match process_path(path, flags, rules, h) {
             Next::Nothing => {}
             Next::Arrival(check) => checks.push(check),
             Next::Rescan(dir) => {
@@ -218,9 +211,8 @@ type ArrivalCheck = (PathBuf, bool);
 /// Handle the merged events of one path: start its conversion, or say what disk work
 /// is left (the caller batches it off the event loop).
 #[must_use]
-fn process_path(path: PathBuf, seen: Seen, rules: &ScanRules, h: &Handling) -> Next {
+fn process_path(path: PathBuf, flags: u32, rules: &ScanRules, h: &Handling) -> Next {
     let queue = &h.queue;
-    let flags = seen.flags;
     let arrived = flags & fsevents::IS_DIR != 0
         && flags & (fsevents::CREATED | fsevents::RENAMED | fsevents::CLONED) != 0;
     let created_only =
@@ -409,20 +401,13 @@ mod tests {
         let nfd = "\u{1100}\u{1161}";
         let file = PathBuf::from(format!("/w/a/{nfd}.txt"));
         assert_eq!(
-            process_path(file, Seen { flags: CREATED }, &rules, &h),
+            process_path(file, CREATED, &rules, &h),
             Next::Rescan(PathBuf::from("/w/a"))
         );
         // A folder that arrived is rescanned itself (its scan converts its name).
         let dir = PathBuf::from(format!("/w/a/{nfd}"));
         assert_eq!(
-            process_path(
-                dir.clone(),
-                Seen {
-                    flags: CREATED | IS_DIR
-                },
-                &rules,
-                &h
-            ),
+            process_path(dir.clone(), CREATED | IS_DIR, &rules, &h),
             Next::Rescan(dir)
         );
         // Logged once for a while.
@@ -441,10 +426,7 @@ mod tests {
         let (_, rules) = h.queue.rules().snapshot();
         // A name that is gone by the time the task looks.
         let file = dir.join("\u{1100}\u{1161}.txt");
-        assert_eq!(
-            process_path(file, Seen { flags: CREATED }, &rules, &h),
-            Next::Nothing
-        );
+        assert_eq!(process_path(file, CREATED, &rules, &h), Next::Nothing);
         assert_eq!(h.backlog.queued.load(Ordering::Acquire), 1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         // Counted as queued no longer than as in flight.
@@ -473,8 +455,8 @@ mod tests {
         );
         assert_eq!(merged.dropped, vec![PathBuf::from("/")]);
         assert_eq!(merged.root_changed, vec![PathBuf::from("/w")]);
-        assert_eq!(pending[&new].flags, CREATED | IS_DIR | RENAMED);
+        assert_eq!(pending[&new], CREATED | IS_DIR | RENAMED);
         // Both halves of a rename are kept; the new path gets its scan.
-        assert_eq!(pending[&old].flags, RENAMED | IS_DIR);
+        assert_eq!(pending[&old], RENAMED | IS_DIR);
     }
 }
