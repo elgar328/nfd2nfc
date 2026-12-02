@@ -42,14 +42,14 @@ pub(crate) fn read_dir_checked(path: &Path, dev: u64, ino: u64) -> io::Result<Di
         Ok(m) if !m.file_type().is_dir() => return Ok(DirRead::Changed),
         Ok(m) if m.st_flags() & SF_DATALESS != 0 => return Ok(DirRead::Dataless),
         Ok(_) => {}
-        Err(e) if is_changed(&e) => return Ok(DirRead::Changed),
+        Err(e) if is_gone(&e) => return Ok(DirRead::Changed),
         Err(e) => return Err(e),
     }
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let fd = match open_dir(&c_path) {
         Ok(fd) => fd,
-        Err(e) if is_changed(&e) => return Ok(DirRead::Changed),
+        Err(e) if is_gone(&e) => return Ok(DirRead::Changed),
         Err(e) => return Err(e),
     };
     // From here on the folder is closed by the guard.
@@ -64,7 +64,9 @@ pub(crate) fn read_dir_checked(path: &Path, dev: u64, ino: u64) -> io::Result<Di
     dir.read_all().map(DirRead::Items)
 }
 
-fn is_changed(e: &io::Error) -> bool {
+/// Whether `e` means the item is not there (any more): missing, a folder on the
+/// way is no longer a folder, or the path now goes through a symlink.
+pub(crate) fn is_gone(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
         Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)

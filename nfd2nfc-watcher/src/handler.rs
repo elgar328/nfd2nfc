@@ -24,7 +24,7 @@ async fn get_actual_name(path: &Path) -> Result<String, Handled> {
     let p = path.to_path_buf();
     match tokio::task::spawn_blocking(move || get_actual_file_name(&p)).await {
         Ok(Ok(name)) => Ok(name),
-        Ok(Err(e)) if e.is_not_found() => Err(Handled::Gone),
+        Ok(Err(e)) if e.is_gone() => Err(Handled::Gone),
         Ok(Err(e)) => {
             error!(
                 "Failed to get file name: {} — {}",

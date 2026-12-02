@@ -1,4 +1,4 @@
-use crate::dirread::{DirItem, DirRead, read_dir_checked};
+use crate::dirread::{DirItem, DirRead, is_gone, read_dir_checked};
 use crate::protect::ProtectRules;
 use log::warn;
 use once_cell::sync::Lazy;
@@ -75,8 +75,10 @@ pub enum NormalizerError {
 }
 
 impl NormalizerError {
-    pub fn is_not_found(&self) -> bool {
-        matches!(self, NormalizerError::LookupError(_, e) if e.kind() == std::io::ErrorKind::NotFound)
+    /// The item is not there (any more): missing, or a folder on the way is no
+    /// longer a folder.
+    pub fn is_gone(&self) -> bool {
+        matches!(self, NormalizerError::LookupError(_, e) if is_gone(e))
     }
 
     /// The error without the paths it names, for reports that show the path
@@ -424,7 +426,7 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     };
     let source = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RenameOutcome::Gone,
+        Err(e) if is_gone(&e) => return RenameOutcome::Gone,
         Err(e) => return RenameOutcome::Failed(e),
     };
     let volume = volume_of(source.dev(), dir);
@@ -437,12 +439,7 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     match rename_no_replace(path, &new_path, &source) {
         Ok(()) => {}
         Err(Refused::TargetExists) => return RenameOutcome::Skipped(SkipReason::TargetExists),
-        Err(Refused::Io(e))
-            if e.kind() == std::io::ErrorKind::NotFound
-                || e.raw_os_error() == Some(libc::ELOOP) =>
-        {
-            return RenameOutcome::Gone;
-        }
+        Err(Refused::Io(e)) if is_gone(&e) => return RenameOutcome::Gone,
         Err(Refused::Io(e)) => return RenameOutcome::Failed(e),
     }
     let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
@@ -485,7 +482,7 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
 fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
     let source = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RenameOutcome::Gone,
+        Err(e) if is_gone(&e) => return RenameOutcome::Gone,
         Err(e) => return RenameOutcome::Failed(e),
     };
     if let Some(reason) =
@@ -1089,7 +1086,25 @@ mod tests {
         assert_eq!(get_actual_file_name(&fifo).unwrap(), fifo_name);
 
         let missing = get_actual_file_name(&temp.path().join("missing")).unwrap_err();
-        assert!(missing.is_not_found());
+        assert!(missing.is_gone());
+    }
+
+    /// A folder on the way that became a file: the item is gone, not an error.
+    #[test]
+    fn folder_replaced_by_a_file_is_gone() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        File::create(dir.join("f")).unwrap();
+        let path = dir.join("f").join(nfd("안.txt"));
+        assert!(get_actual_file_name(&path).unwrap_err().is_gone());
+        assert!(matches!(
+            rename_checked(&path, "안.txt"),
+            RenameOutcome::Gone
+        ));
+        assert!(matches!(
+            predict_rename(&dir.join("f"), &path, "안.txt"),
+            RenameOutcome::Gone
+        ));
     }
 
     #[test]

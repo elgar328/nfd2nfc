@@ -499,7 +499,7 @@ fn walk(
                     Ok(meta) if meta.file_type().is_dir() => meta.ino(),
                     Ok(_) => continue,
                     Err(e) => {
-                        if e.kind() != std::io::ErrorKind::NotFound {
+                        if !crate::dirread::is_gone(&e) {
                             state.stats.error(&path, &e);
                         }
                         continue;
