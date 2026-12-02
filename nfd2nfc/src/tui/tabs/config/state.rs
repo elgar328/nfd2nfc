@@ -32,10 +32,43 @@ impl ConfigView {
     }
 }
 
-/// Selected items remembered by their raw text, so selection survives re-sorting.
+/// An item remembered by its raw text and which of the items with that text it is
+/// (a hand-edited file can hold the same text twice). Both lists are sorted stably
+/// by keys made from the text alone, so this finds the same item after re-sorting
+/// or a reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemKey {
+    raw: String,
+    nth: usize,
+}
+
+impl ItemKey {
+    /// The key of item `idx` among `raws`.
+    fn at<'a>(raws: impl Iterator<Item = &'a str> + Clone, idx: usize) -> Option<Self> {
+        let raw = raws.clone().nth(idx)?;
+        let nth = raws.take(idx).filter(|r| *r == raw).count();
+        Some(Self {
+            raw: raw.to_string(),
+            nth,
+        })
+    }
+
+    /// The item's index among `raws`; the last one with the text if there are fewer
+    /// now (one was deleted).
+    fn find<'a>(&self, raws: impl Iterator<Item = &'a str>) -> Option<usize> {
+        let matches: Vec<usize> = raws
+            .enumerate()
+            .filter(|(_, r)| *r == self.raw)
+            .map(|(i, _)| i)
+            .collect();
+        matches.get(self.nth).or(matches.last()).copied()
+    }
+}
+
+/// Selected items, so selection survives re-sorting.
 struct Selection {
-    path: Option<String>,
-    pattern: Option<String>,
+    path: Option<ItemKey>,
+    pattern: Option<ItemKey>,
 }
 
 #[derive(Debug)]
@@ -53,7 +86,7 @@ pub struct ConfigState {
     /// The pattern the last single click selected. A double-click edits this one:
     /// the table may have scrolled under the pointer since (the description box
     /// grows with the selection).
-    pub clicked_pattern: Option<String>,
+    pub clicked_pattern: Option<ItemKey>,
     status_refresh_timer: TickTimer,
     config_reload_timer: TickTimer,
 }
@@ -143,29 +176,41 @@ impl ConfigState {
 
     // --- selection preservation ---
 
+    fn path_raws(&self) -> impl Iterator<Item = &str> + Clone {
+        self.config.paths.iter().map(|e| e.raw.as_str())
+    }
+
+    fn pattern_raws(&self) -> impl Iterator<Item = &str> + Clone {
+        self.config.protect.iter().map(|p| p.raw.as_str())
+    }
+
+    /// The key of pattern `idx`.
+    pub fn pattern_key(&self, idx: usize) -> Option<ItemKey> {
+        ItemKey::at(self.pattern_raws(), idx)
+    }
+
+    /// The index of the pattern with this key.
+    pub fn pattern_index(&self, key: &ItemKey) -> Option<usize> {
+        key.find(self.pattern_raws())
+    }
+
     fn selection(&self) -> Selection {
         Selection {
             path: self
                 .table_state
                 .selected()
-                .and_then(|i| self.config.paths.get(i))
-                .map(|e| e.raw.clone()),
+                .and_then(|i| ItemKey::at(self.path_raws(), i)),
             pattern: self
                 .protect_table_state
                 .selected()
-                .and_then(|i| self.config.protect.get(i))
-                .map(|p| p.raw.clone()),
+                .and_then(|i| self.pattern_key(i)),
         }
     }
 
     fn restore_selection(&mut self, sel: Selection) {
-        let path_idx = sel
-            .path
-            .and_then(|raw| self.config.paths.iter().position(|e| e.raw == raw));
+        let path_idx = sel.path.and_then(|k| k.find(self.path_raws()));
         Self::reselect(&mut self.table_state, path_idx, self.config.paths.len());
-        let pattern_idx = sel
-            .pattern
-            .and_then(|raw| self.config.protect.iter().position(|p| p.raw == raw));
+        let pattern_idx = sel.pattern.and_then(|k| self.pattern_index(&k));
         Self::reselect(
             &mut self.protect_table_state,
             pattern_idx,
@@ -220,7 +265,7 @@ impl ConfigState {
         }
         self.config.paths.push(PathEntry::new(path, action));
         let mut sel = self.selection();
-        sel.path = Some(raw);
+        sel.path = ItemKey::at(self.path_raws(), self.config.paths.len() - 1);
         self.mark_paths_changed(sel);
         Ok(())
     }
@@ -230,7 +275,7 @@ impl ConfigState {
     pub fn add_pattern(&mut self, raw: &str) {
         self.config.protect.push(ProtectPattern::new(raw));
         let mut sel = self.selection();
-        sel.pattern = Some(raw.trim().to_string());
+        sel.pattern = self.pattern_key(self.config.protect.len() - 1);
         self.mark_protect_changed(sel);
     }
 
@@ -238,7 +283,7 @@ impl ConfigState {
         if idx < self.config.protect.len() {
             self.config.protect[idx] = ProtectPattern::new(raw);
             let mut sel = self.selection();
-            sel.pattern = Some(raw.trim().to_string());
+            sel.pattern = self.pattern_key(idx);
             self.mark_protect_changed(sel);
         }
     }
@@ -461,6 +506,44 @@ mod tests {
         assert!(state.paths_changed && state.protect_changed);
         assert!(state.config.protect.iter().any(|p| p.raw == "*.bundle"));
         assert_eq!(state.config.paths.len(), 1);
+    }
+
+    #[test]
+    fn selection_stays_on_a_duplicate_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        let path = dir.path().join("config.toml");
+        let entry = format!(
+            "[[paths]]\npath = \"{}\"\naction = \"watch\"\n",
+            watched.display()
+        );
+        std::fs::write(
+            &path,
+            format!("protect_patterns = [\"*.app\", \"*.app\"]\n\n{entry}\n{entry}"),
+        )
+        .unwrap();
+        let (config, err) = load_config_from(&path);
+        assert!(err.is_none());
+        let mut state = ConfigState::from_config(config);
+        state.table_state.select(Some(1));
+        state.protect_table_state.select(Some(1));
+        assert!(matches!(
+            state.config.paths[1].status,
+            nfd2nfc_core::config::PathStatus::Duplicate(0)
+        ));
+
+        // The periodic refresh and a reload keep the second ones selected.
+        let sel = state.selection();
+        state.refresh_keep_selection(sel);
+        state.reload_unchanged_at(&path);
+        assert_eq!(state.table_state.selected(), Some(1));
+        assert_eq!(state.protect_table_state.selected(), Some(1));
+
+        // Deleting it leaves the first one selected.
+        state.delete_selected();
+        assert_eq!(state.config.paths.len(), 1);
+        assert_eq!(state.table_state.selected(), Some(0));
     }
 
     #[test]
