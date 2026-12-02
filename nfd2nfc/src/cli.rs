@@ -762,14 +762,17 @@ fn entry_to_json(index: usize, entry: &PathEntry, note: Option<String>) -> serde
 }
 
 /// A status with the entry it refers to (the covering, duplicated or outer entry)
-/// named by path, so statuses can be compared between lists whose order differs.
+/// given by its index in the list before the change (`Some(None)`: the new entry), so
+/// statuses can be compared between lists whose order differs.
 #[derive(PartialEq)]
 struct StatusKey {
     status: &'static str,
-    refers_to: Option<String>,
+    refers_to: Option<Option<usize>>,
 }
 
-fn status_key(entry: &PathEntry, paths: &[PathEntry]) -> StatusKey {
+/// `entry`'s status key; `index_before` maps an index in `entry`'s list to the list
+/// before the change (see `index_before`).
+fn status_key(entry: &PathEntry, index_before: &[Option<usize>]) -> StatusKey {
     let refers_to = match entry.status {
         PathStatus::Redundant(i) | PathStatus::Duplicate(i) => Some(i),
         PathStatus::Active => entry.other_volume_in,
@@ -777,40 +780,34 @@ fn status_key(entry: &PathEntry, paths: &[PathEntry]) -> StatusKey {
     };
     StatusKey {
         status: path_status_to_str(&entry.status),
-        refers_to: refers_to.map(|i| paths[i].raw.clone()),
+        refers_to: refers_to.map(|i| index_before[i]),
     }
 }
 
-fn snapshot_statuses(paths: &[PathEntry]) -> Vec<(String, StatusKey)> {
-    paths
-        .iter()
-        .map(|e| (e.raw.clone(), status_key(e, paths)))
-        .collect()
+/// The status keys of the list before a change.
+fn snapshot_statuses(paths: &[PathEntry]) -> Vec<StatusKey> {
+    let same: Vec<Option<usize>> = (0..paths.len()).map(Some).collect();
+    paths.iter().map(|e| status_key(e, &same)).collect()
 }
 
-/// For each entry of `after`, its index in `before`; `None` for an entry that was not
-/// there (a newly added one).
-fn match_before(before: &[(String, StatusKey)], after: &[PathEntry]) -> Vec<Option<usize>> {
-    let mut used = vec![false; before.len()];
-    after
-        .iter()
-        .map(|entry| {
-            let j = (0..before.len()).find(|&j| !used[j] && before[j].0 == entry.raw)?;
-            used[j] = true;
-            Some(j)
-        })
-        .collect()
+/// For each entry of the changed and re-sorted list, its index in the list before the
+/// change, or `None` for a newly added entry. `order` is what
+/// `refresh_statuses_tracked` returned; `origin` maps a position in the list it sorted
+/// to the list before the change. Entries are followed by position, not by their text,
+/// which two entries can share.
+fn index_before(order: &[usize], origin: impl Fn(usize) -> Option<usize>) -> Vec<Option<usize>> {
+    order.iter().map(|&k| origin(k)).collect()
 }
 
 /// Indices (in `after`) of the entries that were there before (`map`, see
-/// `match_before`) and whose status changed.
+/// `index_before`) and whose status changed.
 fn affected_indices(
-    before: &[(String, StatusKey)],
+    before: &[StatusKey],
     after: &[PathEntry],
     map: &[Option<usize>],
 ) -> Vec<usize> {
     (0..after.len())
-        .filter(|&i| map[i].is_some_and(|j| before[j].1 != status_key(&after[i], after)))
+        .filter(|&i| map[i].is_some_and(|j| before[j] != status_key(&after[i], map)))
         .collect()
 }
 
@@ -968,21 +965,22 @@ fn cmd_config_add(
     }
 
     let before = snapshot_statuses(&config.paths);
+    let count_before = config.paths.len();
     config.paths.push(PathEntry::new(expanded, action_val));
-    config.refresh_statuses();
+    let order = config.refresh_statuses_tracked();
+    // The new entry was pushed last; the others keep their index from before.
+    let map = index_before(&order, |k| (k < count_before).then_some(k));
 
     // Paths are kept sorted, so look the new entry up again.
-    let new_idx = config
-        .paths
+    let new_idx = map
         .iter()
-        .position(|e| e.raw == raw)
+        .position(Option::is_none)
         .unwrap_or(config.paths.len() - 1);
     let new_entry = &config.paths[new_idx];
 
     if dry_run {
         // Other entries are numbered as they are now (the numbers `config remove`
         // takes); the new entry's `index` is the one it will get.
-        let map = match_before(&before, &config.paths);
         let affected = affected_indices(&before, &config.paths, &map);
         let note = path_status_note(new_entry, &current_label(&config.paths, &map));
 
@@ -1055,10 +1053,11 @@ fn cmd_config_remove(
         path_status_note(&config.paths[idx], &list_label(&config.paths)),
     );
     let removed = config.paths.remove(idx);
-    config.refresh_statuses();
+    let order = config.refresh_statuses_tracked();
 
     if dry_run {
-        let map = match_before(&before, &config.paths);
+        // Entries after the removed one moved up by one.
+        let map = index_before(&order, |k| Some(if k < idx { k } else { k + 1 }));
         let affected = affected_indices(&before, &config.paths, &map);
 
         if json {

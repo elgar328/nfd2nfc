@@ -250,6 +250,51 @@ fn dry_run_numbers_entries_as_listed_now() {
     assert_eq!(preview["would_add"]["note"], "covered by #1: ~/a/b");
 }
 
+/// Two entries with the same path text (a hand-edited file) are told apart in dry
+/// runs by their position, not matched by text.
+#[test]
+fn dry_run_with_entries_of_the_same_path() {
+    let home = Home::new();
+    fs::create_dir_all(home.config_dir()).unwrap();
+    fs::create_dir(home.join("w")).unwrap();
+    fs::write(
+        home.config_file(),
+        "config_version = 3\n\n[[paths]]\npath = \"~/w\"\naction = \"watch\"\n\n\
+         [[paths]]\npath = \"~/w\"\naction = \"exclude\"\n",
+    )
+    .unwrap();
+    let list = home.json(&["config", "list", "--json"]);
+    assert_eq!(list[1]["status"], "duplicate");
+
+    // Without the watch entry, the exclude entry (#2) is no longer a duplicate.
+    let preview = home.json(&["config", "remove", "1", "--dry-run", "--json"]);
+    assert_eq!(
+        preview["affected"],
+        serde_json::json!([
+            {"index": 2, "path": "~/w", "action": "exclude", "status": "active", "note": null},
+        ])
+    );
+    let out = home.run(&["config", "remove", "1", "--dry-run"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("    #2: ~/w → active\n"), "{text}");
+
+    // Removing the duplicate changes nothing else.
+    let preview = home.json(&["config", "remove", "2", "--dry-run", "--json"]);
+    assert_eq!(preview["affected"], serde_json::json!([]));
+
+    // A new entry covering both: only the watch entry (#1) changes; the duplicate
+    // still refers to #1.
+    let preview = home.json(&["config", "add", "~", "--dry-run", "--json"]);
+    assert_eq!(preview["would_add"]["index"], 1);
+    assert_eq!(
+        preview["affected"],
+        serde_json::json!([
+            {"index": 1, "path": "~/w", "action": "watch", "status": "redundant",
+             "note": "covered by the new entry: ~"},
+        ])
+    );
+}
+
 /// `config add` says when the entry it added is not simply active.
 #[test]
 fn added_entry_status_is_shown() {

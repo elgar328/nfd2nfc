@@ -287,9 +287,13 @@ pub(crate) fn validate_path(path_str: &str) -> Validated {
 }
 
 /// Sort entries by their expanded path (stable: entries with the same text keep their
-/// file order).
-fn sort_paths(entries: &mut [PathEntry]) {
-    entries.sort_by_cached_key(|e| expand_tilde(&e.raw));
+/// file order). Returns, for each position after sorting, the entry's position before.
+fn sort_paths(entries: &mut Vec<PathEntry>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_cached_key(|&i| expand_tilde(&entries[i].raw));
+    let mut unsorted: Vec<Option<PathEntry>> = entries.drain(..).map(Some).collect();
+    entries.extend(order.iter().filter_map(|&i| unsorted[i].take()));
+    order
 }
 
 /// Build processing order: indices sorted by canonical path length (shortest first),
@@ -943,6 +947,13 @@ fn toml_basic_string(s: &str) -> String {
 impl Config {
     /// Re-validate all paths and patterns, sort both lists, and recompute statuses.
     pub fn refresh_statuses(&mut self) {
+        self.refresh_statuses_tracked();
+    }
+
+    /// [`Config::refresh_statuses`], returning for each path entry's new position its
+    /// position before, so a caller can follow entries through the sort (entries with
+    /// the same text cannot be told apart otherwise).
+    pub fn refresh_statuses_tracked(&mut self) -> Vec<usize> {
         protect::sort_patterns(&mut self.protect);
         protect::refresh_pattern_statuses(&mut self.protect);
         let rules = ProtectRules::new(&self.protect);
@@ -950,8 +961,9 @@ impl Config {
         for entry in &mut self.paths {
             entry.revalidate();
         }
-        sort_paths(&mut self.paths);
+        let order = sort_paths(&mut self.paths);
         compute_statuses(&mut self.paths, &rules);
+        order
     }
 
     /// Extract active entries for watcher event filtering.
@@ -1084,6 +1096,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_tracks_entries_through_the_sort() {
+        let mut config = Config::default();
+        for raw in [
+            "/nonexistent-nfd2nfc/b",
+            "/nonexistent-nfd2nfc/a",
+            "/nonexistent-nfd2nfc/b",
+        ] {
+            config
+                .paths
+                .push(PathEntry::new(PathBuf::from(raw), PathAction::Watch));
+        }
+        config.paths[2].action = PathAction::Exclude;
+        let order = config.refresh_statuses_tracked();
+        assert_eq!(order, [1, 0, 2]);
+        let actions: Vec<PathAction> = config.paths.iter().map(|e| e.action).collect();
+        assert_eq!(
+            actions,
+            [PathAction::Watch, PathAction::Watch, PathAction::Exclude]
+        );
+        assert_eq!(config.paths[0].raw, "/nonexistent-nfd2nfc/a");
+    }
     use crate::protect::{DEFAULT_PROTECT_PATTERNS, PatternStatus};
     use tempfile::TempDir;
 
