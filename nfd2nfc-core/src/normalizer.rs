@@ -194,15 +194,28 @@ fn parent_or_dot(path: &Path) -> &Path {
     }
 }
 
+/// Whether `path` names a folder by where it leads rather than by a name of its own:
+/// `/`, `.`, `..`, or ending in `/..`, `/` or `/.`. `Path` drops a trailing `/` and
+/// `/.` (`file_name` of `link/` is `link`), while the kernel follows a symlink there.
+fn leads_to_folder(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    path.file_name().is_none() || bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+}
+
 /// `path` as stored on disk: its folder resolved through symlinks (firmlink form)
 /// and its own name as the volume keeps it (a symlink at the end is not followed).
-/// `/` and paths ending in `..` name no item of their own and are resolved whole.
+/// A path that names no item of its own (see `leads_to_folder`) is the folder it
+/// leads to, through a symlink too; `/` stays `/`.
 pub fn stored_path(path: &Path) -> Result<PathBuf, NormalizerError> {
     let lookup = |e| NormalizerError::LookupError(path.display().to_string(), e);
-    if path.file_name().is_none() {
-        return fs::canonicalize(path)
-            .map(crate::utils::prefer_firmlink_path)
-            .map_err(lookup);
+    if leads_to_folder(path) {
+        // Firmlink form like every other result; canonical, so no symlink and a
+        // name of its own, unless it is `/`.
+        let real = crate::utils::prefer_firmlink_path(fs::canonicalize(path).map_err(lookup)?);
+        if real.file_name().is_none() {
+            return Ok(real);
+        }
+        return stored_path(&real);
     }
     let name = get_actual_file_name_os(path)?;
     let parent = fs::canonicalize(parent_or_dot(path)).map_err(lookup)?;
@@ -666,25 +679,14 @@ fn single_file(
     target: NormalizationTarget,
     dry_run: bool,
 ) -> Result<Option<ConversionResult>, NormalizerError> {
-    // `dir/..`, `.` and `link/` or `link/.` name no item of their own: work on the
-    // folder they lead to (not on a symlink's own name).
-    let bytes = target_path.as_os_str().as_bytes();
-    let folder_form =
-        bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." || bytes == b"..";
-    let resolved;
-    let target_path = if target_path.file_name().is_none() || folder_form {
-        resolved = fs::canonicalize(target_path)
-            .map_err(|e| NormalizerError::LookupError(target_path.display().to_string(), e))?;
-        resolved.as_path()
-    } else {
-        target_path
-    };
+    // `dir/..`, `.`, `link/` and `link/.` name no item of their own: `stored_path`
+    // works on the folder they lead to (not on a symlink's own name). The rename
+    // follows no symlink in the path, so start from the real folder.
+    let actual_path = stored_path(target_path)?;
     // `/` has no name of its own (getattrlist gives the startup volume's name).
-    if target_path.parent().is_none() {
+    if actual_path.parent().is_none() {
         return Ok(None);
     }
-    // The rename follows no symlink in the path, so start from the real folder.
-    let actual_path = stored_path(target_path)?;
     let actual_name = actual_path
         .file_name()
         .and_then(OsStr::to_str)
@@ -1255,6 +1257,18 @@ mod tests {
         // Ending in `..`: the folder it leads to.
         assert_eq!(stored_path(&real.join("..")).unwrap(), root);
         assert!(stored_path(&real.join("missing")).unwrap_err().is_gone());
+        assert_eq!(stored_path(Path::new("/")).unwrap(), Path::new("/"));
+
+        // `link/` and `link/.`: the folder the link leads to, never a sibling with
+        // the target's name; `link` alone is the link itself.
+        let target = root.join("a").join(nfd("폴더"));
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir(root.join(nfd("폴더"))).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
+        for form in ["link/", "link/."] {
+            assert_eq!(stored_path(&root.join(form)).unwrap(), target, "{form}");
+        }
+        assert_eq!(stored_path(&root.join("link")).unwrap(), root.join("link"));
     }
 
     /// `/` has no name of its own to convert.
