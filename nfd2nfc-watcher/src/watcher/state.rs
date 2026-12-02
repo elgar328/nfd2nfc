@@ -485,6 +485,19 @@ fn replace_stream(
     }
 }
 
+/// Whether the stream already watches `roots`. After a failure that means it follows
+/// the applied paths after all (they changed back, or there are none: `stream_down`
+/// clears the roots), so nothing is left to retry.
+fn stream_matches(active: &mut Active, roots: &[Root]) -> bool {
+    if roots != active.roots {
+        return false;
+    }
+    if std::mem::take(&mut active.stream_failed) {
+        set_stream_down(false);
+    }
+    true
+}
+
 /// After a failed stream update, try again to watch the applied paths. Folders that
 /// get watched only now are rescanned (see `replace_stream`).
 pub(super) fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
@@ -492,11 +505,7 @@ pub(super) fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) 
         return;
     }
     let roots = watch_roots(&active.entries);
-    if roots == active.roots {
-        // The stream follows the applied paths after all (they changed back, or there
-        // are none: `stream_down` clears the roots).
-        active.stream_failed = false;
-        set_stream_down(false);
+    if stream_matches(active, &roots) {
         return;
     }
     let Some(replay_cut) = replace_stream(active, roots, sink, queue) else {
@@ -522,7 +531,7 @@ fn apply_config(
     let protect = config.watch_protect_rules();
     let roots = watch_roots(&entries);
     let mut replay_cut = false;
-    if roots != active.roots {
+    if !stream_matches(active, &roots) {
         replay_cut = replace_stream(active, roots, sink, queue).unwrap_or(false);
     }
 
@@ -908,6 +917,24 @@ mod tests {
         let queue = new_queue();
         check_ids_wrapped(&active, &queue);
         assert!(queue.pending_jobs().is_empty());
+    }
+
+    #[test]
+    fn removing_every_path_while_the_stream_is_down_ends_it_at_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let sink = test_sink();
+        let mut active = empty_active(0);
+        jobs_after_apply(
+            &mut active,
+            config_of(&[(dir.as_path(), PathAction::Watch)], &[]),
+            &sink,
+        );
+        stream_down(&mut active, "test");
+        assert!(active.stream_failed);
+        jobs_after_apply(&mut active, Config::default(), &sink);
+        assert!(!active.stream_failed);
+        assert!(active.stream.is_none());
     }
 
     #[test]
