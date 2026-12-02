@@ -20,12 +20,12 @@ pub const HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_millis(HEARTBEAT_B
 pub static CONFIG_PATH: LazyLock<PathBuf> =
     LazyLock::new(|| expand_tilde("~/.config/nfd2nfc/config.toml"));
 
-pub static HEARTBEAT_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("nfd2nfc")
-        .join("heartbeat")
-});
+/// `~/Library/Caches/nfd2nfc/heartbeat`. Its folder also holds the watcher's other
+/// state (`running`, `unclean-exits`, `resume-state`, `startup-scan`) and the CLI's
+/// `fda-check.lock`. Built on [`HOME_DIR`] like the plist path: without a home folder
+/// the process exits (see there) rather than using a shared folder such as `/tmp`.
+pub static HEARTBEAT_PATH: LazyLock<PathBuf> =
+    LazyLock::new(|| HOME_DIR.join("Library/Caches/nfd2nfc/heartbeat"));
 
 /// Present while a watcher runs; one left behind at start means the last run ended
 /// without a clean stop.

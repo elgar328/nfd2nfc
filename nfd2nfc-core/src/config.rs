@@ -854,10 +854,10 @@ fn create_temp_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, fs::Fil
 /// the backup's path. Nothing is left behind when it fails.
 ///
 /// A symlink is kept: its target is replaced (or created) instead. The target's
-/// permissions are kept. A file this user may not write (read-only, owned by another
-/// user, or refused by `access(W_OK)`) is refused: replacing it through the folder
-/// would bypass its permissions and change its owner. Hard links to the file are not
-/// kept (the file gets a new inode).
+/// permissions are kept. A file this user may not write (not writable by its owner,
+/// owned by another user, or refused by `access(W_OK)`) is refused: replacing it
+/// through the folder would bypass its permissions and change its owner. Hard links
+/// to the file are not kept (the file gets a new inode).
 fn write_atomic(
     path: &Path,
     text: &str,
@@ -889,7 +889,7 @@ fn write_atomic(
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not writable (read-only, owned by another user, or refused by an ACL, a file flag or a read-only volume); fix its owner or permissions",
+                "{} is not writable (no write permission for its owner, owned by another user, or refused by an ACL, a file flag or a read-only volume); fix its owner or permissions",
                 target.display()
             ),
         ));
@@ -933,15 +933,15 @@ pub fn write_file_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     write_atomic(path, text, None).map(|_| ())
 }
 
-/// Whether this user may replace the existing file at `path`: it is not read-only,
-/// is owned by this user, and `access(W_OK)` allows writing it. The mode check is
-/// kept because `access` lets root write a read-only file.
+/// Whether this user may replace the existing file at `path`: its owner may write it
+/// (mode bit `0o200`), it is owned by this user, and `access(W_OK)` allows writing
+/// it. The mode bit is checked because `access` lets root write any file.
 fn may_replace(path: &Path, meta: &fs::Metadata) -> bool {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     // SAFETY: `getuid` has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    if meta.permissions().readonly() || meta.uid() != uid {
+    if !owner_may_write(meta.mode()) || meta.uid() != uid {
         return false;
     }
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -949,6 +949,11 @@ fn may_replace(path: &Path, meta: &fs::Metadata) -> bool {
     };
     // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
     unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// Whether file mode `mode` lets the owner write (bit `0o200`).
+fn owner_may_write(mode: u32) -> bool {
+    mode & 0o200 != 0
 }
 
 /// Where the symlink chain starting at `path` ends (an item that is not a symlink,
@@ -2450,13 +2455,44 @@ action = "exclude"
         let legacy =
             "[[paths]]\npath = \"/nonexistent/a\"\naction = \"watch\"\nmode = \"recursive\"\n";
         fs::write(&path, legacy).unwrap();
-        // Group-writable, so not "read-only" by mode, but the owner may not write it.
+        // Group-writable, so not read-only to `Permissions::readonly`, but its owner may
+        // not write it: refused by the mode bit (root too) and by `access`.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o464)).unwrap();
         let err = Config::default().save_to_file(&path).unwrap_err();
         assert!(err.to_string().contains("is not writable"), "{err}");
         assert!(migrate_config_at(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
         assert_eq!(file_names(temp.path()), vec!["config.toml"]);
+    }
+
+    #[test]
+    fn owner_write_bit() {
+        for (mode, allowed) in [
+            (0o464, false),
+            (0o444, false),
+            (0o064, false),
+            (0o644, true),
+        ] {
+            assert_eq!(owner_may_write(mode), allowed, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn may_replace_needs_the_owner_write_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        for (mode, allowed) in [
+            (0o464, false),
+            (0o444, false),
+            (0o064, false),
+            (0o644, true),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(may_replace(&path, &meta), allowed, "{mode:o}");
+        }
     }
 
     #[test]
