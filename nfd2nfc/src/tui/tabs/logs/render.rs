@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::{Color, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 
 /// Timestamp column width: "01-21 11:23:45" (14) + "  " (2)
@@ -81,10 +81,18 @@ pub fn render(
         format_count(state.entries.len()),
         MAX_LOG_ENTRIES / 1_000
     );
-    let title = Line::from(vec![
+    let mut title = Line::from(vec![
         Span::raw(" Logs "),
         Span::styled(count_label, Style::default().fg(Color::DarkGray)),
     ]);
+    // What is missing, also once other lines are shown.
+    let warning = Style::default().fg(Color::Yellow);
+    if state.history_error.is_some() && !state.entries.is_empty() {
+        title.push_span(Span::styled("(past logs not read) ", warning));
+    }
+    if state.stream_error.is_some() {
+        title.push_span(Span::styled("(new logs not shown) ", warning));
+    }
 
     let inner = ShortcutBlock::new(title)
         .items(items)
@@ -110,10 +118,13 @@ pub fn render(
     }
 
     if state.entries.is_empty() {
-        let empty = Paragraph::new("No logs available")
-            .style(Style::default().fg(Color::DarkGray))
-            .alignment(Alignment::Center);
-        f.render_widget(empty, logs_area);
+        let empty = match &state.history_error {
+            Some(e) => Paragraph::new(format!("Could not read past logs: {e}"))
+                .style(Style::default().fg(Color::Yellow))
+                .wrap(Wrap { trim: true }),
+            None => Paragraph::new("No logs available").style(Style::default().fg(Color::DarkGray)),
+        };
+        f.render_widget(empty.alignment(Alignment::Center), logs_area);
         return;
     }
 

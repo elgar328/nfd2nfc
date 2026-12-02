@@ -119,4 +119,19 @@ mod tests {
         let out = draw(&mut state);
         assert!(out.contains("50/100K"), "{out}");
     }
+
+    #[test]
+    fn shows_why_logs_are_missing() {
+        let mut state = LogsState::with_history_result(Err("log show failed".to_string()));
+        let out = draw(&mut state);
+        assert!(
+            out.contains("Could not read past logs: log show failed"),
+            "{out}"
+        );
+
+        let mut state = LogsState::with_history(vec![entry(1)]);
+        state.stream_error = Some("cannot run log".to_string());
+        let out = draw(&mut state);
+        assert!(out.contains("(new logs not shown)"), "{out}");
+    }
 }

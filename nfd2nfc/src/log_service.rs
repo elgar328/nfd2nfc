@@ -12,12 +12,6 @@ pub struct LogEntry {
     pub level: String, // macOS unified log messageType: "Default", "Info", "Debug", "Error", "Fault"
 }
 
-/// Events sent from background threads to the main UI thread
-pub enum LogEvent {
-    Live(LogEntry),
-    HistoryChunk { entries: Vec<LogEntry> },
-}
-
 /// The fields used from one log entry in `log`'s JSON output; others are ignored.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

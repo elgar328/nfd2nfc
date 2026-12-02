@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use crate::log_service::{self, LogEntry, LogEvent, LogStream};
+use crate::log_service::{self, LogEntry, LogStream};
 use crate::tui::text_util;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -183,6 +183,12 @@ fn entry_style(entry: &LogEntry) -> Style {
 // LogsState
 // ─────────────────────────────────────────────────────────────
 
+/// What the reading threads send to the UI thread.
+enum LogEvent {
+    Live(LogEntry),
+    History(Result<Vec<LogEntry>, String>),
+}
+
 pub struct LogsState {
     pub entries: VecDeque<LogEntry>,
     /// The first line shown while not following the end (see `top_line`).
@@ -192,6 +198,10 @@ pub struct LogsState {
     pub line_cache: LineCache,
 
     pub is_initial_loading: bool,
+    /// Why past logs could not be read.
+    pub history_error: Option<String>,
+    /// Why new logs are not followed.
+    pub stream_error: Option<String>,
     pub visible_height: usize,
     /// Where the log lines were drawn in the last render, for mouse hit tests.
     pub log_rows: Rect,
@@ -223,12 +233,11 @@ impl LogsState {
         // Initial load thread
         let load_tx = event_tx.clone();
         std::thread::spawn(move || {
-            let entries = load_all_logs();
-            let _ = load_tx.send(LogEvent::HistoryChunk { entries });
+            let _ = load_tx.send(LogEvent::History(load_all_logs()));
         });
 
         // Streaming thread: it ends when the stream is dropped with this state.
-        let log_stream = match LogStream::start(Stdio::null()) {
+        let (log_stream, stream_error) = match LogStream::start(Stdio::null()) {
             Ok((stream, entries)) => {
                 let stream_tx = event_tx;
                 std::thread::spawn(move || {
@@ -238,9 +247,9 @@ impl LogsState {
                         }
                     }
                 });
-                Some(stream)
+                (Some(stream), None)
             }
-            Err(_) => None,
+            Err(e) => (None, Some(e)),
         };
 
         Self {
@@ -249,6 +258,8 @@ impl LogsState {
             auto_scroll: true,
             line_cache: LineCache::new(),
             is_initial_loading: true,
+            history_error: None,
+            stream_error,
             visible_height: 0,
             log_rows: Rect::default(),
             next_entry_index: 0,
@@ -260,14 +271,22 @@ impl LogsState {
     /// With these entries as the loaded history, and no `log` process.
     #[cfg(test)]
     pub fn with_history(entries: Vec<LogEntry>) -> Self {
+        Self::with_history_result(Ok(entries))
+    }
+
+    /// With this result of reading past logs, and no `log` process.
+    #[cfg(test)]
+    pub fn with_history_result(history: Result<Vec<LogEntry>, String>) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
-        let _ = event_tx.send(LogEvent::HistoryChunk { entries });
+        let _ = event_tx.send(LogEvent::History(history));
         let mut state = Self {
             entries: VecDeque::new(),
             scroll_offset: 0,
             auto_scroll: true,
             line_cache: LineCache::new(),
             is_initial_loading: true,
+            history_error: None,
+            stream_error: None,
             visible_height: 0,
             log_rows: Rect::default(),
             next_entry_index: 0,
@@ -305,8 +324,12 @@ impl LogsState {
                     // Evict oldest entries if over capacity
                     self.evict_overflow();
                 }
-                Ok(LogEvent::HistoryChunk { entries }) => {
+                Ok(LogEvent::History(Ok(entries))) => {
                     self.merge_initial(entries);
+                    self.is_initial_loading = false;
+                }
+                Ok(LogEvent::History(Err(e))) => {
+                    self.history_error = Some(e);
                     self.is_initial_loading = false;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -406,8 +429,8 @@ impl LogsState {
 // Log loading
 // ─────────────────────────────────────────────────────────────
 
-fn load_all_logs() -> Vec<LogEntry> {
-    log_service::get_log_history("365d").unwrap_or_default()
+fn load_all_logs() -> Result<Vec<LogEntry>, String> {
+    log_service::get_log_history("365d")
 }
 
 #[cfg(test)]
