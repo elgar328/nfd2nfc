@@ -293,26 +293,71 @@ fn write_plist(plist_content: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Migrate from the legacy Homebrew-managed plist to the new self-managed plist.
-fn migrate_legacy_plist() -> Result<bool, String> {
+/// Label of the legacy Homebrew service (`brew services`).
+const LEGACY_LABEL: &str = "homebrew.mxcl.nfd2nfc";
+
+/// What `ensure_plist_up_to_date` did.
+pub struct PlistUpdate {
+    /// It loaded the service: a caller about to start the watcher only has to confirm
+    /// the start (loading it again would stop the one starting).
+    pub loaded: bool,
+    /// For the user to fix: a legacy plist that could not be removed.
+    pub warning: Option<String>,
+}
+
+/// Migrate from the legacy Homebrew service (`brew services`) to the self-managed one:
+/// the legacy service is booted out and its plist removed. The new service is loaded
+/// only by a first migration (no new plist yet) or while the legacy service is loaded
+/// (a watcher runs under the old label, so it keeps running under the new one). A
+/// legacy plist left over by a migration that could not remove it therefore does not
+/// start a watcher the user stopped. Returns whether it loaded the service, and a
+/// warning when the legacy plist cannot be removed.
+fn migrate_legacy_plist() -> Result<(bool, Option<String>), String> {
     if !LEGACY_PLIST_PATH.exists() {
-        return Ok(false);
+        return Ok((false, None));
+    }
+    // Taken before the new plist is written below.
+    let load = migration_loads(
+        is_plist_installed(),
+        service_loaded(&service_target(LEGACY_LABEL)),
+    );
+
+    if load {
+        // The new plist (another file) first: if there is no watcher binary to run or
+        // the plist cannot be written, the legacy service is left as it is rather than
+        // removed with nothing to replace it.
+        write_plist(&plist_content()?)?;
     }
 
-    // The new plist (another file) first: if there is no watcher binary to run or the
-    // plist cannot be written, the legacy service is left as it is rather than
-    // removed with nothing to replace it.
-    write_plist(&plist_content()?)?;
-
     // Unload the legacy service (ignore errors — it may not be loaded).
-    let _ = bootout_service("homebrew.mxcl.nfd2nfc");
+    let _ = bootout_service(LEGACY_LABEL);
 
-    // Delete the legacy plist file.
-    let _ = std::fs::remove_file(&*LEGACY_PLIST_PATH);
+    // Delete the legacy plist file. Failing is only a warning: as an error it would
+    // keep the user out of the TUI and of `watcher start`/`restart`.
+    let warning = legacy_removal_warning(std::fs::remove_file(&*LEGACY_PLIST_PATH));
 
-    load_service("load migrated service")?;
+    if load {
+        load_service("load migrated service")?;
+    }
 
-    Ok(true)
+    Ok((load, warning))
+}
+
+/// Whether the legacy migration loads the new service: when there was no new plist
+/// (a first migration) or the legacy service is loaded (a watcher runs under it).
+fn migration_loads(new_plist_exists: bool, legacy_loaded: bool) -> bool {
+    !new_plist_exists || legacy_loaded
+}
+
+/// The warning for a legacy plist that could not be removed (one already gone is fine).
+fn legacy_removal_warning(removed: std::io::Result<()>) -> Option<String> {
+    match removed {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!(
+            "Could not remove the old Homebrew service file {} ({e}). Remove it, or macOS starts a second watcher at login",
+            abbreviate_home_path(&LEGACY_PLIST_PATH)
+        )),
+        _ => None,
+    }
 }
 
 /// Whether `ensure_plist_up_to_date` reloads the service (TUI start, CLI `watcher
@@ -324,18 +369,27 @@ fn reload_needed(plist_changed: bool, running: bool, running_version: Option<&st
 }
 
 /// Ensure the plist is installed and up to date.
-/// - Legacy plist exists: migrate to new label
+/// - Legacy plist exists: migrate to the new label (see `migrate_legacy_plist`); unless
+///   that loaded the service, go on as below
 /// - Plist exists: rewrite it if it differs, and reload a running watcher if needed
 ///   (see `reload_needed`)
 /// - Plist missing: generate and load (first install)
 ///
-/// Returns whether it loaded the service, so a caller about to start the watcher
-/// only has to confirm the start (loading it again would stop the one starting).
-pub fn ensure_plist_up_to_date() -> Result<bool, String> {
-    if migrate_legacy_plist()? {
-        return Ok(true);
-    }
+/// Returns whether it loaded the service, so a caller about to start the watcher only
+/// has to confirm the start, and a warning for the user (a legacy plist that could
+/// not be removed).
+pub fn ensure_plist_up_to_date() -> Result<PlistUpdate, String> {
+    let (migrated, warning) = migrate_legacy_plist()?;
+    // A migration that did not load the service (a legacy plist left over, no watcher
+    // under the old label) still goes on: the new plist may be outdated, or a running
+    // watcher of another version may need a reload. The warning is kept either way.
+    let loaded = migrated || update_plist()?;
+    Ok(PlistUpdate { loaded, warning })
+}
 
+/// The part of `ensure_plist_up_to_date` after the legacy migration. Returns whether
+/// it loaded the service.
+fn update_plist() -> Result<bool, String> {
     if is_plist_installed() {
         // Without a watcher binary there is nothing better to write: keep the plist.
         let Ok(content) = plist_content() else {
@@ -429,6 +483,27 @@ pub fn try_restart_watcher() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_legacy_migration_loads_only_first_or_for_a_loaded_legacy_service() {
+        // No new plist yet: a first migration.
+        assert!(migration_loads(false, false));
+        assert!(migration_loads(false, true));
+        // A legacy plist left over: the watcher is left as it is...
+        assert!(!migration_loads(true, false));
+        // ...unless one runs under the old label.
+        assert!(migration_loads(true, true));
+    }
+
+    #[test]
+    fn a_legacy_plist_that_cannot_be_removed_is_a_warning() {
+        use std::io::{Error, ErrorKind};
+        assert!(legacy_removal_warning(Ok(())).is_none());
+        assert!(legacy_removal_warning(Err(Error::from(ErrorKind::NotFound))).is_none());
+        let warning =
+            legacy_removal_warning(Err(Error::from_raw_os_error(libc::EPERM))).expect("a warning");
+        assert!(warning.contains("homebrew.mxcl.nfd2nfc.plist"), "{warning}");
+    }
 
     #[test]
     fn only_a_heartbeat_without_config_hash_lacks_it() {

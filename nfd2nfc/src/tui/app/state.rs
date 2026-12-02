@@ -74,12 +74,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(startup_note: Option<(String, bool)>) -> Self {
+    /// `startup_notes` are shown as toasts: (message, is_error).
+    pub fn new(startup_notes: Vec<(String, bool)>) -> Self {
         let watcher_running = daemon_controller::check_watcher_status();
         let (loaded_config, load_err) = load_config();
         let mut config = ConfigState::from_config(loaded_config);
         let mut toast = ToastState::new();
-        if let Some((message, is_error)) = startup_note {
+        for (message, is_error) in startup_notes {
             let level = if is_error {
                 ToastLevel::Error
             } else {

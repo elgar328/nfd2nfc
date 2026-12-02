@@ -23,14 +23,19 @@ use app::App;
 pub fn run(startup_note: Option<(String, bool)>) -> Result<(), Box<dyn std::error::Error>> {
     // Ensure launchd plist is installed and up to date before starting TUI (the TUI
     // shows the watcher status itself, so whether this loaded the service is not used)
-    daemon_controller::ensure_plist_up_to_date()
+    let update = daemon_controller::ensure_plist_up_to_date()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     // The guard restores the terminal when this returns, also on an error.
     let (mut terminal, _guard) = terminal::setup()?;
 
-    // Create app state
-    let mut app = App::new(startup_note);
+    // Create app state; a warning from preparing the plist is shown as an error toast
+    // (text printed before the alternate screen would not be seen).
+    let notes = startup_note
+        .into_iter()
+        .chain(update.warning.map(|warning| (warning, true)))
+        .collect();
+    let mut app = App::new(notes);
 
     // Run the main loop
     tokio::runtime::Runtime::new()?.block_on(run_app(&mut terminal, &mut app))

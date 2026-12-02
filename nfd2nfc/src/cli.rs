@@ -593,13 +593,17 @@ fn parse_fda_status(list: &str) -> Option<FdaStatus> {
 // === Watcher ===
 
 /// Prepare the plist, then start or restart the watcher with `then`. Preparing it may
-/// already load the service (no plist yet, only the legacy one, or a running watcher
-/// whose plist or version changed); then only the start is confirmed, since loading
-/// it again would stop the one starting. `what` names the step in errors.
+/// already load the service (no plist yet, a first legacy migration or a loaded
+/// legacy service, or a running watcher whose plist or version changed); then only
+/// the start is confirmed, since loading it again would stop the one starting. `what`
+/// names the step in errors.
 fn prepare_then(then: fn() -> Result<(), String>, what: &str) -> Result<(), String> {
-    let loaded = daemon_controller::ensure_plist_up_to_date()
+    let update = daemon_controller::ensure_plist_up_to_date()
         .map_err(|e| format!("Failed to prepare plist: {}", e))?;
-    if loaded {
+    if let Some(warning) = &update.warning {
+        eprintln!("Warning: {warning}");
+    }
+    if update.loaded {
         daemon_controller::confirm_watcher_started()
     } else {
         then()
