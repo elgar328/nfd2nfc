@@ -64,8 +64,8 @@ pub enum NormalizerError {
     #[error("Failed to read directory '{0}': {1}")]
     ReadDirError(String, std::io::Error),
 
-    #[error("Failed to open file '{0}': {1}")]
-    OpenError(String, std::io::Error),
+    #[error("Failed to look up '{0}': {1}")]
+    LookupError(String, std::io::Error),
 
     #[error("Failed to convert path to UTF-8")]
     Utf8Error,
@@ -76,7 +76,7 @@ pub enum NormalizerError {
 
 impl NormalizerError {
     pub fn is_not_found(&self) -> bool {
-        matches!(self, NormalizerError::OpenError(_, e) if e.kind() == std::io::ErrorKind::NotFound)
+        matches!(self, NormalizerError::LookupError(_, e) if e.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// The error without the paths it names, for reports that show the path
@@ -86,7 +86,7 @@ impl NormalizerError {
             NormalizerError::NotRenamed(_, reason) => reason.to_string(),
             NormalizerError::RenameError { source: e, .. }
             | NormalizerError::ReadDirError(_, e)
-            | NormalizerError::OpenError(_, e) => e.to_string(),
+            | NormalizerError::LookupError(_, e) => e.to_string(),
             NormalizerError::InvalidName(_) => "Invalid file/folder name".to_string(),
             NormalizerError::Utf8Error => self.to_string(),
         }
@@ -151,7 +151,7 @@ pub fn get_actual_file_name(path: &Path) -> Result<String, NormalizerError> {
         )
     };
     if ret != 0 {
-        return Err(NormalizerError::OpenError(
+        return Err(NormalizerError::LookupError(
             path.display().to_string(),
             std::io::Error::last_os_error(),
         ));
@@ -212,6 +212,29 @@ pub enum RenameOutcome {
     /// The item no longer exists.
     Gone,
     Failed(std::io::Error),
+}
+
+impl RenameOutcome {
+    /// The new path, or the error for an item at `path` that was not renamed to
+    /// `new_name`.
+    fn into_result(self, path: &Path, new_name: &str) -> Result<PathBuf, NormalizerError> {
+        match self {
+            RenameOutcome::Renamed(new_path) => Ok(new_path),
+            RenameOutcome::Skipped(reason) => Err(NormalizerError::NotRenamed(
+                path.display().to_string(),
+                reason,
+            )),
+            RenameOutcome::Gone => Err(NormalizerError::LookupError(
+                path.display().to_string(),
+                std::io::Error::from_raw_os_error(libc::ENOENT),
+            )),
+            RenameOutcome::Failed(e) => Err(NormalizerError::RenameError {
+                from: path.display().to_string(),
+                to: path.with_file_name(new_name).display().to_string(),
+                source: e,
+            }),
+        }
+    }
 }
 
 /// A mounted volume, as told apart by the cache: device numbers can be reused by
@@ -576,7 +599,7 @@ fn single_file(
     let resolved;
     let target_path = if target_path.file_name().is_none() || folder_form {
         resolved = fs::canonicalize(target_path)
-            .map_err(|e| NormalizerError::OpenError(target_path.display().to_string(), e))?;
+            .map_err(|e| NormalizerError::LookupError(target_path.display().to_string(), e))?;
         resolved.as_path()
     } else {
         target_path
@@ -595,7 +618,7 @@ fn single_file(
     };
     let parent = crate::utils::prefer_firmlink_path(
         fs::canonicalize(parent)
-            .map_err(|e| NormalizerError::OpenError(target_path.display().to_string(), e))?,
+            .map_err(|e| NormalizerError::LookupError(target_path.display().to_string(), e))?,
     );
     let actual_path = parent.join(&actual_name);
 
@@ -604,25 +627,11 @@ fn single_file(
     } else {
         rename_checked(&actual_path, &new_name)
     };
-    match outcome {
-        RenameOutcome::Renamed(new_path) => Ok(Some(ConversionResult {
-            from: actual_path,
-            to: new_path,
-        })),
-        RenameOutcome::Skipped(reason) => Err(NormalizerError::NotRenamed(
-            actual_path.display().to_string(),
-            reason,
-        )),
-        RenameOutcome::Gone => Err(NormalizerError::OpenError(
-            actual_path.display().to_string(),
-            std::io::Error::from_raw_os_error(libc::ENOENT),
-        )),
-        RenameOutcome::Failed(e) => Err(NormalizerError::RenameError {
-            from: actual_path.display().to_string(),
-            to: actual_path.with_file_name(&new_name).display().to_string(),
-            source: e,
-        }),
-    }
+    let to = outcome.into_result(&actual_path, &new_name)?;
+    Ok(Some(ConversionResult {
+        from: actual_path,
+        to,
+    }))
 }
 
 /// Outcome of processing a single directory entry.
@@ -667,8 +676,11 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
             } else {
                 rename_checked(&path, &new_name)
             };
-            match outcome {
-                RenameOutcome::Renamed(renamed_path) => {
+            if matches!(outcome, RenameOutcome::Gone) {
+                return EntryOutcome::Processed(Ok(None), None);
+            }
+            match outcome.into_result(&path, &new_name) {
+                Ok(renamed_path) => {
                     // A dry run walks the folder under the name it still has.
                     let walk_path = if walk.dry_run {
                         path.clone()
@@ -683,18 +695,10 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
                         walk_path,
                     )
                 }
-                RenameOutcome::Gone => return EntryOutcome::Processed(Ok(None), None),
-                RenameOutcome::Skipped(reason) => (
+                Err(e) => (
                     Err(ConversionError {
                         path: path.clone(),
-                        error: reason.to_string(),
-                    }),
-                    path,
-                ),
-                RenameOutcome::Failed(e) => (
-                    Err(ConversionError {
-                        path: path.clone(),
-                        error: e.to_string(),
+                        error: e.without_path(),
                     }),
                     path,
                 ),

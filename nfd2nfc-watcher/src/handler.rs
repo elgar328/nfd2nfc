@@ -29,7 +29,7 @@ async fn get_actual_name(path: &Path) -> Result<String, Handled> {
             error!(
                 "Failed to get file name: {} — {}",
                 abbreviate_home_path(path),
-                e
+                e.without_path()
             );
             Err(Handled::Unchanged { failed: true })
         }
