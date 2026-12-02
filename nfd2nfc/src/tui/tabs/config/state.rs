@@ -6,10 +6,10 @@ use ratatui::widgets::TableState;
 
 use nfd2nfc_core::config::{Config, PathAction, PathEntry, load_config_from};
 use nfd2nfc_core::constants::CONFIG_PATH;
+use nfd2nfc_core::file_stamp::FileStamp;
 use nfd2nfc_core::protect::ProtectPattern;
 
 use crate::tui::component::{SharedState, next_index, prev_index};
-use crate::tui::file_stamp::FileStamp;
 use crate::tui::tabs::Tab;
 use crate::tui::tabs::config::modal::state::AddModalState;
 use crate::tui::tabs::config::pattern_modal::state::PatternModalState;

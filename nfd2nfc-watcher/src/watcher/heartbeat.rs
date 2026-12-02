@@ -4,8 +4,8 @@
 use super::access;
 use log::{info, warn};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH};
+use nfd2nfc_core::file_stamp::FileStamp;
 use nfd2nfc_core::utils::{AccessWait, HeartbeatInfo};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,13 +21,14 @@ pub(crate) fn write_heartbeat(text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, &*HEARTBEAT_PATH)
 }
 
-pub(crate) type ConfigStamp = Option<(std::time::SystemTime, u64, u64)>;
+pub(crate) type ConfigStamp = Option<FileStamp>;
 
-/// File identity used to notice config changes cheaply: (mtime, length, inode).
+/// What tells that the config file changed, without reading it (see `FileStamp`).
+/// A permission change counts, so a config that could not be read is read again
+/// once it can be.
 pub(crate) fn config_stamp() -> ConfigStamp {
     // Follows symlinks, so a linked config is watched through its target.
-    let meta = std::fs::metadata(&*CONFIG_PATH).ok()?;
-    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+    FileStamp::of(&CONFIG_PATH)
 }
 
 /// Set when the watcher starts stopping: the heartbeat stops at once, so a restart

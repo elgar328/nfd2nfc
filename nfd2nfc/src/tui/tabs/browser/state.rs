@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use nfd2nfc_core::config::{ConfigError, load_protect_rules_from};
 use nfd2nfc_core::constants::CONFIG_PATH;
+use nfd2nfc_core::file_stamp::FileStamp;
 use nfd2nfc_core::normalizer::{
     ConversionError, NormalizationTarget, normalize_directory, normalize_single_file,
 };
@@ -11,7 +12,6 @@ use nfd2nfc_core::protect::ProtectRules;
 use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
-use crate::tui::file_stamp::FileStamp;
 use crate::tui::terminal;
 use crate::tui::tick_timer::TickTimer;
 

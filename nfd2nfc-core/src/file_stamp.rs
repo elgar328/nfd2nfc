@@ -1,4 +1,5 @@
-//! What tells that a file changed, without reading it.
+//! What tells that a file changed, without reading it. Used by the TUI and the
+//! watcher's config polling.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;

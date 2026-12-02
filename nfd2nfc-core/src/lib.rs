@@ -4,6 +4,7 @@
 pub mod config;
 pub mod constants;
 pub(crate) mod dirread;
+pub mod file_stamp;
 pub mod logger;
 pub mod normalizer;
 pub mod protect;
