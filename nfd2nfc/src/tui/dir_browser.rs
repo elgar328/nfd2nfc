@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
@@ -17,6 +17,18 @@ use crate::tui::text_util;
 use crate::tui::tick_timer::TickTimer;
 
 const AUTO_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+/// The folder is read again at least this often, even if it looks unchanged: some
+/// file systems keep coarse modification times (exFAT) or cache them (SMB).
+const FULL_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What tells that a folder's list changed: its identity and modification time.
+type DirStamp = (u64, u64, i64, i64);
+
+fn dir_stamp(path: &std::path::Path) -> Option<DirStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::upper_case_acronyms)]
@@ -95,6 +107,9 @@ pub struct DirBrowser {
     /// Where the list items were drawn in the last render, for mouse hit tests.
     pub list_rows: Rect,
     auto_refresh_timer: TickTimer,
+    /// The folder's stamp when it was last read, and when that was.
+    read_stamp: Option<DirStamp>,
+    read_at: Instant,
 }
 
 impl std::fmt::Debug for DirBrowser {
@@ -126,15 +141,24 @@ impl DirBrowser {
             dirs_only,
             list_rows: Rect::default(),
             auto_refresh_timer: TickTimer::new(AUTO_REFRESH_INTERVAL),
+            read_stamp: None,
+            read_at: Instant::now(),
         };
         browser.refresh();
         browser
     }
 
+    /// While shown, read the folder again when it changed (one stat every tick
+    /// interval rather than reading every entry).
     pub fn tick(&mut self, active: bool) {
-        if active && self.auto_refresh_timer.ready() {
+        if active && self.auto_refresh_timer.ready() && self.needs_refresh() {
             self.refresh();
         }
+    }
+
+    fn needs_refresh(&self) -> bool {
+        self.read_at.elapsed() >= FULL_REFRESH_INTERVAL
+            || dir_stamp(&self.current_dir) != self.read_stamp
     }
 
     pub fn refresh(&mut self) {
@@ -167,6 +191,9 @@ impl DirBrowser {
 
         self.entries.clear();
 
+        // Taken before reading, so that a change during the read is seen next time.
+        self.read_stamp = dir_stamp(&self.current_dir);
+        self.read_at = Instant::now();
         let read_result = fs::read_dir(&self.current_dir);
         if let Ok(entries) = read_result {
             let show_hidden = self.show_hidden;
@@ -381,5 +408,18 @@ mod tests {
             browser.selected_entry().map(|e| e.name.as_str()),
             Some("src")
         );
+    }
+
+    #[test]
+    fn reads_the_folder_again_only_when_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut browser = DirBrowser::new();
+        browser.enter_directory(dir.path());
+        assert!(!browser.needs_refresh());
+        fs::write(dir.path().join("new.txt"), "").unwrap();
+        assert!(browser.needs_refresh());
+        browser.refresh();
+        assert!(!browser.needs_refresh());
+        assert!(browser.entries.iter().any(|e| e.name == "new.txt"));
     }
 }
