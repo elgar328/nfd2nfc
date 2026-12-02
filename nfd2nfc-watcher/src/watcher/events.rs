@@ -119,10 +119,10 @@ pub(crate) struct Handling {
     pub backlog: Arc<Backlog>,
 }
 
-/// Most conversions waiting or running at once. Names beyond it are left to a rescan
-/// of their folder, so a burst of new names (a large copy or extraction) cannot pile
-/// up tasks without bound. A burst directly in a watch folder rescans that whole
-/// watch folder (at most every 30 s, see `RESCAN_COOLDOWN`).
+/// Maximum number of conversions waiting or running at once. Names beyond it are left
+/// to a rescan of their folder, so a burst of new names (a large copy or extraction)
+/// cannot pile up tasks without bound. A burst directly in a watch folder rescans that
+/// whole watch folder (at most every 30 s, see `RESCAN_COOLDOWN`).
 pub(crate) const MAX_QUEUED: usize = 10_000;
 
 /// How often reaching `MAX_QUEUED` is logged (a burst reaches it again and again).

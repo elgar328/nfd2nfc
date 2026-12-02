@@ -126,8 +126,8 @@ fn absorb(into: &mut Pending, other: Pending) {
 #[derive(Default)]
 struct Lane {
     pending: Vec<Pending>,
-    /// The running job's folder, kind and `seq`.
-    running: Option<(PathBuf, Kind, u64)>,
+    /// The running job's folder and `seq`.
+    running: Option<(PathBuf, u64)>,
 }
 
 #[derive(Default)]
@@ -404,7 +404,7 @@ impl ScanQueue {
             let lane_state = &mut state.lanes[lane];
             if let Some(i) = pick(lane_state, now) {
                 let p = lane_state.pending.swap_remove(i);
-                lane_state.running = Some((p.job.dir().to_path_buf(), p.kind, p.seq));
+                lane_state.running = Some((p.job.dir().to_path_buf(), p.seq));
                 return (p.job, p.kind, p.rescan);
             }
             let wait = next_wait(lane_state, now);
@@ -441,7 +441,7 @@ impl ScanQueue {
         }
         let mut state = self.lock();
         let walk_seq = match state.lanes[lane].running.take() {
-            Some((_, _, seq)) => seq,
+            Some((_, seq)) => seq,
             None => state.next_seq(),
         };
         let now = Instant::now();
@@ -615,7 +615,7 @@ fn held_names(lane: &Lane) -> HashMap<&Path, u64> {
             other => hold(&mut held, Some(other.dir()), p.seq),
         }
     }
-    if let Some((dir, _, _)) = &lane.running {
+    if let Some((dir, _)) = &lane.running {
         // Queued before everything: numbers start at 1.
         hold(&mut held, Some(dir), 0);
     }
@@ -1262,7 +1262,7 @@ mod tests {
     fn a_held_name_does_not_make_a_walk_yield() {
         let q = queue(rules(&[("/w", PathAction::Watch)]));
         let now = Instant::now();
-        q.lock().lanes[SLOW].running = Some((PathBuf::from("/w/d"), Kind::Startup, 0));
+        q.lock().lanes[SLOW].running = Some((PathBuf::from("/w/d"), 0));
         push(&q, SLOW, name("/w/d"), Kind::Config, now);
         assert!(!q.urgent_waiting(Kind::Startup));
         push(&q, SLOW, name("/w/x"), Kind::Config, now);

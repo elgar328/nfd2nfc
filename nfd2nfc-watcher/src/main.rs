@@ -6,7 +6,7 @@ mod scanner;
 mod watcher;
 use log::{debug, warn};
 use nfd2nfc_core::config;
-use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR};
+use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR, find_home_dir};
 use nfd2nfc_core::logger::init_logger;
 use std::any::Any;
 use std::path::PathBuf;
@@ -194,12 +194,10 @@ fn cpu_time() -> (f64, f64) {
 /// Uses approach from inket/FullDiskAccess (macOS 12+) with multiple fallbacks.
 /// Returns exit code: 0 = granted, 1 = not granted, 2 = unknown.
 fn check_fda() -> i32 {
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => {
-            println!("unknown");
-            return 2;
-        }
+    // Not `HOME_DIR`: without a home folder that exits with 0 without printing a verdict.
+    let Some(home) = find_home_dir() else {
+        println!("unknown");
+        return 2;
     };
 
     // FDA-protected paths to try in order.
@@ -217,8 +215,8 @@ fn check_fda() -> i32 {
 }
 
 /// The verdict for these probe paths, with its exit code. If any is accessible →
-/// granted. If any is denied → not granted. If none can be told (missing, or another
-/// error) → unknown.
+/// granted. If any is denied → not granted. If none gives an answer (missing, or
+/// another error) → unknown.
 fn fda_verdict(dir_paths: &[PathBuf], file_paths: &[PathBuf]) -> (&'static str, i32) {
     let judge = |result: std::io::Result<()>| match result {
         Ok(()) => Some(("granted", 0)),
