@@ -202,7 +202,7 @@ fn spawn_revalidation(
 /// with an error so the service is started again.
 fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
     error!(
-        "The {} task failed ({}). Exiting to be started again.",
+        "The {} task failed ({}). Exiting so launchd starts it again.",
         task, e
     );
     stop_heartbeat(heartbeat);

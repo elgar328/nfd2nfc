@@ -375,7 +375,7 @@ pub(super) fn abort_replay(
         "Not using the change history ({}). Scanning watch paths.",
         reason
     );
-    mark_dirty(&active.dirty, "the change history was not used to the end");
+    mark_dirty(&active.dirty, "the history replay did not finish");
     if restart_stream {
         let latest = active.latest_id();
         let started = {
@@ -465,7 +465,7 @@ fn replace_stream(
                 drop(old);
             }
             if std::mem::take(&mut active.stream_failed) {
-                info!("The file system event stream follows the watch paths again.");
+                info!("The file system event stream watches the configured paths again.");
                 rescan_unwatched_roots(&roots, &active.roots, queue);
             }
             active.roots = roots;

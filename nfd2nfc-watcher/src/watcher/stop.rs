@@ -110,7 +110,10 @@ async fn save_on_stop(
         let (_, rules) = h.queue.rules().snapshot();
         while let Ok(batch) = rx.try_recv() {
             if !merge_batch(pending, batch).is_empty() {
-                mark_dirty(&h.dirty, "events arrived while stopping");
+                mark_dirty(
+                    &h.dirty,
+                    "dropped events or root changes arrived while stopping",
+                );
             }
         }
         handle_pending(pending, &rules, h);

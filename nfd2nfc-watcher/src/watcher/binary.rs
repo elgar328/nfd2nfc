@@ -1,5 +1,5 @@
 //! The binary watchdog: notices when the watcher's executable is removed
-//! (uninstalled: clean up and exit) or replaced (upgraded or rebuilt: restart on the
+//! (uninstalled: clean up and exit) or replaced (upgraded or rebuilt: restart with the
 //! new file, so an old build never keeps running).
 //!
 //! The executable is checked by the path the process was started with. For a
@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 /// starts.
 const BINARY_GONE_AFTER: Duration = Duration::from_secs(30);
 
-/// How long a different file must stay the same before the watcher restarts on it,
+/// How long a different file must stay the same before the watcher restarts with it,
 /// so a file still being put in place (Homebrew may relink or re-sign after
 /// linking) is not started half-done.
 const BINARY_SETTLE: Duration = Duration::from_secs(2);
@@ -183,7 +183,8 @@ fn is_gone(path: &Path) -> bool {
     matches!(path.try_exists(), Ok(false))
 }
 
-/// Wait up to `BINARY_GONE_AFTER` for a file at `path`. Whether one came.
+/// Wait up to `BINARY_GONE_AFTER` for a file to appear at `path` again; returns
+/// whether one did.
 async fn comes_back(path: &Path) -> bool {
     let deadline = Instant::now() + BINARY_GONE_AFTER;
     while Instant::now() < deadline {
@@ -221,7 +222,7 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
         std::process::exit(exit_code::STOP);
     }
     let Some(path) = exe::path() else {
-        error!("Could not restart on the new binary: its path is unknown. Stopping.");
+        error!("Could not restart with the new binary: its path is unknown. Stopping.");
         std::process::exit(exit_code::STOP);
     };
     for round in 1..=EXEC_ROUNDS {
@@ -251,7 +252,7 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
             warn!("Could not start the new binary: {}", exec_new(path));
         }
     }
-    error!("Could not restart on the new binary. Exiting to be started again.");
+    error!("Could not restart with the new binary. Exiting so launchd starts it again.");
     // Stopping cleared the marker; this end counts towards the restart budget.
     restarts::mark_running();
     std::process::exit(exit_code::RETRY_LATER);
