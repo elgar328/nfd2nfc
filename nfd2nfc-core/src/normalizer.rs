@@ -890,10 +890,11 @@ fn single_file(
 
 /// Outcome of processing a single directory entry.
 enum EntryOutcome {
-    /// Rename result (or nothing to do), plus a subfolder (path, inode) to walk.
+    /// Rename result (or nothing to do), plus a subfolder (path, inode) to walk, or
+    /// why it cannot be walked.
     Processed(
         Result<Option<ConversionResult>, ConversionError>,
-        Option<(PathBuf, u64)>,
+        Result<Option<(PathBuf, u64)>, ConversionError>,
     ),
     /// Skipped because a protect pattern matched (not renamed, not descended).
     Protected(PathBuf),
@@ -944,7 +945,7 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
                 rename_checked_in(&path, &new_name, Some(&walk.not_kept))
             };
             if left_out_of_walk(&outcome) {
-                return EntryOutcome::Processed(Ok(None), None);
+                return EntryOutcome::Processed(Ok(None), Ok(None));
             }
             match outcome.into_result(&path, &new_name) {
                 Ok(renamed_path) => {
@@ -976,14 +977,21 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
 
     // Walk real folders on the same volume (symlinks are not folders here).
     if !(walk.recursive && item.is_dir) {
-        return EntryOutcome::Processed(result, None);
+        return EntryOutcome::Processed(result, Ok(None));
     }
-    match fs::symlink_metadata(&new_path) {
-        Ok(m) if m.file_type().is_dir() && m.dev() == walk.device => {
-            EntryOutcome::Processed(result, Some((new_path, m.ino())))
-        }
-        _ => EntryOutcome::Processed(result, None),
-    }
+    let subdir = match fs::symlink_metadata(&new_path) {
+        Ok(m) if m.file_type().is_dir() && m.dev() == walk.device => Ok(Some((new_path, m.ino()))),
+        Ok(_) => Ok(None),
+        // Gone meanwhile: left out, like other gone items.
+        Err(e) if is_gone(&e) => Ok(None),
+        // Already reported for this path (its rename failed).
+        Err(_) if result.is_err() => Ok(None),
+        Err(e) => Err(ConversionError {
+            path: new_path,
+            error: e.to_string(),
+        }),
+    };
+    EntryOutcome::Processed(result, subdir)
 }
 
 /// Normalize filenames in a directory to the target normalization form.
@@ -1001,6 +1009,8 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
 /// With `dry_run`, nothing is renamed: `converted` lists what would be, and `errors`
 /// the items that would be skipped for their volume or an existing name, or whose
 /// new name cannot be looked up.
+/// Folders that cannot be read (the target folder included) or looked up are
+/// reported in `errors`.
 pub fn normalize_directory(
     target_folder: &Path,
     recursive: bool,
@@ -1082,8 +1092,10 @@ pub fn normalize_directory(
                 Ok(None) => {}
                 Err(e) => errors.push(e),
             }
-            if let Some(d) = subdir {
-                queue.push_back(d);
+            match subdir {
+                Ok(Some(d)) => queue.push_back(d),
+                Ok(None) => {}
+                Err(e) => errors.push(e),
             }
         }
     }
@@ -1863,6 +1875,51 @@ mod tests {
             assert!(matches!(err, NormalizerError::NotADirectory(_)), "{err}");
         }
         assert_eq!(nfd_names_under(temp.path()), 1);
+    }
+
+    /// A subfolder that cannot be looked up is reported, once per path.
+    #[test]
+    fn subfolder_that_cannot_be_looked_up_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let locked = root.join("locked");
+        fs::create_dir_all(locked.join("sub")).unwrap();
+        let nfd_sub = locked.join(nfd("폴더"));
+        fs::create_dir(&nfd_sub).unwrap();
+        // Readable but not searchable: listed, but its items cannot be looked up.
+        let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
+        set_mode(0o400).unwrap();
+        if fs::symlink_metadata(locked.join("sub")).is_ok() {
+            // Root: permissions do not stop it.
+            set_mode(0o700).unwrap();
+            return;
+        }
+        let results: Vec<_> = [false, true]
+            .into_iter()
+            .map(|dry_run| {
+                normalize_directory(
+                    &root,
+                    true,
+                    NormalizationTarget::NFC,
+                    &ProtectRules::empty(),
+                    dry_run,
+                )
+            })
+            .collect();
+        set_mode(0o700).unwrap();
+        for result in results {
+            let errors = result.unwrap().errors;
+            let at = |p: &Path| errors.iter().filter(|e| e.path == p).count();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == locked.join("sub") && e.error.contains("Permission denied")),
+                "{errors:?}"
+            );
+            assert_eq!(at(&locked.join("sub")), 1, "{errors:?}");
+            assert_eq!(at(&nfd_sub), 1, "{errors:?}");
+        }
     }
 
     #[test]
