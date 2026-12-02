@@ -3,7 +3,7 @@ use crate::protect::ProtectRules;
 use log::warn;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -298,8 +298,8 @@ enum VolumeKind {
     Normal,
     Hfs,
     CaseSensitive,
-    /// The volume shows or keeps the old name form (exFAT, FAT, UDF; or seen after a
-    /// rename).
+    /// The volume shows the old name form whatever is stored (exFAT, FAT, UDF).
+    /// Other volumes are learned per direction (see `learn_not_kept`).
     NotKept,
 }
 
@@ -407,36 +407,50 @@ fn volume_kind(volume: &Volume, dir: &Path) -> VolumeKind {
     kind
 }
 
-/// Volumes other than APFS where a rename was seen to keep the new name, per
-/// direction (`true`: to an NFC name), so their directory listing is not read again
-/// after each rename in that direction.
-static VERIFIED_KEPT: Lazy<Mutex<HashSet<(VolumeKey, bool)>>> =
-    Lazy::new(|| Mutex::new(HashSet::new()));
+/// A volume and a rename direction (`true`: to an NFC name).
+type RenameKey = (VolumeKey, bool);
 
-fn is_verified(key: &(VolumeKey, bool)) -> bool {
-    VERIFIED_KEPT
+/// What renames on volumes other than APFS were seen to do, per direction: `true`
+/// when the new name was kept (the directory listing is not read again after each
+/// rename that way), `false` when the old name stayed (such renames are not done).
+static RENAMES_SEEN: Lazy<Mutex<HashMap<RenameKey, bool>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn seen_kept(key: &RenameKey) -> Option<bool> {
+    RENAMES_SEEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(key)
+        .get(key)
+        .copied()
 }
 
-fn mark_verified(key: (VolumeKey, bool)) {
-    VERIFIED_KEPT
+fn mark_verified(key: RenameKey) {
+    RENAMES_SEEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key);
+        .insert(key, true);
 }
 
-/// Remember that `volume` keeps old names. Only for local volumes other than APFS:
-/// on APFS a mismatch means someone else renamed the item in between, and over the
-/// network it may be a stale client cache.
-fn learn_not_kept(volume: &Volume) {
+/// Remember that `volume` keeps the old name for renames in this direction. Only
+/// for local volumes other than APFS: on APFS a mismatch means someone else renamed
+/// the item in between, and over the network it may be a stale client cache.
+fn learn_not_kept(volume: &Volume, key: RenameKey) {
     if !volume.local || volume.key.fstype == "apfs" {
         return;
     }
-    let mut cache = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.insert(volume.key.clone(), VolumeKind::NotKept) != Some(VolumeKind::NotKept) {
-        warn_volume(&volume.key, VolumeKind::NotKept);
+    let nfc = key.1;
+    let before = RENAMES_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, false);
+    if before != Some(false) {
+        let mount = crate::utils::abbreviate_home_path(&volume.key.mount);
+        let form = if nfc { "NFC" } else { "NFD" };
+        warn!(
+            "{mount} ({}) does not keep a name changed to {form}, so such names on it are \
+             left as they are.",
+            volume.key.fstype
+        );
     }
 }
 
@@ -494,21 +508,29 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
     {
         return RenameOutcome::Skipped(reason);
     }
+    let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
+    let key = volume.as_ref().map(|v| (v.key.clone(), is_nfc(new_name)));
+    let seen = if apfs {
+        None
+    } else {
+        key.as_ref().and_then(seen_kept)
+    };
+    if seen == Some(false) {
+        return RenameOutcome::Skipped(SkipReason::NotKept);
+    }
+    let verified = seen == Some(true);
     match rename_no_replace(path, &new_path, &source) {
         Ok(()) => {}
         Err(Refused::TargetExists) => return RenameOutcome::Skipped(SkipReason::TargetExists),
         Err(Refused::Io(e)) if is_gone(&e) => return RenameOutcome::Gone,
         Err(Refused::Io(e)) => return RenameOutcome::Failed(e),
     }
-    let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
     // Other volumes are checked until one rename in this direction is seen to stick.
-    let key = volume.as_ref().map(|v| (v.key.clone(), is_nfc(new_name)));
-    let verified = !apfs && key.as_ref().is_some_and(is_verified);
     if !verified {
         match name_kept(dir, old_name, new_name, apfs) {
             Some(false) => {
-                if let Some(v) = &volume {
-                    learn_not_kept(v);
+                if let (Some(v), Some(key)) = (&volume, key) {
+                    learn_not_kept(v, key);
                 }
                 return RenameOutcome::Skipped(SkipReason::NotKept);
             }
@@ -525,8 +547,8 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
 
 /// What [`rename_checked`] would do, without renaming (dry runs): the item is
 /// looked up, then the volume and a different item that has the new name are
-/// checked. A volume that keeps the old name is known only once a rename shows it,
-/// unless its file system type tells.
+/// checked. A volume that keeps the old name is known only once a rename in the
+/// same direction shows it, unless its file system type tells.
 fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
     let source = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -536,10 +558,14 @@ fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
     if is_mount_point(dir, &source) {
         return RenameOutcome::Skipped(SkipReason::MountPoint);
     }
-    if let Some(reason) =
-        volume_of(source.dev(), dir).and_then(|v| volume_kind(&v, dir).skip_reason())
-    {
-        return RenameOutcome::Skipped(reason);
+    if let Some(volume) = volume_of(source.dev(), dir) {
+        if let Some(reason) = volume_kind(&volume, dir).skip_reason() {
+            return RenameOutcome::Skipped(reason);
+        }
+        let key = (volume.key, is_nfc(new_name));
+        if key.0.fstype != "apfs" && seen_kept(&key) == Some(false) {
+            return RenameOutcome::Skipped(SkipReason::NotKept);
+        }
     }
     let new_path = dir.join(new_name);
     match fs::symlink_metadata(&new_path) {
@@ -942,10 +968,43 @@ mod tests {
             fstype: "smbfs".to_string(),
             mount: PathBuf::from("/nonexistent/verified-per-direction-test"),
         };
-        assert!(!is_verified(&(key.clone(), true)));
+        assert_eq!(seen_kept(&(key.clone(), true)), None);
         mark_verified((key.clone(), true));
-        assert!(is_verified(&(key.clone(), true)));
-        assert!(!is_verified(&(key, false)));
+        assert_eq!(seen_kept(&(key.clone(), true)), Some(true));
+        assert_eq!(seen_kept(&(key, false)), None);
+    }
+
+    /// A volume seen to refuse one direction still gets renames the other way; only
+    /// volumes known up front by their type are skipped whole.
+    #[test]
+    fn not_kept_per_direction() {
+        let volume = Volume {
+            key: VolumeKey {
+                dev: u64::MAX - 101,
+                fstype: "ntfs".to_string(),
+                mount: PathBuf::from("/nonexistent/not-kept-per-direction-test"),
+            },
+            local: true,
+        };
+        learn_not_kept(&volume, (volume.key.clone(), false));
+        assert_eq!(seen_kept(&(volume.key.clone(), false)), Some(false));
+        assert_eq!(seen_kept(&(volume.key.clone(), true)), None);
+        assert_eq!(
+            volume_kind(&volume, Path::new("/nonexistent")),
+            VolumeKind::Normal
+        );
+        // Not learned for network volumes or APFS.
+        for (fstype, local) in [("smbfs", false), ("apfs", true)] {
+            let other = Volume {
+                key: VolumeKey {
+                    fstype: fstype.to_string(),
+                    ..volume.key.clone()
+                },
+                local,
+            };
+            learn_not_kept(&other, (other.key.clone(), false));
+            assert_eq!(seen_kept(&(other.key, false)), None, "{fstype}");
+        }
     }
 
     /// Volumes that are never renamed on are known from their file system type.
