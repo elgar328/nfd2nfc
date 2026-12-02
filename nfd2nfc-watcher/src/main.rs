@@ -71,7 +71,7 @@ async fn main() {
     }
     // Stops here after repeated failures (see `restarts`).
     watcher::restarts::check_at_start();
-    if let Err(e) = watcher::write_heartbeat(&watcher::heartbeat_text(&loaded.hash)) {
+    if let Err(e) = watcher::write_heartbeat(&watcher::heartbeat_text(&loaded.hash, None, false)) {
         warn!("Failed to write initial heartbeat file: {}", e);
     }
     debug!("Heartbeat file initialized: {}", HEARTBEAT_PATH.display());

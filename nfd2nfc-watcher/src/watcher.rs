@@ -29,7 +29,7 @@ use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::scan::{RulesCell, ScanRules, rules_fingerprint, with_inodes};
 use state::{
     Active, Apply, Background, Loaded, Replay, abort_replay, check_replay, handle_background,
-    log_watch_summary, retry_stream, start_full_scan, watch_roots,
+    log_watch_summary, retry_stream, start_full_scan, stream_down, watch_roots,
 };
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -122,7 +122,8 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // Heartbeat and binary watchdog run while the watch folders are opened, which may
     // wait for the user to allow access. A config change or a replaced binary noticed
     // meanwhile is handled once the loop runs.
-    let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
+    // Holds the hash of the applied config, which the heartbeat publishes.
+    let heartbeat = Arc::new(Mutex::new(loaded.hash.clone()));
     let config_changed = Arc::new(Notify::new());
     let mut heartbeat_task = Some(spawn_heartbeat_task(
         heartbeat.clone(),
@@ -190,30 +191,18 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         }),
     )
     .await;
-    let stream = match started {
+    // Without a stream the watcher still runs: nothing is watched until a retry on
+    // the revalidate tick starts one (see `stream_down`).
+    let (stream, stream_error) = match started {
         Some(Ok(stream)) => {
             debug!("File system event stream started.");
-            stream
+            log_watch_summary("started", &entries);
+            (stream, None)
         }
-        // The heartbeat is removed first, so the TUI and CLI see a stopped watcher
-        // at once instead of waiting for the file to go stale.
-        Some(Err(e)) => {
-            error!(
-                "Failed to start file system event stream: {}. Exiting normally (exit code 0).",
-                e
-            );
-            stop_heartbeat(&heartbeat);
-            restarts::clean_stop();
-            std::process::exit(crate::exit_code::STOP);
-        }
-        None => {
-            error!("Starting the file system event stream failed unexpectedly. Exiting.");
-            stop_heartbeat(&heartbeat);
-            restarts::clean_stop();
-            std::process::exit(crate::exit_code::STOP);
-        }
+        Some(Err(e)) => (None, Some(e.to_string())),
+        None => (None, Some("the task failed unexpectedly".to_string())),
     };
-    log_watch_summary("started", &entries);
+    let since = since.filter(|_| stream_error.is_none());
 
     let queue = ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config))));
     let mut active = Active {
@@ -233,6 +222,14 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         stream_failed: false,
         reload_seq: 0,
     };
+    if let Some(e) = stream_error {
+        error!(
+            "Failed to start the file system event stream: {}. Not watching; retrying every {} s.",
+            e,
+            REVALIDATE_INTERVAL.as_secs()
+        );
+        stream_down(&mut active, "the event stream could not be started");
+    }
     match (since, &saved) {
         (Some(_), Some(state)) => {
             info!("Resuming from the change history of the last run.");

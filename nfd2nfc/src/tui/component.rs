@@ -12,6 +12,8 @@ pub struct SharedState {
     pub watcher_running: bool,
     /// Running, but waiting to open a watch folder (macOS may be asking for access).
     pub watcher_waiting: bool,
+    /// Running, but without an event stream: nothing is watched (it retries).
+    pub watcher_stream_down: bool,
     pub async_op_pending: bool,
     pub pending_operation: Option<PendingWatcherOperation>,
     pub current_tab: Tab,

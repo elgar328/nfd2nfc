@@ -99,11 +99,13 @@ pub fn render(
         shared.pending_operation,
         shared.watcher_running,
         shared.watcher_waiting,
+        shared.watcher_stream_down,
         &StatusLabels {
             pending_prefix: "  ",
             pending_suffix: "  ",
             running: "  Running  ",
             waiting: "  Waiting  ",
+            stream_down: "  Not watching (retrying)  ",
             stopped: "  Stopped  ",
         },
     );
@@ -188,6 +190,7 @@ mod tests {
         let shared = SharedState {
             watcher_running: running,
             watcher_waiting: state.waiting.is_some(),
+            watcher_stream_down: state.stream_down,
             async_op_pending: false,
             pending_operation: None,
             current_tab: Tab::Home,
@@ -223,5 +226,17 @@ mod tests {
         assert!(out.contains("macOS may be asking for permission"), "{out}");
         // The rest of the page is still there.
         assert!(out.contains("github.com/elgar328/nfd2nfc"), "{out}");
+    }
+
+    #[test]
+    fn shows_a_watcher_without_event_stream() {
+        let mut state = HomeState::offline();
+        state.stream_down = true;
+        let out = draw(&mut state, true);
+        assert!(out.contains("Not watching (retrying)"), "{out}");
+        // Only while it runs.
+        let out = draw(&mut state, false);
+        assert!(out.contains("Stopped"), "{out}");
+        assert!(!out.contains("Not watching"), "{out}");
     }
 }

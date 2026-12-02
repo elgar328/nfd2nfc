@@ -164,6 +164,12 @@ pub fn watcher_waiting() -> Option<AccessWait> {
     read_heartbeat_info()?.waiting
 }
 
+/// Whether a running watcher reports that it has no working event stream (it
+/// retries; nothing is watched meanwhile). Call only while it is running.
+pub fn watcher_stream_down() -> bool {
+    read_heartbeat_info().is_some_and(|info| info.stream_down)
+}
+
 /// How a wait is shown: the folder, or "the watch folders" when not known which.
 pub fn wait_target(wait: &AccessWait) -> String {
     match wait {

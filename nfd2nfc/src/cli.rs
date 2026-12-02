@@ -42,6 +42,9 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let waiting = watcher_running
         .then(daemon_controller::watcher_waiting)
         .flatten();
+    // Running without an event stream (it retries): nothing is watched.
+    let stream_down =
+        watcher_running && waiting.is_none() && daemon_controller::watcher_stream_down();
     let version = env!("CARGO_PKG_VERSION");
     let binary = std::env::current_exe()
         .ok()
@@ -115,6 +118,7 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
                     AccessWait::WatchFolders => None,
                 },
             })),
+            "stream_down": stream_down,
             "version": version,
             "binary": binary,
             "watcher_binary": {
@@ -155,6 +159,9 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
                 "Watcher:          running, waiting to open {} (macOS may be asking for permission)",
                 daemon_controller::wait_target(wait)
             ),
+            (None, true) if stream_down => {
+                println!("Watcher:          running, not watching (event stream failed; retrying)")
+            }
             (None, true) => println!("Watcher:          running"),
             (None, false) => println!("Watcher:          stopped"),
         }

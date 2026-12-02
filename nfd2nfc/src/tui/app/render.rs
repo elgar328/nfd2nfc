@@ -56,11 +56,13 @@ fn draw_header(f: &mut Frame, app: &mut App) {
         app.async_operation.as_ref().map(|op| op.kind),
         app.watcher_running,
         app.home.waiting.is_some(),
+        app.home.stream_down,
         &StatusLabels {
             pending_prefix: " ◐ ",
             pending_suffix: " ",
             running: " ● Running ",
             waiting: " ◐ Waiting ",
+            stream_down: " ◐ Not watching (retrying) ",
             stopped: " ○ Stopped ",
         },
     ));

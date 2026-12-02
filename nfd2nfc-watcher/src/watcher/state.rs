@@ -3,7 +3,7 @@
 
 use super::access;
 use super::events::mark_dirty;
-use super::heartbeat::heartbeat_text;
+use super::heartbeat::set_stream_down;
 use crate::fsevents::{EventStream, Root, Sink};
 use crate::resume;
 use crate::scanner::{Kind, ScanQueue};
@@ -218,6 +218,7 @@ pub(super) enum Background {
 pub(super) struct Apply<'a> {
     pub(super) queue: &'a ScanQueue,
     pub(super) sink: &'a Sink,
+    /// Hash of the applied config, published by the heartbeat.
     pub(super) heartbeat: &'a Mutex<String>,
     pub(super) config_changed: &'a Notify,
 }
@@ -248,8 +249,7 @@ pub(super) fn handle_background(active: &mut Active, result: Background, ctx: &A
                         "reloaded config",
                     );
                     active.applied_hash = loaded.hash.clone();
-                    *ctx.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) =
-                        heartbeat_text(&loaded.hash);
+                    *ctx.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = loaded.hash.clone();
                 }
             }
         }
@@ -356,19 +356,40 @@ pub(super) fn abort_replay(
     mark_dirty(&active.dirty, "the change history was not used to the end");
     if restart_stream {
         let latest = active.latest_id();
-        match EventStream::start(&active.roots, sink.clone(), None, latest) {
+        let started = {
+            let _wait = access::begin(None, true);
+            EventStream::start(&active.roots, sink.clone(), None, latest)
+        };
+        match started {
             Ok(stream) => {
                 if let Some(old) = std::mem::replace(&mut active.stream, stream) {
                     old.abandon();
                 }
             }
             Err(e) => {
-                error!("Failed to restart the file system event stream: {}", e);
-                mark_dirty(&active.dirty, "the event stream could not be restarted");
+                error!(
+                    "Failed to restart the file system event stream: {}. Not watching; retrying.",
+                    e
+                );
+                // The old stream would go on replaying the history given up on.
+                stream_down(active, "the event stream could not be restarted");
             }
         }
     }
     start_full_scan(active, queue);
+}
+
+/// No working event stream: nothing is watched until `retry_stream` starts one, which
+/// rescans every root it then watches. The heartbeat says so, and the run cannot be
+/// resumed from (changes meanwhile are not reported).
+pub(super) fn stream_down(active: &mut Active, reason: &str) {
+    if let Some(old) = active.stream.take() {
+        old.abandon();
+    }
+    active.roots.clear();
+    active.stream_failed = true;
+    mark_dirty(&active.dirty, reason);
+    set_stream_down(true);
 }
 
 /// Point the event stream at `roots`. Returns `None` if the new stream could not be
@@ -402,6 +423,7 @@ fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<
                 drop(old);
             }
             active.roots = roots;
+            set_stream_down(false);
             if std::mem::take(&mut active.stream_failed) {
                 info!("The file system event stream follows the watch paths again.");
             }
@@ -426,6 +448,10 @@ fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<
 pub(super) fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
     let roots = watch_roots(&active.entries);
     if roots == active.roots {
+        // No paths to watch any more: then nothing is missing either.
+        if roots.is_empty() && std::mem::take(&mut active.stream_failed) {
+            set_stream_down(false);
+        }
         return;
     }
     let before = active.roots.clone();
@@ -712,6 +738,44 @@ mod tests {
         // Nothing left to retry.
         let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
         retry_stream(&mut active, &queue, &sink);
+        assert!(queue.pending_jobs().is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_went_down_is_started_again_and_its_roots_rescanned() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let sink = test_sink();
+        let config = config_of(&[(dir.as_path(), PathAction::Watch)], &[]);
+        let mut active = empty_active(0);
+        jobs_after_apply(&mut active, config.clone(), &sink);
+        assert!(active.stream.is_some());
+
+        stream_down(&mut active, "test");
+        assert!(active.stream.is_none());
+        assert!(active.roots.is_empty());
+        assert!(active.stream_failed);
+        assert!(active.dirty.load(Ordering::Acquire));
+
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
+        retry_stream(&mut active, &queue, &sink);
+        assert!(active.stream.is_some());
+        assert!(!active.stream_failed);
+        assert_eq!(active.roots, watch_roots(&active.entries));
+        assert_eq!(
+            queue.pending_jobs(),
+            vec![format!("{:?}", ScanJob::Tree(dir.clone()))]
+        );
+    }
+
+    #[test]
+    fn a_stream_down_with_nothing_to_watch_is_not_down() {
+        let sink = test_sink();
+        let mut active = empty_active(0);
+        stream_down(&mut active, "test");
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&Config::default()))));
+        retry_stream(&mut active, &queue, &sink);
+        assert!(!active.stream_failed);
         assert!(queue.pending_jobs().is_empty());
     }
 

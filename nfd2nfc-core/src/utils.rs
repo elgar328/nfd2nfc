@@ -89,6 +89,7 @@ pub enum AccessWait {
 }
 
 const WAITING_TO_OPEN: &str = "waiting-to-open";
+const STREAM_DOWN: &str = "stream-down";
 
 impl AccessWait {
     /// The heartbeat line for this wait, ending in a newline.
@@ -117,18 +118,21 @@ pub struct HeartbeatInfo {
     pub config_hash: String,
     /// A watch folder it has been waiting to open for a while.
     pub waiting: Option<AccessWait>,
+    /// It has no working event stream and retries: nothing is being watched. Not
+    /// published while `waiting` is (one state line at a time).
+    pub stream_down: bool,
 }
 
 impl HeartbeatInfo {
-    /// Two lines, then the wait line if any (readers before it read two lines only).
+    /// Two lines, then the state line if any: the wait, else `stream-down` (readers
+    /// before it read two lines only).
     pub fn to_text(&self) -> String {
-        let waiting = self.waiting.as_ref().map(AccessWait::to_line);
-        format!(
-            "{}\n{}\n{}",
-            self.version,
-            self.config_hash,
-            waiting.unwrap_or_default()
-        )
+        let state = match &self.waiting {
+            Some(wait) => wait.to_line(),
+            None if self.stream_down => format!("{STREAM_DOWN}\n"),
+            None => String::new(),
+        };
+        format!("{}\n{}\n{}", self.version, self.config_hash, state)
     }
 
     /// Parse heartbeat text. Watchers before 3.0 wrote an empty file: `None`.
@@ -141,6 +145,7 @@ impl HeartbeatInfo {
             config_hash: config_hash.to_string(),
             // The rest of the text: a path may hold any character but the final newline.
             waiting: AccessWait::parse(rest),
+            stream_down: rest.strip_suffix('\n').unwrap_or(rest) == STREAM_DOWN,
         })
     }
 }
@@ -238,6 +243,7 @@ mod tests {
             version: "3.0.0".into(),
             config_hash: config_hash("config_version = 3\n"),
             waiting: None,
+            stream_down: false,
         };
         assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
         // Written by a watcher before the wait line existed, also without the last newline.
@@ -256,6 +262,18 @@ mod tests {
             info.waiting = Some(waiting);
             assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
         }
+        // Stream down, published only while nothing is being waited for.
+        info.waiting = None;
+        info.stream_down = true;
+        assert_eq!(
+            info.to_text(),
+            format!("3.0.0\n{}\nstream-down\n", info.config_hash)
+        );
+        assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
+        info.waiting = Some(AccessWait::WatchFolders);
+        let parsed = HeartbeatInfo::parse(&info.to_text()).unwrap();
+        assert_eq!(parsed.waiting, Some(AccessWait::WatchFolders));
+        assert!(!parsed.stream_down);
         assert_eq!(HeartbeatInfo::parse(""), None);
         assert_eq!(HeartbeatInfo::parse("3.0.0\n"), None);
         assert_ne!(config_hash("a"), config_hash("b"));

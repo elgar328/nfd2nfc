@@ -77,11 +77,9 @@ fn shown(waits: &[Entry], now: Instant) -> Option<AccessWait> {
         })
 }
 
-/// The heartbeat line for the wait to publish, or "" when there is none.
-pub(super) fn heartbeat_suffix() -> String {
+/// The wait to publish in the heartbeat, if any.
+pub(super) fn current_wait() -> Option<AccessWait> {
     shown(&waits(), Instant::now())
-        .map(|w| w.to_line())
-        .unwrap_or_default()
 }
 
 /// Folders a failure to open was reported for (once each per run).

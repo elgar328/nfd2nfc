@@ -8,6 +8,8 @@ pub struct HomeState {
     pub available_update: Option<String>,
     /// The watch folder a running watcher is waiting to open, as shown.
     pub waiting: Option<String>,
+    /// A running watcher has no event stream (it retries).
+    pub stream_down: bool,
     version_rx: Option<Receiver<Option<String>>>,
 }
 
@@ -20,6 +22,7 @@ impl HomeState {
         Self {
             available_update: None,
             waiting: None,
+            stream_down: false,
             version_rx: Some(rx),
         }
     }
@@ -30,6 +33,7 @@ impl HomeState {
         Self {
             available_update: None,
             waiting: None,
+            stream_down: false,
             version_rx: None,
         }
     }

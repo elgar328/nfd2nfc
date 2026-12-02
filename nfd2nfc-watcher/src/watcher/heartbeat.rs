@@ -4,7 +4,7 @@
 use super::access;
 use log::{info, warn};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH};
-use nfd2nfc_core::utils::HeartbeatInfo;
+use nfd2nfc_core::utils::{AccessWait, HeartbeatInfo};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +34,9 @@ pub(crate) fn config_stamp() -> ConfigStamp {
 /// never mistakes the stopping process for the new one.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
+/// The watcher has no working event stream (published in the heartbeat).
+static STREAM_DOWN: AtomicBool = AtomicBool::new(false);
+
 /// Debounce ticks of the event loop so far. The heartbeat stops while it does not
 /// move, so a stuck event loop shows as a stopped watcher (and starting it again
 /// replaces the process).
@@ -42,10 +45,11 @@ static LOOP_TICKS: AtomicU64 = AtomicU64::new(0);
 /// How long the event loop may go without a tick before the heartbeat stops.
 const LOOP_STALL: Duration = Duration::from_secs(10);
 
-/// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval while
-/// the event loop runs, and notify `config_changed` when the config file looks
-/// different from `stamp` (taken before the applied config was read, so no change
-/// in between is missed). Ends only once the watcher stops.
+/// Spawn the heartbeat task: rewrite the heartbeat file (with the applied config hash
+/// held in `heartbeat`) at a regular interval while the event loop runs, and notify
+/// `config_changed` when the config file looks different from `stamp` (taken before
+/// the applied config was read, so no change in between is missed). Ends only once
+/// the watcher stops.
 pub(super) fn spawn_heartbeat_task(
     heartbeat: Arc<Mutex<String>>,
     config_changed: Arc<Notify>,
@@ -76,14 +80,15 @@ pub(super) fn spawn_heartbeat_task(
                 );
             }
             if !stalled {
-                let suffix = access::heartbeat_suffix();
+                let waiting = access::current_wait();
                 // Checked and written under the lock that stopping takes to remove the
                 // file, so a write never lands after the removal.
-                let text = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
+                let hash = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
                 if STOPPING.load(Ordering::Acquire) {
                     return;
                 }
-                if let Err(e) = write_heartbeat(&format!("{text}{suffix}"))
+                let text = heartbeat_text(&hash, waiting, STREAM_DOWN.load(Ordering::Acquire));
+                if let Err(e) = write_heartbeat(&text)
                     && e.kind() == std::io::ErrorKind::NotFound
                     && let Some(dir) = &heartbeat_dir
                 {
@@ -99,13 +104,20 @@ pub(super) fn spawn_heartbeat_task(
     })
 }
 
-pub(crate) fn heartbeat_text(hash: &str) -> String {
+/// The heartbeat file text for the applied config `hash`.
+pub(crate) fn heartbeat_text(hash: &str, waiting: Option<AccessWait>, stream_down: bool) -> String {
     HeartbeatInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         config_hash: hash.to_string(),
-        waiting: None,
+        waiting,
+        stream_down,
     }
     .to_text()
+}
+
+/// Publish whether the watcher has no working event stream (see `state::stream_down`).
+pub(super) fn set_stream_down(down: bool) {
+    STREAM_DOWN.store(down, Ordering::Release);
 }
 
 /// Count a tick of the event loop (see `LOOP_TICKS`).

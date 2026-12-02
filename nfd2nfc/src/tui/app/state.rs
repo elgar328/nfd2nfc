@@ -91,7 +91,7 @@ impl App {
         }
 
         let mut home = HomeState::new();
-        home.waiting = waiting_text(watcher_running);
+        read_watcher_state(&mut home, watcher_running);
         Self {
             running: true,
             force_redraw: false,
@@ -113,6 +113,7 @@ impl App {
         SharedState {
             watcher_running: self.watcher_running,
             watcher_waiting: self.home.waiting.is_some(),
+            watcher_stream_down: self.home.stream_down,
             async_op_pending: self.async_operation.is_some(),
             pending_operation: self.async_operation.as_ref().map(|op| op.kind),
             current_tab: self.current_tab,
@@ -137,7 +138,7 @@ impl App {
                 match result {
                     Ok(()) => {
                         self.watcher_running = kind.success_state();
-                        self.home.waiting = waiting_text(self.watcher_running);
+                        read_watcher_state(&mut self.home, self.watcher_running);
                         self.show_toast(format!("Watcher {}", kind.past_tense()), false);
                         if self.quit_after_op {
                             self.running = false;
@@ -160,7 +161,7 @@ impl App {
         // HEARTBEAT_CHECK_INTERVAL
         if self.async_operation.is_none() && self.heartbeat_timer.ready() {
             self.watcher_running = daemon_controller::check_watcher_status();
-            self.home.waiting = waiting_text(self.watcher_running);
+            read_watcher_state(&mut self.home, self.watcher_running);
         }
 
         // Tick all tab components
@@ -230,10 +231,15 @@ impl App {
     }
 }
 
-/// The watch folder a running watcher is waiting to open, as shown on the Home tab.
-fn waiting_text(running: bool) -> Option<String> {
-    if !running {
-        return None;
-    }
-    daemon_controller::watcher_waiting().map(|w| daemon_controller::wait_target(&w))
+/// What a running watcher reports besides running: the watch folder it is waiting to
+/// open (as shown on the Home tab), or that it has no event stream.
+fn read_watcher_state(home: &mut HomeState, running: bool) {
+    let info = running
+        .then(daemon_controller::read_heartbeat_info)
+        .flatten();
+    home.waiting = info
+        .as_ref()
+        .and_then(|i| i.waiting.as_ref())
+        .map(daemon_controller::wait_target);
+    home.stream_down = info.is_some_and(|i| i.stream_down);
 }
