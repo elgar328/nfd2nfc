@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
@@ -37,244 +38,286 @@ pub fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
 // === Status ===
 
 fn cmd_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let watcher_running = daemon_controller::check_watcher_status();
-    // A watch folder it is waiting to open (macOS may be asking for access).
-    let waiting = watcher_running
-        .then(daemon_controller::watcher_waiting)
-        .flatten();
-    // Running without an event stream (it retries): nothing is watched.
-    let stream_down =
-        watcher_running && waiting.is_none() && daemon_controller::watcher_stream_down();
-    let version = env!("CARGO_PKG_VERSION");
-    let binary = std::env::current_exe()
-        .ok()
-        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
-        .map(|p| abbreviate_home_path(&p))
-        .unwrap_or_else(|| "unknown".to_string());
+    let report = StatusReport::gather();
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        report.write_text(&mut std::io::stdout(), &mut std::io::stderr())?;
+    }
+    Ok(())
+}
 
-    // Watcher binary from plist
-    let (watcher_binary_display, watcher_binary_raw, watcher_binary_exists) =
-        get_watcher_binary_from_plist();
+/// Path statuses as `(JSON key, text)`, in the order `status` lists them. The keys
+/// are the names `path_status_to_str` gives.
+const PATH_KINDS: [(&str, &str); 6] = [
+    ("active", "active"),
+    ("redundant", "redundant"),
+    ("duplicate", "duplicate"),
+    ("not_found", "not found"),
+    ("not_a_directory", "not a directory"),
+    ("permission_denied", "permission denied"),
+];
 
-    // Config & Plist existence
-    let config_path = abbreviate_home_path(&CONFIG_PATH);
-    let config_exists = CONFIG_PATH.exists();
-    let plist_path = abbreviate_home_path(&PLIST_PATH);
-    let plist_exists = PLIST_PATH.exists();
+/// How many watch paths and protect patterns the config has, by status.
+struct ConfigSummary {
+    /// Counts in the order of `PATH_KINDS`.
+    paths: [u32; PATH_KINDS.len()],
+    total: u32,
+    protect_total: u32,
+    protect_not_found: u32,
+    protect_invalid: u32,
+}
 
-    // Registered paths
-    let (config, _) = config::load_config();
-    let mut active = 0u32;
-    let mut redundant = 0u32;
-    let mut duplicate = 0u32;
-    let mut not_found = 0u32;
-    let mut not_a_directory = 0u32;
-    let mut permission_denied = 0u32;
-    for entry in &config.paths {
-        match entry.status {
-            PathStatus::Active => active += 1,
-            PathStatus::Redundant(_) => redundant += 1,
-            PathStatus::Duplicate(_) => duplicate += 1,
-            PathStatus::NotFound => not_found += 1,
-            PathStatus::NotADirectory => not_a_directory += 1,
-            PathStatus::PermissionDenied => permission_denied += 1,
+impl ConfigSummary {
+    fn of(config: &Config) -> ConfigSummary {
+        let mut paths = [0u32; PATH_KINDS.len()];
+        for entry in &config.paths {
+            let kind = path_status_to_str(&entry.status);
+            if let Some(i) = PATH_KINDS.iter().position(|(key, _)| *key == kind) {
+                paths[i] += 1;
+            }
+        }
+        let count_patterns =
+            |f: fn(&PatternStatus) -> bool| config.protect.iter().filter(|p| f(&p.status)).count();
+        ConfigSummary {
+            paths,
+            total: config.paths.len() as u32,
+            protect_total: config.protect.len() as u32,
+            protect_not_found: count_patterns(|s| *s == PatternStatus::NotFound) as u32,
+            protect_invalid: count_patterns(|s| matches!(s, PatternStatus::Invalid(_))) as u32,
         }
     }
-    let total = config.paths.len() as u32;
 
-    // Protect patterns
-    let protect_total = config.protect.len() as u32;
-    let protect_not_found = config
-        .protect
-        .iter()
-        .filter(|p| p.status == PatternStatus::NotFound)
-        .count() as u32;
-    let protect_invalid = config
-        .protect
-        .iter()
-        .filter(|p| matches!(p.status, PatternStatus::Invalid(_)))
-        .count() as u32;
+    fn paths_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert("total".to_string(), json!(self.total));
+        for ((key, _), n) in PATH_KINDS.iter().zip(self.paths) {
+            map.insert(key.to_string(), json!(n));
+        }
+        serde_json::Value::Object(map)
+    }
 
-    // FDA check (use raw path for spawning)
-    let fda = check_fda_via_watcher(&watcher_binary_raw);
+    fn protect_json(&self) -> serde_json::Value {
+        json!({
+            "total": self.protect_total,
+            "not_found": self.protect_not_found,
+            "invalid": self.protect_invalid,
+        })
+    }
 
-    let config_applied = config_applied_status(watcher_running);
+    fn paths_text(&self) -> String {
+        if self.total == 0 {
+            return "0 total".to_string();
+        }
+        let parts: Vec<String> = PATH_KINDS
+            .iter()
+            .zip(self.paths)
+            .filter(|(_, n)| *n > 0)
+            .map(|((_, text), n)| format!("{n} {text}"))
+            .collect();
+        format!("{} total ({})", self.total, parts.join(", "))
+    }
 
-    // Update check (with timeout)
-    let update_status = check_update_status_with_timeout();
+    fn protect_text(&self) -> String {
+        let mut parts = Vec::new();
+        if self.protect_not_found > 0 {
+            parts.push(format!("{} not found", self.protect_not_found));
+        }
+        if self.protect_invalid > 0 {
+            parts.push(format!("{} invalid", self.protect_invalid));
+        }
+        if parts.is_empty() {
+            self.protect_total.to_string()
+        } else {
+            format!("{} ({})", self.protect_total, parts.join(", "))
+        }
+    }
+}
 
-    if json {
-        let (update_status_str, latest_version) = match &update_status {
+/// Everything `nfd2nfc status` reports.
+struct StatusReport {
+    watcher_running: bool,
+    /// A watch folder it is waiting to open (macOS may be asking for access).
+    waiting: Option<AccessWait>,
+    /// Running without an event stream (it retries): nothing is watched.
+    stream_down: bool,
+    binary: String,
+    /// The watcher the plist runs (canonical, abbreviated), if the plist names one.
+    watcher_binary: Option<String>,
+    watcher_binary_exists: bool,
+    /// This binary's folder, when the plist runs a watcher other than its sibling.
+    mismatch_exe_dir: Option<String>,
+    config_path: String,
+    config_exists: bool,
+    config_applied: &'static str,
+    plist_path: String,
+    plist_exists: bool,
+    summary: ConfigSummary,
+    fda: &'static str,
+    update: UpdateStatus,
+}
+
+impl StatusReport {
+    fn gather() -> StatusReport {
+        let watcher_running = daemon_controller::check_watcher_status();
+        let waiting = watcher_running
+            .then(daemon_controller::watcher_waiting)
+            .flatten();
+        let stream_down =
+            watcher_running && waiting.is_none() && daemon_controller::watcher_stream_down();
+        let binary = std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
+            .map(|p| abbreviate_home_path(&p))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let (watcher_binary, watcher_binary_raw, watcher_binary_exists) =
+            get_watcher_binary_from_plist();
+        let mismatch_exe_dir = if watcher_binary_exists {
+            plist_mismatch(watcher_binary_raw.as_deref())
+        } else {
+            None
+        };
+
+        let (config, _) = config::load_config();
+
+        StatusReport {
+            watcher_running,
+            waiting,
+            stream_down,
+            binary,
+            watcher_binary,
+            watcher_binary_exists,
+            mismatch_exe_dir,
+            config_path: abbreviate_home_path(&CONFIG_PATH),
+            config_exists: CONFIG_PATH.exists(),
+            config_applied: config_applied_status(watcher_running),
+            plist_path: abbreviate_home_path(&PLIST_PATH),
+            plist_exists: PLIST_PATH.exists(),
+            summary: ConfigSummary::of(&config),
+            // FDA check (use raw path for spawning)
+            fda: check_fda_via_watcher(&watcher_binary_raw),
+            update: check_update_status_with_timeout(),
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let (update_status, latest_version) = match &self.update {
             UpdateStatus::Available(ver) => ("available", Some(ver.as_str())),
             UpdateStatus::UpToDate(ver) => ("up_to_date", Some(ver.as_str())),
             UpdateStatus::Unknown => ("unknown", None),
         };
-
-        let output = json!({
-            "watcher": if watcher_running { "running" } else { "stopped" },
-            "waiting_to_open": waiting.as_ref().map(|w| json!({
+        json!({
+            "watcher": if self.watcher_running { "running" } else { "stopped" },
+            "waiting_to_open": self.waiting.as_ref().map(|w| json!({
                 "path": match w {
                     AccessWait::Folder(path) => Some(abbreviate_home_path(path)),
                     AccessWait::WatchFolders => None,
                 },
             })),
-            "stream_down": stream_down,
-            "version": version,
-            "binary": binary,
+            "stream_down": self.stream_down,
+            "version": env!("CARGO_PKG_VERSION"),
+            "binary": self.binary,
             "watcher_binary": {
-                "path": watcher_binary_display,
-                "exists": watcher_binary_exists,
+                "path": self.watcher_binary,
+                "exists": self.watcher_binary_exists,
             },
             "config": {
-                "path": config_path,
-                "exists": config_exists,
-                "applied": config_applied,
+                "path": self.config_path,
+                "exists": self.config_exists,
+                "applied": self.config_applied,
             },
             "plist": {
-                "path": plist_path,
-                "exists": plist_exists,
+                "path": self.plist_path,
+                "exists": self.plist_exists,
             },
-            "registered_paths": {
-                "total": total,
-                "active": active,
-                "redundant": redundant,
-                "duplicate": duplicate,
-                "not_found": not_found,
-                "not_a_directory": not_a_directory,
-                "permission_denied": permission_denied,
-            },
-            "protect_patterns": {
-                "total": protect_total,
-                "not_found": protect_not_found,
-                "invalid": protect_invalid,
-            },
-            "full_disk_access": fda,
-            "update_status": update_status_str,
+            "registered_paths": self.summary.paths_json(),
+            "protect_patterns": self.summary.protect_json(),
+            "full_disk_access": self.fda,
+            "update_status": update_status,
             "latest_version": latest_version,
-        });
-        println!("{}", output);
-    } else {
-        match (&waiting, watcher_running) {
-            (Some(wait), _) => println!(
-                "Watcher:          running, waiting to open {} (macOS may be asking for permission)",
-                daemon_controller::wait_target(wait)
-            ),
-            (None, true) if stream_down => {
-                println!("Watcher:          running, not watching (event stream failed; retrying)")
-            }
-            (None, true) => println!("Watcher:          running"),
-            (None, false) => println!("Watcher:          stopped"),
-        }
-        println!("Version:          {}", version);
-        println!("Binary:           {}", binary);
-
-        // Watcher binary
-        match &watcher_binary_display {
-            Some(p) if watcher_binary_exists => {
-                println!("Watcher binary:   {}", p);
-                // Check mismatch with sibling (both canonicalized)
-                if let Ok(sibling) = daemon_controller::watcher_binary_path() {
-                    let sibling_canonical =
-                        fs::canonicalize(&sibling).unwrap_or_else(|_| sibling.clone());
-                    let plist_canonical = watcher_binary_raw
-                        .as_ref()
-                        .and_then(|r| fs::canonicalize(r).ok());
-                    if let Some(plist_c) = plist_canonical
-                        && sibling_canonical != plist_c
-                    {
-                        let exe_dir = std::env::current_exe()
-                            .ok()
-                            .and_then(|e| e.parent().map(|p| p.display().to_string()))
-                            .unwrap_or_default();
-                        eprintln!(
-                            "  ⚠ Mismatch: current nfd2nfc is at {}, but plist points elsewhere.",
-                            exe_dir
-                        );
-                        eprintln!("              Run 'nfd2nfc watcher restart' to update plist.");
-                    }
-                }
-            }
-            Some(_) => println!("Watcher binary:   not found"),
-            None => {
-                if plist_exists {
-                    println!("Watcher binary:   unknown (failed to parse plist)");
-                } else {
-                    println!("Watcher binary:   not registered");
-                }
-            }
-        }
-
-        // Config
-        if config_exists {
-            println!("Config:           {}", config_path);
-        } else {
-            println!("Config:           not created");
-        }
-        println!("Config applied:   {}", config_applied);
-
-        // Plist
-        if plist_exists {
-            println!("Plist:            {}", plist_path);
-        } else {
-            println!("Plist:            not created");
-        }
-
-        // Registered paths
-        if total == 0 {
-            println!("Registered paths: 0 total");
-        } else {
-            let mut parts = Vec::new();
-            if active > 0 {
-                parts.push(format!("{} active", active));
-            }
-            if redundant > 0 {
-                parts.push(format!("{} redundant", redundant));
-            }
-            if duplicate > 0 {
-                parts.push(format!("{} duplicate", duplicate));
-            }
-            if not_found > 0 {
-                parts.push(format!("{} not found", not_found));
-            }
-            if not_a_directory > 0 {
-                parts.push(format!("{} not a directory", not_a_directory));
-            }
-            if permission_denied > 0 {
-                parts.push(format!("{} permission denied", permission_denied));
-            }
-            println!("Registered paths: {} total ({})", total, parts.join(", "));
-        }
-
-        // Protect patterns
-        let mut protect_parts = Vec::new();
-        if protect_not_found > 0 {
-            protect_parts.push(format!("{} not found", protect_not_found));
-        }
-        if protect_invalid > 0 {
-            protect_parts.push(format!("{} invalid", protect_invalid));
-        }
-        if protect_parts.is_empty() {
-            println!("Protect patterns: {}", protect_total);
-        } else {
-            println!(
-                "Protect patterns: {} ({})",
-                protect_total,
-                protect_parts.join(", ")
-            );
-        }
-
-        // FDA
-        println!("Full Disk Access: {}", fda);
-
-        // Update
-        match &update_status {
-            UpdateStatus::Available(ver) => println!("Update:           v{} available", ver),
-            UpdateStatus::UpToDate(_) => println!("Update:           up to date"),
-            UpdateStatus::Unknown => println!("Update:           unknown"),
-        }
+        })
     }
 
-    Ok(())
+    /// The text report on `out`; the plist mismatch warning goes to `err`.
+    fn write_text(&self, out: &mut impl Write, err: &mut impl Write) -> std::io::Result<()> {
+        let watcher = match (&self.waiting, self.watcher_running) {
+            (Some(wait), _) => format!(
+                "running, waiting to open {} (macOS may be asking for permission)",
+                daemon_controller::wait_target(wait)
+            ),
+            (None, true) if self.stream_down => {
+                "running, not watching (event stream failed; retrying)".to_string()
+            }
+            (None, true) => "running".to_string(),
+            (None, false) => "stopped".to_string(),
+        };
+        writeln!(out, "Watcher:          {watcher}")?;
+        writeln!(out, "Version:          {}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "Binary:           {}", self.binary)?;
+
+        match &self.watcher_binary {
+            Some(p) if self.watcher_binary_exists => {
+                writeln!(out, "Watcher binary:   {p}")?;
+                // Flush first so the warning follows this line on a shared terminal.
+                out.flush()?;
+                if let Some(exe_dir) = &self.mismatch_exe_dir {
+                    writeln!(
+                        err,
+                        "  ⚠ Mismatch: current nfd2nfc is at {exe_dir}, but plist points elsewhere."
+                    )?;
+                    writeln!(
+                        err,
+                        "              Run 'nfd2nfc watcher restart' to update plist."
+                    )?;
+                }
+            }
+            Some(_) => writeln!(out, "Watcher binary:   not found")?,
+            None if self.plist_exists => {
+                writeln!(out, "Watcher binary:   unknown (failed to parse plist)")?
+            }
+            None => writeln!(out, "Watcher binary:   not registered")?,
+        }
+
+        if self.config_exists {
+            writeln!(out, "Config:           {}", self.config_path)?;
+        } else {
+            writeln!(out, "Config:           not created")?;
+        }
+        writeln!(out, "Config applied:   {}", self.config_applied)?;
+
+        if self.plist_exists {
+            writeln!(out, "Plist:            {}", self.plist_path)?;
+        } else {
+            writeln!(out, "Plist:            not created")?;
+        }
+
+        writeln!(out, "Registered paths: {}", self.summary.paths_text())?;
+        writeln!(out, "Protect patterns: {}", self.summary.protect_text())?;
+        writeln!(out, "Full Disk Access: {}", self.fda)?;
+        match &self.update {
+            UpdateStatus::Available(ver) => writeln!(out, "Update:           v{ver} available"),
+            UpdateStatus::UpToDate(_) => writeln!(out, "Update:           up to date"),
+            UpdateStatus::Unknown => writeln!(out, "Update:           unknown"),
+        }
+    }
+}
+
+/// This binary's folder, when the plist runs a watcher (`plist_raw`) that is not the
+/// sibling this binary would write into it (both compared canonicalized).
+fn plist_mismatch(plist_raw: Option<&str>) -> Option<String> {
+    let sibling = daemon_controller::watcher_binary_path().ok()?;
+    let sibling = fs::canonicalize(&sibling).unwrap_or(sibling);
+    let plist = fs::canonicalize(plist_raw?).ok()?;
+    if sibling == plist {
+        return None;
+    }
+    Some(
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.display().to_string()))
+            .unwrap_or_default(),
+    )
 }
 
 /// Whether the running watcher has applied the config file as it is now:
@@ -1503,6 +1546,185 @@ fn cmd_log_stream(json: bool) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report() -> StatusReport {
+        StatusReport {
+            watcher_running: true,
+            waiting: None,
+            stream_down: false,
+            binary: "/opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc".to_string(),
+            watcher_binary: Some("/opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc-watcher".into()),
+            watcher_binary_exists: true,
+            mismatch_exe_dir: None,
+            config_path: "~/.config/nfd2nfc/config.toml".to_string(),
+            config_exists: true,
+            config_applied: "yes",
+            plist_path: "~/Library/LaunchAgents/x.plist".to_string(),
+            plist_exists: true,
+            summary: ConfigSummary {
+                paths: [4, 1, 0, 1, 0, 2],
+                total: 8,
+                protect_total: 16,
+                protect_not_found: 0,
+                protect_invalid: 0,
+            },
+            fda: "granted",
+            update: UpdateStatus::UpToDate("3.0.0".to_string()),
+        }
+    }
+
+    fn text(report: &StatusReport) -> (String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        report.write_text(&mut out, &mut err).unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn status_text() {
+        let (out, err) = text(&report());
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            out,
+            format!(
+                "Watcher:          running
+Version:          {version}
+Binary:           /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc
+Watcher binary:   /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc-watcher
+Config:           ~/.config/nfd2nfc/config.toml
+Config applied:   yes
+Plist:            ~/Library/LaunchAgents/x.plist
+Registered paths: 8 total (4 active, 1 redundant, 1 not found, 2 permission denied)
+Protect patterns: 16
+Full Disk Access: granted
+Update:           up to date
+"
+            )
+        );
+        assert_eq!(err, "");
+    }
+
+    #[test]
+    fn status_text_variants() {
+        let mut r = report();
+        r.stream_down = true;
+        r.mismatch_exe_dir = Some("/usr/local/bin".to_string());
+        r.config_exists = false;
+        r.summary = ConfigSummary {
+            paths: [0; 6],
+            total: 0,
+            protect_total: 3,
+            protect_not_found: 1,
+            protect_invalid: 2,
+        };
+        r.update = UpdateStatus::Available("3.1.0".to_string());
+        let (out, err) = text(&r);
+        assert!(out.starts_with(
+            "Watcher:          running, not watching (event stream failed; retrying)\n"
+        ));
+        assert!(out.contains("\nConfig:           not created\n"), "{out}");
+        assert!(out.contains("\nRegistered paths: 0 total\n"), "{out}");
+        assert!(
+            out.contains("\nProtect patterns: 3 (1 not found, 2 invalid)\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("\nUpdate:           v3.1.0 available\n"),
+            "{out}"
+        );
+        assert_eq!(
+            err,
+            "  ⚠ Mismatch: current nfd2nfc is at /usr/local/bin, but plist points elsewhere.\n              Run 'nfd2nfc watcher restart' to update plist.\n"
+        );
+
+        // Waiting wins over a stream that is down; a missing watcher shows no warning.
+        r.waiting = Some(AccessWait::WatchFolders);
+        r.watcher_binary_exists = false;
+        r.update = UpdateStatus::Unknown;
+        let (out, err) = text(&r);
+        assert!(out.starts_with("Watcher:          running, waiting to open the watch folders (macOS may be asking for permission)\n"), "{out}");
+        assert!(out.contains("\nWatcher binary:   not found\n"), "{out}");
+        assert!(out.ends_with("\nUpdate:           unknown\n"), "{out}");
+        assert_eq!(err, "");
+
+        r.watcher_running = false;
+        r.waiting = None;
+        r.watcher_binary = None;
+        let (out, _) = text(&r);
+        assert!(out.starts_with("Watcher:          stopped\n"), "{out}");
+        assert!(out.contains("\nWatcher binary:   unknown (failed to parse plist)\n"));
+        r.plist_exists = false;
+        let (out, _) = text(&r);
+        assert!(out.contains("\nWatcher binary:   not registered\n"));
+        assert!(out.contains("\nPlist:            not created\n"));
+    }
+
+    #[test]
+    fn status_json() {
+        let v = report().to_json();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "watcher",
+                "waiting_to_open",
+                "stream_down",
+                "version",
+                "binary",
+                "watcher_binary",
+                "config",
+                "plist",
+                "registered_paths",
+                "protect_patterns",
+                "full_disk_access",
+                "update_status",
+                "latest_version"
+            ]
+        );
+        assert_eq!(
+            v["registered_paths"].to_string(),
+            r#"{"total":8,"active":4,"redundant":1,"duplicate":0,"not_found":1,"not_a_directory":0,"permission_denied":2}"#
+        );
+        assert_eq!(
+            v["protect_patterns"],
+            json!({"total": 16, "not_found": 0, "invalid": 0})
+        );
+        assert_eq!(v["watcher"], "running");
+        assert!(v["waiting_to_open"].is_null());
+        assert_eq!(v["update_status"], "up_to_date");
+        assert_eq!(v["latest_version"], "3.0.0");
+        assert_eq!(
+            v["config"],
+            json!({"path": "~/.config/nfd2nfc/config.toml", "exists": true, "applied": "yes"})
+        );
+    }
+
+    #[test]
+    fn config_summary_counts_by_status() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("config.toml");
+        let watch = dir.path().join("w");
+        fs::create_dir(&watch).unwrap();
+        fs::write(
+            &file,
+            format!(
+                "config_version = 3\nprotect_patterns = [\"*.app\", \"{0}/nope\"]\n\n\
+                 [[paths]]\npath = \"{0}\"\naction = \"watch\"\n\n\
+                 [[paths]]\npath = \"{0}/missing\"\naction = \"watch\"\n",
+                watch.display()
+            ),
+        )
+        .unwrap();
+        let (config, err) = config::load_config_from(&file);
+        assert!(err.is_none());
+        let summary = ConfigSummary::of(&config);
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.paths, [1, 0, 0, 1, 0, 0]);
+        assert_eq!(summary.paths_text(), "2 total (1 active, 1 not found)");
+        assert_eq!(summary.protect_text(), "2 (1 not found)");
+    }
 
     #[test]
     fn fda_status_from_launchctl_list() {
