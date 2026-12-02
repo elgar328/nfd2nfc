@@ -3,12 +3,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Color;
-use ratatui::widgets::ListState;
+use ratatui::style::{Color, Style};
+use ratatui::widgets::{ListState, Paragraph, Wrap};
 
 use nfd2nfc_core::constants::HOME_DIR;
-use nfd2nfc_core::normalizer::get_actual_file_name;
 use nfd2nfc_core::{is_nfc, is_nfd};
 use unicode_normalization::UnicodeNormalization;
 
@@ -102,6 +102,8 @@ pub struct DirBrowser {
     pub entries: Vec<BrowserEntry>,
     pub list_state: ListState,
     pub show_hidden: bool,
+    /// Why the folder could not be read at the last refresh.
+    pub read_error: Option<String>,
     /// List folders only (the Add Path browser).
     dirs_only: bool,
     /// Where the list items were drawn in the last render, for mouse hit tests.
@@ -140,6 +142,7 @@ impl DirBrowser {
             entries: Vec::new(),
             list_state: ListState::default(),
             show_hidden: false,
+            read_error: None,
             dirs_only,
             list_rows: Rect::default(),
             clicked: None,
@@ -197,52 +200,47 @@ impl DirBrowser {
         // Taken before reading, so that a change during the read is seen next time.
         self.read_stamp = dir_stamp(&self.current_dir);
         self.read_at = Instant::now();
-        let read_result = fs::read_dir(&self.current_dir);
-        if let Ok(entries) = read_result {
-            let show_hidden = self.show_hidden;
-            let dirs_only = self.dirs_only;
-            let mut items: Vec<BrowserEntry> = entries
-                .filter_map(|entry| entry.ok())
-                .filter_map(|entry| {
-                    // Hidden items first, by the listed name: a leading dot is the
-                    // same in every normalization form.
-                    if !show_hidden && entry.file_name().as_bytes().first() == Some(&b'.') {
-                        return None;
-                    }
-                    let path = entry.path();
-                    // The type from the listing; only a symlink needs a stat (a link
-                    // to a folder is shown as a folder).
-                    let is_dir = match entry.file_type() {
-                        Ok(t) if !t.is_symlink() => t.is_dir(),
-                        _ => path.is_dir(),
-                    };
-                    if dirs_only && !is_dir {
-                        return None;
-                    }
+        match fs::read_dir(&self.current_dir) {
+            Ok(entries) => {
+                self.read_error = None;
+                let show_hidden = self.show_hidden;
+                let dirs_only = self.dirs_only;
+                let mut items: Vec<BrowserEntry> = entries
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| {
+                        // Hidden items first, by the listed name: a leading dot is the
+                        // same in every normalization form.
+                        if !show_hidden && entry.file_name().as_bytes().first() == Some(&b'.') {
+                            return None;
+                        }
+                        let path = entry.path();
+                        // The type from the listing; only a symlink needs a stat (a link
+                        // to a folder is shown as a folder).
+                        let is_dir = match entry.file_type() {
+                            Ok(t) if !t.is_symlink() => t.is_dir(),
+                            _ => path.is_dir(),
+                        };
+                        if dirs_only && !is_dir {
+                            return None;
+                        }
 
-                    // Get the actual name from disk
-                    let name = if let Ok(actual) = get_actual_file_name(&path) {
-                        actual
-                    } else {
-                        path.file_name()?.to_string_lossy().to_string()
-                    };
-
-                    let form = detect_unicode_form(&name);
-
-                    Some(BrowserEntry {
-                        path,
-                        name,
-                        is_dir,
-                        is_parent: false,
-                        form,
+                        let (name, form) = listed_name(entry.file_name());
+                        Some(BrowserEntry {
+                            path,
+                            name,
+                            is_dir,
+                            is_parent: false,
+                            form,
+                        })
                     })
-                })
-                .collect();
+                    .collect();
 
-            // Sort: directories first, then by name
-            items.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+                // Sort: directories first, then by name
+                items.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
-            self.entries = items;
+                self.entries = items;
+            }
+            Err(e) => self.read_error = Some(e.to_string()),
         }
 
         // Insert parent entry at index 0
@@ -380,6 +378,31 @@ impl DirBrowser {
         }
     }
 
+    /// Under the listed rows (only ".." is listed then): why the folder cannot be
+    /// read. Call after drawing the list (it uses `list_rows`).
+    pub fn render_read_error(&self, f: &mut Frame) {
+        let Some(error) = &self.read_error else {
+            return;
+        };
+        let rows = self.list_rows;
+        let listed = self.entries.len().saturating_sub(self.list_state.offset());
+        let used = u16::try_from(listed).unwrap_or(u16::MAX).min(rows.height);
+        let area = Rect {
+            y: rows.y.saturating_add(used),
+            height: rows.height - used,
+            ..rows
+        };
+        if area.is_empty() {
+            return;
+        }
+        f.render_widget(
+            Paragraph::new(format!("Cannot read this folder: {error}"))
+                .style(Style::default().fg(Color::Red))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+    }
+
     /// Nothing is drawn yet (a modal just opened): no hits until the next render.
     pub fn reset_hits(&mut self) {
         self.list_rows = Rect::default();
@@ -390,6 +413,18 @@ impl DirBrowser {
         // The selection is kept by `refresh`.
         self.show_hidden = !self.show_hidden;
         self.refresh();
+    }
+}
+
+/// The name as listed (readdir gives the stored bytes; no lookup per entry) and its
+/// form. A name that is not UTF-8 is shown lossily and has nothing to convert.
+fn listed_name(name: std::ffi::OsString) -> (String, UnicodeForm) {
+    match name.into_string() {
+        Ok(name) => {
+            let form = detect_unicode_form(&name);
+            (name, form)
+        }
+        Err(raw) => (raw.to_string_lossy().into_owned(), UnicodeForm::Invariant),
     }
 }
 
@@ -414,6 +449,50 @@ pub fn detect_unicode_form(name: &str) -> UnicodeForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_why_a_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::create_dir(locked.join("inside")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&locked).is_ok();
+        let mut browser = DirBrowser::new();
+        if !readable {
+            // Not as root, who can read it anyway.
+            browser.enter_directory(&locked);
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        assert!(browser.read_error.is_some());
+        let names: Vec<_> = browser.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, [".."]);
+        assert_eq!(browser.current_dir, locked.canonicalize().unwrap());
+        // Readable again: no error.
+        browser.refresh();
+        assert_eq!(browser.read_error, None);
+        let names: Vec<_> = browser.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "inside"]);
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_has_nothing_to_convert() {
+        use std::os::unix::ffi::OsStringExt;
+        // "가" in NFD, then a byte that is not UTF-8.
+        let raw = std::ffi::OsString::from_vec(b"\xE1\x84\x80\xE1\x85\xA1\xFF".to_vec());
+        assert_eq!(
+            listed_name(raw),
+            (
+                "\u{1100}\u{1161}\u{FFFD}".to_string(),
+                UnicodeForm::Invariant
+            )
+        );
+        assert_eq!(listed_name("\u{1100}\u{1161}".into()).1, UnicodeForm::NFD);
+    }
 
     #[test]
     fn folder_browser_never_selects_a_file() {

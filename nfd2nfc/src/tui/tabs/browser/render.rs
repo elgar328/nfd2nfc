@@ -148,6 +148,7 @@ pub fn render(
         .highlight_style(Style::default().bg(Color::DarkGray));
 
     f.render_stateful_widget(list, chunks[1], &mut state.dir_browser.list_state);
+    state.dir_browser.render_read_error(f);
 
     // Bottom menu logic based on SelectionKind
     let selected_form = state.dir_browser.selected_entry().map(|e| e.form);

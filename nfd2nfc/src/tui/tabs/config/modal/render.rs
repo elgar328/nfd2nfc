@@ -135,6 +135,7 @@ pub fn render_add_modal(
         .highlight_style(Style::default().bg(Color::DarkGray));
 
     f.render_stateful_widget(list, chunks[1], &mut modal.browser.list_state);
+    modal.browser.render_read_error(f);
 
     // Options line
     let options_area = chunks[2];

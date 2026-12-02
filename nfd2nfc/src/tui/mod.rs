@@ -101,6 +101,7 @@ mod tests {
     use crate::log_service::LogEntry;
     use crate::tui::app::events::MouseState;
     use crate::tui::component::{SharedState, TabComponent};
+    use crate::tui::dir_browser::DirBrowser;
     use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode};
     use crate::tui::tabs::config::state::ConfigView;
     use crate::tui::tabs::{BrowserState, ConfigState, HomeState, LogsState, Tab};
@@ -204,6 +205,29 @@ mod tests {
         let mut home = HomeState::offline();
         let mut browser = BrowserState::new();
         browser.dir_browser.enter_directory(dir.path());
+        // A folder that cannot be read: only ".." is listed, and the reason under it
+        // (also with nothing listed, as for "/"). Set after reading the folder,
+        // which clears the error.
+        let read_error = || Some("Permission denied (os error 13)".to_string());
+        let mut unreadable = BrowserState::new();
+        unreadable.config_path = dir.path().join("config.toml");
+        std::fs::write(&unreadable.config_path, "protect_patterns = []\n").unwrap();
+        unreadable.reload_rules();
+        unreadable.dir_browser.enter_directory(dir.path());
+        unreadable.dir_browser.entries.truncate(1);
+        unreadable.dir_browser.read_error = read_error();
+        let mut unreadable_root = BrowserState::new();
+        unreadable_root.config_path = unreadable.config_path.clone();
+        unreadable_root.reload_rules();
+        unreadable_root.dir_browser.enter_directory(dir.path());
+        unreadable_root.dir_browser.entries.clear();
+        unreadable_root.dir_browser.list_state.select(None);
+        unreadable_root.dir_browser.read_error = read_error();
+        config.modal.browser.enter_directory(dir.path());
+        config.modal.browser.entries.truncate(1);
+        config.modal.browser.read_error = read_error();
+        // Whether the reason was drawn at some size: (Browser, Add Path).
+        let mut error_drawn = (false, false);
         let mut converting = BrowserState::new();
         converting.dir_browser.enter_directory(dir.path());
         converting.dir_browser.select_next();
@@ -252,6 +276,20 @@ mod tests {
                             config.render(f, area, &shared(Tab::Config), &mut mouse);
                         })
                         .unwrap();
+                    if step == 2 {
+                        let buffer = terminal.backend().buffer();
+                        error_drawn.1 |= read_error_shown(buffer, &config.modal.browser);
+                    }
+                }
+                for state in [&mut unreadable, &mut unreadable_root] {
+                    terminal
+                        .draw(|f| {
+                            let area = app::render::layout(f.area()).content;
+                            state.render(f, area, &shared(Tab::Browser), &mut mouse);
+                        })
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    error_drawn.0 |= read_error_shown(buffer, &state.dir_browser);
                 }
                 terminal
                     .draw(|f| {
@@ -269,5 +307,33 @@ mod tests {
                     .unwrap();
             }
         }
+        assert_eq!(error_drawn, (true, true));
+    }
+
+    /// Whether `browser`'s read error is drawn in `buffer`: on the row under the
+    /// listed ".." (or on the first row when nothing is listed), if there is room.
+    fn read_error_shown(buffer: &ratatui::buffer::Buffer, browser: &DirBrowser) -> bool {
+        let rows = browser.list_rows;
+        let row = |y: u16| -> String {
+            (rows.left()..rows.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        };
+        let listed = u16::try_from(browser.entries.len()).unwrap();
+        if rows.is_empty() || rows.height <= listed {
+            return false;
+        }
+        // Wide enough for the icon and "..".
+        if listed == 1 && rows.width >= 5 {
+            assert!(row(rows.y).contains(".."), "{:?}", row(rows.y));
+        }
+        let first = row(rows.y + listed);
+        let first = first.trim_end();
+        let message = "Cannot read this folder";
+        assert!(
+            message.starts_with(first) || first.starts_with(message),
+            "{first:?}"
+        );
+        !first.is_empty()
     }
 }

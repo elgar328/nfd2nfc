@@ -155,6 +155,35 @@ mod tests {
     }
 
     #[test]
+    fn says_why_a_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let mut state = BrowserState::new();
+        state.config_path = no_patterns_config(dir.path());
+        state.reload_rules();
+        state.dir_browser.enter_directory(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            // As root, who can read it anyway.
+            return;
+        }
+        let out = draw(&mut state, 80, 24);
+        // ".." on the first row, the reason on the next.
+        let rows = state.dir_browser.list_rows;
+        let line = |y: u16| out.lines().nth(usize::from(y)).unwrap();
+        assert!(line(rows.y).contains(".."), "{out}");
+        assert!(!line(rows.y).contains("Cannot read"), "{out}");
+        assert!(
+            line(rows.y + 1).contains("Cannot read this folder"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn double_click_opens_the_entry_the_first_click_selected() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("p");
