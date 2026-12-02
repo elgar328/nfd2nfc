@@ -133,7 +133,7 @@ impl LogStream {
     }
 
     /// `start` with any command (tests run a shell instead of `log`).
-    fn spawn(
+    pub(crate) fn spawn(
         mut command: Command,
         stderr: Stdio,
     ) -> Result<(LogStream, impl Iterator<Item = LogEntry> + Send + 'static), String> {

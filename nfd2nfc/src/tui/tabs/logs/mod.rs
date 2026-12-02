@@ -30,6 +30,10 @@ impl TabComponent for LogsState {
 
     fn tick(&mut self, _shared: &SharedState) -> Option<Action> {
         self.process_events();
-        None
+        // Why new logs stopped, once; the title keeps "(new logs not shown)".
+        self.take_stream_notice().map(|message| Action::ShowToast {
+            message,
+            is_error: true,
+        })
     }
 }

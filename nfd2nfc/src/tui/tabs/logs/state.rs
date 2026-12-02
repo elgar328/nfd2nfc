@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use crate::log_service::{self, LogEntry, LogStream};
 use crate::tui::text_util;
@@ -13,6 +14,10 @@ use ratatui::style::{Color, Style};
 
 const BOTTOM_PADDING_LINES: usize = 1;
 pub(super) const MAX_LOG_ENTRIES: usize = 100_000;
+/// How long after the merge a live entry not newer than the last past entry counts as
+/// one of them: only entries already on their way then can be. Later, an older
+/// timestamp means the clock or time zone was set back, and the entry is new.
+const CUTOFF_WINDOW: Duration = Duration::from_secs(5);
 
 // ─────────────────────────────────────────────────────────────
 // LineCache
@@ -183,11 +188,8 @@ fn entry_style(entry: &LogEntry) -> Style {
 // LogsState
 // ─────────────────────────────────────────────────────────────
 
-/// What the reading threads send to the UI thread.
-enum LogEvent {
-    Live(LogEntry),
-    History(Result<Vec<LogEntry>, String>),
-}
+/// The result of reading past logs: the entries, or why they could not be read.
+type History = Result<Vec<LogEntry>, String>;
 
 pub struct LogsState {
     pub entries: VecDeque<LogEntry>,
@@ -200,7 +202,7 @@ pub struct LogsState {
     pub is_initial_loading: bool,
     /// Why past logs could not be read.
     pub history_error: Option<String>,
-    /// Why new logs are not followed.
+    /// Why new entries stop arriving: `log stream` could not be started, or it ended.
     pub stream_error: Option<String>,
     pub visible_height: usize,
     /// Where the log lines were drawn in the last render, for mouse hit tests.
@@ -210,9 +212,19 @@ pub struct LogsState {
     /// The entry at entries[0] has absolute index = next_entry_index - entries.len().
     next_entry_index: usize,
 
-    event_receiver: Receiver<LogEvent>,
-    /// Kept so that the `log` process ends with the TUI.
-    _log_stream: Option<LogStream>,
+    /// The result of reading past logs, until it has come. A channel of its own: a
+    /// reading thread that ends without a result disconnects it.
+    history: Option<Receiver<History>>,
+    /// New entries while the stream is read; disconnected once its reading thread ends.
+    live: Option<Receiver<LogEntry>>,
+    /// Kept so that the `log` process ends with the TUI; asked why the stream ended.
+    log_stream: Option<LogStream>,
+    /// The timestamp of the last past entry and when they were merged: a live entry
+    /// that comes later (the channels are separate) but is not newer is already shown.
+    /// Kept until a newer entry comes, for at most `CUTOFF_WINDOW`.
+    history_cutoff: Option<(String, Instant)>,
+    /// The toast for `stream_error`, until `tick` has handed it on (once).
+    stream_notice: Option<String>,
 }
 
 impl std::fmt::Debug for LogsState {
@@ -228,30 +240,63 @@ impl std::fmt::Debug for LogsState {
 
 impl LogsState {
     pub fn new() -> Self {
-        let (event_tx, event_rx) = mpsc::channel();
+        // Initial load thread. If it cannot be started, the sender is dropped with it
+        // and the history channel reports that as an error.
+        let (history_tx, history_rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("log-history".into())
+            .spawn(move || {
+                let _ = history_tx.send(load_all_logs());
+            });
 
-        // Initial load thread
-        let load_tx = event_tx.clone();
-        std::thread::spawn(move || {
-            let _ = load_tx.send(LogEvent::History(load_all_logs()));
-        });
-
-        // Streaming thread: it ends when the stream is dropped with this state.
-        let (log_stream, stream_error) = match LogStream::start(Stdio::null()) {
-            Ok((stream, entries)) => {
-                let stream_tx = event_tx;
-                std::thread::spawn(move || {
-                    for entry in entries {
-                        if stream_tx.send(LogEvent::Live(entry)).is_err() {
-                            break;
-                        }
-                    }
-                });
-                (Some(stream), None)
-            }
-            Err(e) => (None, Some(e)),
+        let mut state = Self {
+            history: Some(history_rx),
+            ..Self::empty()
         };
 
+        match LogStream::start(Stdio::null()) {
+            Ok((stream, entries)) => state.follow(stream, entries),
+            Err(e) => state.stream_failed(format!("New logs not shown: {e}"), e),
+        }
+        state
+    }
+
+    /// Read `entries` of `stream` on a thread of its own. It ends when the stream is
+    /// dropped with this state, or when `log` closes its output (then the live channel
+    /// disconnects). If it cannot be started, the sender is dropped with it and that
+    /// counts as the stream's end.
+    pub(super) fn follow(
+        &mut self,
+        stream: LogStream,
+        entries: impl Iterator<Item = LogEntry> + Send + 'static,
+    ) {
+        let (live_tx, live_rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("log-stream".into())
+            .spawn(move || {
+                for entry in entries {
+                    if live_tx.send(entry).is_err() {
+                        break;
+                    }
+                }
+            });
+        self.live = Some(live_rx);
+        self.log_stream = Some(stream);
+    }
+
+    /// New entries stop arriving, for `reason`; `notice` is shown once as a toast.
+    fn stream_failed(&mut self, notice: String, reason: String) {
+        self.stream_notice = Some(notice);
+        self.stream_error = Some(reason);
+    }
+
+    /// The toast for why new entries stopped, once.
+    pub fn take_stream_notice(&mut self) -> Option<String> {
+        self.stream_notice.take()
+    }
+
+    /// Nothing read and nothing to read.
+    fn empty() -> Self {
         Self {
             entries: VecDeque::new(),
             scroll_offset: 0,
@@ -259,12 +304,15 @@ impl LogsState {
             line_cache: LineCache::new(),
             is_initial_loading: true,
             history_error: None,
-            stream_error,
+            stream_error: None,
             visible_height: 0,
             log_rows: Rect::default(),
             next_entry_index: 0,
-            event_receiver: event_rx,
-            _log_stream: log_stream,
+            history: None,
+            live: None,
+            log_stream: None,
+            history_cutoff: None,
+            stream_notice: None,
         }
     }
 
@@ -276,36 +324,56 @@ impl LogsState {
 
     /// With this result of reading past logs, and no `log` process.
     #[cfg(test)]
-    pub fn with_history_result(history: Result<Vec<LogEntry>, String>) -> Self {
+    pub fn with_history_result(history: History) -> Self {
         let (mut state, send) = Self::loading();
         send(history);
         state.process_events();
         state
     }
 
-    /// Still loading, with no `log` process; the returned function sends the result
-    /// of reading past logs (picked up by `process_events`).
+    /// Still loading, with no stream; the returned function sends the result of
+    /// reading past logs (picked up by `process_events`). Dropping it unsent is a
+    /// reading thread that ended without a result.
     #[cfg(test)]
-    pub fn loading() -> (Self, impl FnOnce(Result<Vec<LogEntry>, String>)) {
-        let (event_tx, event_rx) = mpsc::channel();
-        let state = Self {
-            entries: VecDeque::new(),
-            scroll_offset: 0,
-            auto_scroll: true,
-            line_cache: LineCache::new(),
-            is_initial_loading: true,
-            history_error: None,
-            stream_error: None,
-            visible_height: 0,
-            log_rows: Rect::default(),
-            next_entry_index: 0,
-            event_receiver: event_rx,
-            _log_stream: None,
-        };
+    pub fn loading() -> (Self, impl FnOnce(History)) {
+        let (mut state, history_tx, _) = Self::loading_with_live();
+        // Its sender is gone: a stream kept here would count as ended.
+        state.live = None;
         let send = move |history| {
-            let _ = event_tx.send(LogEvent::History(history));
+            let _ = history_tx.send(history);
         };
         (state, send)
+    }
+
+    /// Loaded with `entries`, following a stream fed by the returned sender (no `log`
+    /// process; dropping the sender ends the stream).
+    #[cfg(test)]
+    pub fn with_live(entries: Vec<LogEntry>) -> (Self, mpsc::Sender<LogEntry>) {
+        let (mut state, history_tx, live_tx) = Self::loading_with_live();
+        let _ = history_tx.send(Ok(entries));
+        state.process_events();
+        (state, live_tx)
+    }
+
+    /// Still loading, with a stream: the senders of past logs and of live entries.
+    #[cfg(test)]
+    pub fn loading_with_live() -> (Self, mpsc::Sender<History>, mpsc::Sender<LogEntry>) {
+        let (history_tx, history_rx) = mpsc::channel();
+        let (live_tx, live_rx) = mpsc::channel();
+        let state = Self {
+            history: Some(history_rx),
+            live: Some(live_rx),
+            ..Self::empty()
+        };
+        (state, history_tx, live_tx)
+    }
+
+    /// Move the merge of past logs `by` into the past (for the cutoff window).
+    #[cfg(test)]
+    pub fn age_history_cutoff(&mut self, by: Duration) {
+        if let Some((_, merged_at)) = &mut self.history_cutoff {
+            *merged_at = merged_at.checked_sub(by).unwrap();
+        }
     }
 
     /// The absolute index of the first entry currently in the deque.
@@ -314,39 +382,84 @@ impl LogsState {
     }
 
     pub fn process_events(&mut self) {
+        // Live entries first: those that came before the past logs are merged with them.
+        self.receive_live();
+        self.receive_history();
+    }
+
+    fn receive_live(&mut self) {
+        // Taken out while entries are pushed (`push_live` borrows all of `self`).
+        let Some(live) = self.live.take() else {
+            return;
+        };
         loop {
-            match self.event_receiver.try_recv() {
-                Ok(LogEvent::Live(entry)) => {
-                    let abs_index = self.next_entry_index;
-                    self.entries.push_back(entry);
-                    self.next_entry_index += 1;
-
-                    // Incremental cache update (only if cache is clean and width is known)
-                    if !self.line_cache.dirty && self.line_cache.width > 0 {
-                        self.line_cache.append_entry(
-                            self.entries.back().unwrap(),
-                            abs_index,
-                            self.line_cache.width,
-                        );
-                    } else {
-                        self.line_cache.mark_dirty();
-                    }
-
-                    // Evict oldest entries if over capacity
-                    self.evict_overflow();
+            match live.try_recv() {
+                Ok(entry) => self.push_live(entry),
+                Err(TryRecvError::Empty) => {
+                    self.live = Some(live);
+                    return;
                 }
-                Ok(LogEvent::History(Ok(entries))) => {
-                    self.merge_initial(entries);
-                    self.is_initial_loading = false;
+                Err(TryRecvError::Disconnected) => {
+                    // The reading thread ended: `log` closed its output, or reading
+                    // failed. New logs stop either way, whatever `log`'s exit status.
+                    let reason = self.log_stream.take().map_or_else(
+                        || "log stream ended".to_string(),
+                        |mut stream| stream.end_reason(),
+                    );
+                    self.stream_failed(format!("New logs stopped: {reason}"), reason);
+                    return;
                 }
-                Ok(LogEvent::History(Err(e))) => {
-                    self.history_error = Some(e);
-                    self.is_initial_loading = false;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
             }
         }
+    }
+
+    fn receive_history(&mut self) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let result = match history.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            // The thread ended (or never started) without a result.
+            Err(TryRecvError::Disconnected) => Err("reading them ended unexpectedly".to_string()),
+        };
+        self.history = None;
+        match result {
+            Ok(entries) => self.merge_initial(entries),
+            Err(e) => self.history_error = Some(e),
+        }
+        self.is_initial_loading = false;
+    }
+
+    fn push_live(&mut self, entry: LogEntry) {
+        // Once a newer entry comes or the window has passed, the stream is past the
+        // past logs: no later entry can be among them (and a clock set back must not
+        // hide new entries).
+        if let Some((cutoff, merged_at)) = self.history_cutoff.take()
+            && merged_at.elapsed() < CUTOFF_WINDOW
+            && entry.full_timestamp <= cutoff
+        {
+            // Already among the past logs.
+            self.history_cutoff = Some((cutoff, merged_at));
+            return;
+        }
+        let abs_index = self.next_entry_index;
+        self.entries.push_back(entry);
+        self.next_entry_index += 1;
+
+        // Incremental cache update (only if cache is clean and width is known)
+        if !self.line_cache.dirty && self.line_cache.width > 0 {
+            self.line_cache.append_entry(
+                self.entries.back().unwrap(),
+                abs_index,
+                self.line_cache.width,
+            );
+        } else {
+            self.line_cache.mark_dirty();
+        }
+
+        // Evict oldest entries if over capacity
+        self.evict_overflow();
     }
 
     fn merge_initial(&mut self, historical: Vec<LogEntry>) {
@@ -357,6 +470,12 @@ impl LogsState {
             .filter(|e| cutoff.is_none_or(|ts| e.full_timestamp > *ts))
             .collect();
 
+        // Kept for live entries still on their way, unless one is already newer.
+        self.history_cutoff = if live_entries.is_empty() {
+            cutoff.map(|ts| (ts.clone(), Instant::now()))
+        } else {
+            None
+        };
         self.entries = VecDeque::from(historical);
         self.entries.extend(live_entries);
 
@@ -393,9 +512,10 @@ impl LogsState {
         }
     }
 
+    /// Show the first line; still following the end when that is shown too.
     pub fn go_to_top(&mut self) {
         self.scroll_offset = 0;
-        self.auto_scroll = false;
+        self.auto_scroll = self.max_offset() == 0;
     }
 
     pub fn go_to_bottom(&mut self) {
@@ -420,7 +540,8 @@ impl LogsState {
 
     pub fn scroll_up(&mut self, amount: usize) {
         self.scroll_offset = self.top_line().saturating_sub(amount);
-        self.auto_scroll = false;
+        // Still at the end (all lines fit): keep following it.
+        self.auto_scroll = self.scroll_offset >= self.max_offset();
     }
 
     pub fn scroll_down(&mut self, amount: usize) {
@@ -440,7 +561,7 @@ impl LogsState {
 // Log loading
 // ─────────────────────────────────────────────────────────────
 
-fn load_all_logs() -> Result<Vec<LogEntry>, String> {
+fn load_all_logs() -> History {
     log_service::get_log_history("365d")
 }
 
