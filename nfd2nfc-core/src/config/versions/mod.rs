@@ -39,6 +39,9 @@ pub(super) type Current = v3::File;
 /// otherwise the file is a 3.0 file written before the key existed.
 pub(super) fn detect_version(table: &toml::Table) -> Result<u32, ConfigError> {
     match table.get(VERSION_KEY) {
+        Some(toml::Value::Integer(n)) if *n > i64::from(CURRENT_VERSION) => {
+            Err(ConfigError::TooNew(*n as u64))
+        }
         Some(toml::Value::Integer(n)) => {
             let v = u32::try_from(*n).map_err(|_| ConfigError::InvalidVersion(n.to_string()))?;
             if v < FIRST_VERSIONED {
@@ -51,6 +54,25 @@ pub(super) fn detect_version(table: &toml::Table) -> Result<u32, ConfigError> {
         None if has_legacy_mode(table) => Ok(2),
         None => Ok(FIRST_VERSIONED),
     }
+}
+
+/// The `config_version` written at the top level of `text`, read from the text
+/// itself, for a file that does not parse. Only lines before the first table header
+/// are looked at.
+fn declared_version(text: &str) -> Option<u64> {
+    text.lines()
+        .map(str::trim_start)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| {
+            let rest = line.strip_prefix(VERSION_KEY)?.trim_start();
+            let rest = rest.strip_prefix('=')?.trim_start();
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '_')
+                .filter(|c| *c != '_')
+                .collect();
+            digits.parse().ok()
+        })
 }
 
 fn has_legacy_mode(table: &toml::Table) -> bool {
@@ -66,12 +88,18 @@ fn has_legacy_mode(table: &toml::Table) -> bool {
 /// Parse config text of any supported version and upgrade it to the current one.
 /// Returns the current-version file and the version it was written in.
 pub(super) fn parse(content: &str) -> Result<(Current, u32), ConfigError> {
-    let table: toml::Table = toml::from_str(content)?;
+    let table: toml::Table = toml::from_str(content).map_err(|e| {
+        // A newer version's file that no longer parses must still never be replaced.
+        match declared_version(content) {
+            Some(v) if v > u64::from(CURRENT_VERSION) => ConfigError::TooNew(v),
+            _ => e.into(),
+        }
+    })?;
     let version = detect_version(&table)?;
     let current = match version {
         2 => v2::File::parse(content)?.upgrade(),
         3 => v3::File::parse(content)?,
-        v if v > CURRENT_VERSION => return Err(ConfigError::TooNew(v)),
+        v if v > CURRENT_VERSION => return Err(ConfigError::TooNew(v.into())),
         v => return Err(ConfigError::UnsupportedVersion(v)),
     };
     Ok((current, version))
@@ -112,15 +140,41 @@ mod tests {
             version_of("config_version = 2"),
             Err(ConfigError::UnsupportedVersion(2))
         ));
+        assert!(matches!(
+            version_of("config_version = 99999999999"),
+            Err(ConfigError::TooNew(99999999999))
+        ));
         for bad in [
             "config_version = \"x\"",
             "config_version = -1",
             "config_version = 3.5",
-            "config_version = 99999999999",
         ] {
             assert!(
                 matches!(version_of(bad), Err(ConfigError::InvalidVersion(_))),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn newer_file_that_does_not_parse_is_too_new() {
+        assert!(matches!(
+            version_of("config_version = 4\nx = 1\nx = 2\n"),
+            Err(ConfigError::TooNew(4))
+        ));
+        assert!(matches!(
+            version_of("# note\n  config_version=1_0 # comment\nbad =\n"),
+            Err(ConfigError::TooNew(10))
+        ));
+        // Not at the top level, or not newer: the parse error stands.
+        for text in [
+            "[t]\nconfig_version = 9\nbad =\n",
+            "config_version = 3\nbad =\n",
+            "bad =\n",
+        ] {
+            assert!(
+                matches!(version_of(text), Err(ConfigError::Parse(_))),
+                "{text}"
             );
         }
     }

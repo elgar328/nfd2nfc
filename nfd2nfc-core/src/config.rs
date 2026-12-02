@@ -188,7 +188,7 @@ pub enum ConfigError {
     #[error(
         "config_version {0} is newer than this version of nfd2nfc supports ({CURRENT_VERSION})"
     )]
-    TooNew(u32),
+    TooNew(u64),
 
     #[error("config_version {0} is not supported")]
     UnsupportedVersion(u32),
@@ -1827,6 +1827,25 @@ action = "exclude"
             Err(ConfigError::TooNew(99))
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), "config_version = 99\n");
+
+        // Also when it no longer parses, or its version is out of range.
+        for text in [
+            "config_version = 4\nx = 1\nx = 2\n",
+            "config_version = 99999999999\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(matches!(
+                load_config_from(&path).1,
+                Some(ConfigError::TooNew(_))
+            ));
+            assert!(matches!(
+                Config::default().save_to_file(&path),
+                Err(ConfigError::TooNew(_))
+            ));
+            assert!(migrate_config_at(&path).unwrap().is_none());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(file_names(temp.path()), vec!["config.toml"]);
+        }
     }
 
     #[test]
