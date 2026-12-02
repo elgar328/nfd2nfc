@@ -277,9 +277,18 @@ impl LogsState {
     /// With this result of reading past logs, and no `log` process.
     #[cfg(test)]
     pub fn with_history_result(history: Result<Vec<LogEntry>, String>) -> Self {
+        let (mut state, send) = Self::loading();
+        send(history);
+        state.process_events();
+        state
+    }
+
+    /// Still loading, with no `log` process; the returned function sends the result
+    /// of reading past logs (picked up by `process_events`).
+    #[cfg(test)]
+    pub fn loading() -> (Self, impl FnOnce(Result<Vec<LogEntry>, String>)) {
         let (event_tx, event_rx) = mpsc::channel();
-        let _ = event_tx.send(LogEvent::History(history));
-        let mut state = Self {
+        let state = Self {
             entries: VecDeque::new(),
             scroll_offset: 0,
             auto_scroll: true,
@@ -293,8 +302,10 @@ impl LogsState {
             event_receiver: event_rx,
             _log_stream: None,
         };
-        state.process_events();
-        state
+        let send = move |history| {
+            let _ = event_tx.send(LogEvent::History(history));
+        };
+        (state, send)
     }
 
     /// The absolute index of the first entry currently in the deque.

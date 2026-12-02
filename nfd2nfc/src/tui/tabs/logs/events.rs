@@ -5,6 +5,10 @@ use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::tabs::logs::state::LogsState;
 
 pub fn handle_key(state: &mut LogsState, key: KeyCode, _shared: &SharedState) -> Option<Action> {
+    // Nothing to scroll yet: the view starts at the end once the logs are read.
+    if state.is_loading() {
+        return None;
+    }
     let visible_height = state.visible_height;
 
     match key {
@@ -37,6 +41,9 @@ pub fn handle_key(state: &mut LogsState, key: KeyCode, _shared: &SharedState) ->
 }
 
 pub fn handle_scroll(state: &mut LogsState, direction: ScrollDirection) -> Option<Action> {
+    if state.is_loading() {
+        return None;
+    }
     match direction {
         ScrollDirection::Up => state.scroll_up(3),
         ScrollDirection::Down => state.scroll_down(3),
@@ -45,6 +52,9 @@ pub fn handle_scroll(state: &mut LogsState, direction: ScrollDirection) -> Optio
 }
 
 pub fn handle_mouse_click(state: &mut LogsState, x: u16, y: u16) -> Option<Action> {
+    if state.is_loading() {
+        return None;
+    }
     let rows = state.log_rows;
     if rows.contains(Position { x, y }) {
         let clicked_line = (y - rows.y) as usize;
@@ -118,6 +128,32 @@ mod tests {
         assert_eq!(state.scroll_offset, bottom - state.visible_height / 2);
         let out = draw(&mut state);
         assert!(out.contains("50/100K"), "{out}");
+    }
+
+    #[test]
+    fn scrolling_while_loading_does_not_stop_following() {
+        let (mut state, send) = LogsState::loading();
+        let out = draw(&mut state);
+        assert!(out.contains("Loading logs..."), "{out}");
+        let shared = SharedState {
+            watcher_running: false,
+            watcher_waiting: false,
+            watcher_stream_down: false,
+            pending_operation: None,
+            current_tab: Tab::Logs,
+        };
+        handle_key(&mut state, KeyCode::Up, &shared);
+        handle_key(&mut state, KeyCode::Char('t'), &shared);
+        handle_scroll(&mut state, ScrollDirection::Up);
+        let rows = state.log_rows;
+        handle_mouse_click(&mut state, rows.x, rows.y);
+        assert!(state.auto_scroll);
+
+        send(Ok((0..50).map(entry).collect()));
+        state.process_events();
+        draw(&mut state);
+        assert!(state.scroll_offset > 0);
+        assert_eq!(state.scroll_offset, state.max_offset());
     }
 
     #[test]
