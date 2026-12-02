@@ -45,8 +45,8 @@ const SIGTERM_GRACE: Duration = Duration::from_millis(50);
 /// Attempts to start the new executable, a second apart.
 const EXEC_ATTEMPTS: u32 = 5;
 
-/// Rounds of `EXEC_ATTEMPTS`: a binary that went missing and came back is tried again
-/// once.
+/// Rounds of `EXEC_ATTEMPTS`. A binary that went missing during a round and came back
+/// is tried again: in another round, or once more after the last one.
 const EXEC_ROUNDS: u32 = 2;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -195,6 +195,14 @@ async fn comes_back(path: &Path) -> bool {
     false
 }
 
+/// Start the executable at `path` in place of this process, with the same arguments.
+/// Returns only on failure.
+fn exec_new(path: &Path) -> std::io::Error {
+    std::process::Command::new(path)
+        .args(std::env::args_os().skip(1))
+        .exec()
+}
+
 /// Start the new executable in place of this process (same process id, so launchd
 /// keeps tracking it). Call after stopping cleanly. A stop requested meanwhile wins.
 pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
@@ -218,10 +226,7 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
     };
     for round in 1..=EXEC_ROUNDS {
         for attempt in 1..=EXEC_ATTEMPTS {
-            // Returns only on failure.
-            let e = std::process::Command::new(path)
-                .args(std::env::args_os().skip(1))
-                .exec();
+            let e = exec_new(path);
             warn!(
                 "Could not start the new binary (attempt {} of {}): {}",
                 attempt, EXEC_ATTEMPTS, e
@@ -241,6 +246,9 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
         }
         if round < EXEC_ROUNDS {
             info!("The new binary is back. Trying again to start it.");
+        } else {
+            // Back after the last round: one last try before launchd takes over.
+            warn!("Could not start the new binary: {}", exec_new(path));
         }
     }
     error!("Could not restart on the new binary. Exiting to be started again.");
