@@ -427,8 +427,9 @@ fn rescan_unwatched_roots(roots: &[Root], watched: &[Root], queue: &ScanQueue) {
 }
 
 /// Point the event stream at `roots`. Returns `None` if the new stream could not be
-/// started (the old one keeps running), else whether a history replay was cut short
-/// (the caller then aborts it).
+/// started (the old one keeps running; without one the watcher shows as not watching,
+/// see `stream_down`), else whether a history replay was cut short (the caller then
+/// aborts it).
 ///
 /// The new stream starts before the old one stops and picks up where FSEvents is now
 /// (see `EventStream::start_replacement`). The old one is flushed and stopped before
@@ -470,7 +471,8 @@ fn replace_stream(
                     rescan_after_wrap(active, queue);
                 }
             }
-            if std::mem::take(&mut active.stream_failed) {
+            // Not said when no paths are left to watch (the config summary says so).
+            if std::mem::take(&mut active.stream_failed) && !roots.is_empty() {
                 info!("The file system event stream watches the configured paths again.");
                 rescan_unwatched_roots(&roots, &active.roots, queue);
             }
@@ -479,7 +481,18 @@ fn replace_stream(
             Some(replay_cut)
         }
         Err(e) => {
-            if !std::mem::replace(&mut active.stream_failed, true) {
+            let first = !std::mem::replace(&mut active.stream_failed, true);
+            if active.stream.is_none() {
+                // Nothing is watched (no paths before, or the stream was down): shown as
+                // not watching, like after `stream_down` (the roots are already empty).
+                if first {
+                    error!(
+                        "Failed to start the file system event stream: {}. Not watching; retrying.",
+                        e
+                    );
+                }
+                set_stream_down(true);
+            } else if first {
                 error!(
                     "Failed to update the file system event stream: {}. Retrying.",
                     e
@@ -491,9 +504,10 @@ fn replace_stream(
     }
 }
 
-/// Whether the stream already watches `roots`. After a failure that means it follows
-/// the applied paths after all (they changed back, or there are none: `stream_down`
-/// clears the roots), so nothing is left to retry.
+/// Whether the stream already watches `roots`. After a failure, a match means the
+/// stream covers the applied paths after all (they changed back, or there are none:
+/// without a stream no roots are kept), so the failure is cleared and nothing is
+/// left to retry.
 fn stream_matches(active: &mut Active, roots: &[Root]) -> bool {
     if roots != active.roots {
         return false;
@@ -991,6 +1005,43 @@ mod tests {
         retry_stream(&mut active, &queue, &sink);
         assert!(!active.stream_failed);
         assert!(queue.pending_jobs().is_empty());
+    }
+
+    #[test]
+    fn a_first_stream_that_cannot_start_is_down_until_a_retry_starts_one() {
+        use crate::watcher::heartbeat::SHOWN_DOWN;
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let sink = test_sink();
+        let config = config_of(&[(dir.as_path(), PathAction::Watch)], &[]);
+        let queue = ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
+        let mut active = empty_active(0);
+        // A path with a NUL byte is skipped, so the stream has nothing to watch and
+        // cannot be started.
+        let unwatchable = vec![Root {
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(b"/nul\0path")),
+            recursive: true,
+        }];
+        assert_eq!(
+            replace_stream(&mut active, unwatchable, &sink, &queue),
+            None
+        );
+        assert!(active.stream.is_none());
+        assert!(active.roots.is_empty());
+        assert!(active.stream_failed);
+        assert!(active.dirty.load(Ordering::Acquire));
+        assert!(SHOWN_DOWN.get());
+
+        active.entries = config.active_entries();
+        retry_stream(&mut active, &queue, &sink);
+        assert!(active.stream.is_some());
+        assert!(!active.stream_failed);
+        assert!(!SHOWN_DOWN.get());
+        assert_eq!(
+            queue.pending_jobs(),
+            vec![format!("{:?}", ScanJob::Tree(dir.clone()))]
+        );
     }
 
     #[test]

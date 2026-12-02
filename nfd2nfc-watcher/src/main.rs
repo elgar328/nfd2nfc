@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 pub(crate) mod exit_code {
     /// Stopped on purpose (stop request, binary removed): not started again.
     pub const STOP: i32 = 0;
-    /// A task the watcher cannot run without failed: started again.
+    /// A task or thread the watcher cannot run without failed: started again.
     pub const FATAL: i32 = 70;
     /// The new binary could not be started yet: started again.
     pub const RETRY_LATER: i32 = 75;

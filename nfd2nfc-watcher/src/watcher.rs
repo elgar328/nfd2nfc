@@ -198,13 +198,15 @@ fn spawn_revalidation(
     true
 }
 
-/// A task the watcher cannot do without (heartbeat, binary watchdog) panicked: exit
-/// with an error so the service is started again.
+/// A task the watcher cannot do without (heartbeat, binary watchdog) panicked.
 fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
-    error!(
-        "The {} task failed ({}). Exiting so launchd starts it again.",
-        task, e
-    );
+    exit_fatal(&format!("The {task} task failed ({e})"), heartbeat)
+}
+
+/// Something the watcher cannot run without failed: exit with an error so the
+/// service is started again (this counts toward the restart budget).
+fn exit_fatal(what: &str, heartbeat: &Mutex<String>) -> ! {
+    error!("{what}. Exiting so launchd starts it again.");
     stop_heartbeat(heartbeat);
     resume::discard();
     std::process::exit(crate::exit_code::FATAL);
@@ -305,7 +307,13 @@ async fn setup(
     };
     let since = since.filter(|_| stream_error.is_none());
 
-    let queue = ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config))));
+    let queue = match ScanQueue::start(Arc::new(RulesCell::new(ScanRules::new(&config)))) {
+        Ok(queue) => queue,
+        Err(e) => exit_fatal(
+            &format!("Failed to start the scan threads ({e})"),
+            heartbeat,
+        ),
+    };
     let mut active = Active {
         protect,
         config,

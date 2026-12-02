@@ -169,8 +169,8 @@ pub struct ScanQueue {
 }
 
 impl ScanQueue {
-    /// Create the queue and start its two threads.
-    pub fn start(rules: Arc<RulesCell>) -> ScanQueue {
+    /// Create the queue and start its two threads. Fails if a thread cannot be started.
+    pub fn start(rules: Arc<RulesCell>) -> std::io::Result<ScanQueue> {
         let queue = Self::new(rules);
         for lane in [FAST, SLOW] {
             let q = queue.clone();
@@ -179,14 +179,11 @@ impl ScanQueue {
             } else {
                 "nfd2nfc-scan-slow"
             };
-            if let Err(e) = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name(name.to_string())
-                .spawn(move || q.worker(lane))
-            {
-                error!("Failed to start scan thread: {}", e);
-            }
+                .spawn(move || q.worker(lane))?;
         }
-        queue
+        Ok(queue)
     }
 
     /// Create the queue without starting its threads.

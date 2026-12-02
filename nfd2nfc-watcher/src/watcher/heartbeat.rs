@@ -38,6 +38,13 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 /// The watcher has no working event stream (published in the heartbeat).
 static STREAM_DOWN: AtomicBool = AtomicBool::new(false);
 
+// What `set_stream_down` last set on this thread, for tests (`STREAM_DOWN` is shared by
+// the tests running in parallel).
+#[cfg(test)]
+thread_local! {
+    pub(super) static SHOWN_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Housekeeping runs of the event loop so far (at least one every
 /// `HOUSEKEEPING_INTERVAL`, see `housekeeping`). While the count does not move, the
 /// heartbeat stops, so a stuck event loop shows as a stopped watcher (and starting it
@@ -64,6 +71,7 @@ pub(super) fn spawn_heartbeat_task(
         let mut last_ticks = LOOP_TICKS.load(Ordering::Relaxed);
         let mut last_move = Instant::now();
         let mut stalled = false;
+        let mut write_failing = false;
         loop {
             interval.tick().await;
             // Also while stalled, when nothing below reads it.
@@ -95,11 +103,30 @@ pub(super) fn spawn_heartbeat_task(
                     return;
                 }
                 let text = heartbeat_text(&hash, waiting, STREAM_DOWN.load(Ordering::Acquire));
-                if let Err(e) = write_heartbeat(&text)
-                    && e.kind() == std::io::ErrorKind::NotFound
-                    && let Some(dir) = &heartbeat_dir
-                {
-                    let _ = std::fs::create_dir_all(dir);
+                let written = match write_heartbeat(&text) {
+                    // The cache folder was removed: make it again and write at once.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => match &heartbeat_dir {
+                        Some(dir) => {
+                            std::fs::create_dir_all(dir).and_then(|()| write_heartbeat(&text))
+                        }
+                        None => Err(e),
+                    },
+                    r => r,
+                };
+                match written {
+                    Ok(()) => {
+                        if std::mem::take(&mut write_failing) {
+                            info!("The heartbeat file is written again.");
+                        }
+                    }
+                    Err(e) => {
+                        if !std::mem::replace(&mut write_failing, true) {
+                            warn!(
+                                "Cannot write the heartbeat file ({}). The watcher shows as stopped until it can.",
+                                e
+                            );
+                        }
+                    }
                 }
             }
             let now = config_stamp();
@@ -125,6 +152,8 @@ pub(crate) fn heartbeat_text(hash: &str, waiting: Option<AccessWait>, stream_dow
 /// Publish whether the watcher has no working event stream (see `state::stream_down`).
 pub(super) fn set_stream_down(down: bool) {
     STREAM_DOWN.store(down, Ordering::Release);
+    #[cfg(test)]
+    SHOWN_DOWN.set(down);
 }
 
 /// Count a tick of the event loop (see `LOOP_TICKS`).
