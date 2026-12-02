@@ -14,7 +14,7 @@
 
 use crate::config::{ActiveEntry, Config, PathAction, contains_entry, entry_for_children};
 use crate::dirread::{DirRead, SF_DATALESS, read_dir_checked};
-use crate::normalizer::{NormalizationTarget, RenameOutcome, rename_checked};
+use crate::normalizer::{NormalizationTarget, RenameOutcome, rename_checked, stored_path};
 use crate::protect::{ProtectRules, norm_name, path_key};
 use crate::utils::abbreviate_home_path;
 use log::info;
@@ -298,36 +298,15 @@ fn check_start(dir: &Path, rules: &ScanRules, want_recursive: bool) -> Option<St
     })
 }
 
-/// `path` as stored on disk: its folder resolved through symlinks and its own name
-/// as the volume keeps it (the last component is not followed). Entries are
-/// compared byte by byte, while a job path may come from config text in another
-/// letter case or Unicode form. `None` if it does not exist.
-fn stored_path(path: &Path) -> Option<PathBuf> {
-    fs::symlink_metadata(path).ok()?;
-    match path.file_name() {
-        Some(_) => {
-            let parent = match path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            let parent = crate::utils::prefer_firmlink_path(fs::canonicalize(parent).ok()?);
-            let name = crate::normalizer::get_actual_file_name(path).ok()?;
-            Some(parent.join(name))
-        }
-        // `/` or ending in `..`: the folder itself.
-        None => Some(crate::utils::prefer_firmlink_path(
-            fs::canonicalize(path).ok()?,
-        )),
-    }
-}
-
 /// Run one job. Renames go through `rename_checked`, so nothing is overwritten.
 pub fn run(job: ScanJob, cell: &RulesCell, opts: ScanOptions, ctl: &dyn WalkControl) -> RunResult {
     let (generation, rules) = cell.snapshot();
     let job = match job {
         ScanJob::Resume(state) => ScanJob::Resume(state),
         other => {
-            let Some(path) = stored_path(other.dir()) else {
+            // Entries are compared byte by byte, while a job path may come from
+            // config text in another letter case or Unicode form.
+            let Some(path) = stored_path(other.dir()).ok() else {
                 return RunResult::default();
             };
             match other {

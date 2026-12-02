@@ -4,7 +4,7 @@ use log::warn;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -128,6 +128,13 @@ pub struct DirectoryResult {
 /// without following symlinks and without opening the item, so a symlink keeps its
 /// own name, a FIFO cannot block, and a cloud placeholder is not downloaded.
 pub fn get_actual_file_name(path: &Path) -> Result<String, NormalizerError> {
+    get_actual_file_name_os(path)?
+        .into_string()
+        .map_err(|_| NormalizerError::Utf8Error)
+}
+
+/// [`get_actual_file_name`] for any name, including one that is not valid UTF-8.
+pub fn get_actual_file_name_os(path: &Path) -> Result<OsString, NormalizerError> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| NormalizerError::InvalidName(path.display().to_string()))?;
 
@@ -172,9 +179,30 @@ pub fn get_actual_file_name(path: &Path) -> Result<String, NormalizerError> {
     let end = start.checked_add(length as usize).ok_or_else(invalid)?;
     let bytes = buf.0.get(start..end).ok_or_else(invalid)?;
     let name = CStr::from_bytes_until_nul(bytes).map_err(|_| invalid())?;
-    name.to_str()
-        .map(str::to_string)
-        .map_err(|_| NormalizerError::Utf8Error)
+    Ok(OsStr::from_bytes(name.to_bytes()).to_os_string())
+}
+
+/// The folder holding `path`, or `.` for a bare name.
+fn parent_or_dot(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// `path` as stored on disk: its folder resolved through symlinks (firmlink form)
+/// and its own name as the volume keeps it (a symlink at the end is not followed).
+/// `/` and paths ending in `..` name no item of their own and are resolved whole.
+pub fn stored_path(path: &Path) -> Result<PathBuf, NormalizerError> {
+    let lookup = |e| NormalizerError::LookupError(path.display().to_string(), e);
+    if path.file_name().is_none() {
+        return fs::canonicalize(path)
+            .map(crate::utils::prefer_firmlink_path)
+            .map_err(lookup);
+    }
+    let name = get_actual_file_name_os(path)?;
+    let parent = fs::canonicalize(parent_or_dot(path)).map_err(lookup)?;
+    Ok(crate::utils::prefer_firmlink_path(parent).join(name))
 }
 
 /// Why a rename was not done.
@@ -414,16 +442,11 @@ fn name_kept(dir: &Path, old_name: &std::ffi::OsStr, new_name: &str, apfs: bool)
 /// item was found at, and a folder on the way that has since been replaced by a
 /// symlink must not lead the rename somewhere else. Such a path counts as gone.
 pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
-    let (Some(dir), Some(old_name)) = (path.parent(), path.file_name()) else {
+    let Some(old_name) = path.file_name() else {
         return RenameOutcome::Gone;
     };
-    let new_path = dir.join(new_name);
-    // A bare name lives in the current folder.
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
+    let new_path = path.with_file_name(new_name);
+    let dir = parent_or_dot(path);
     let source = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if is_gone(&e) => return RenameOutcome::Gone,
@@ -601,26 +624,26 @@ fn single_file(
     } else {
         target_path
     };
-    let actual_name = get_actual_file_name(target_path)?;
+    // A volume's root has no name of its own (getattrlist gives the volume name).
+    if target_path.parent().is_none() {
+        return Ok(None);
+    }
+    // The rename follows no symlink in the path, so start from the real folder.
+    let actual_path = stored_path(target_path)?;
+    let actual_name = actual_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or(NormalizerError::Utf8Error)?;
 
-    if !target.needs_conversion(&actual_name) {
+    if !target.needs_conversion(actual_name) {
         return Ok(None);
     }
 
-    let new_name = target.convert(&actual_name);
-    // The rename follows no symlink in the path, so start from the real folder.
-    let parent = match target_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let parent = crate::utils::prefer_firmlink_path(
-        fs::canonicalize(parent)
-            .map_err(|e| NormalizerError::LookupError(target_path.display().to_string(), e))?,
-    );
-    let actual_path = parent.join(&actual_name);
+    let new_name = target.convert(actual_name);
+    let parent = parent_or_dot(&actual_path);
 
     let outcome = if dry_run {
-        predict_rename(&parent, &actual_path, &new_name)
+        predict_rename(parent, &actual_path, &new_name)
     } else {
         rename_checked(&actual_path, &new_name)
     };
@@ -1087,6 +1110,47 @@ mod tests {
 
         let missing = get_actual_file_name(&temp.path().join("missing")).unwrap_err();
         assert!(missing.is_gone());
+    }
+
+    /// The stored name of the item itself, in a folder resolved through symlinks.
+    #[test]
+    fn stored_path_forms() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        let file = create_nfd_file(&real, "안.txt");
+        std::os::unix::fs::symlink(&real, root.join("lnk")).unwrap();
+        std::os::unix::fs::symlink(&file, real.join("to-file")).unwrap();
+
+        // Typed in NFC through a symlinked folder: the stored NFD name in the real one.
+        assert_eq!(stored_path(&root.join("lnk").join("안.txt")).unwrap(), file);
+        // A symlink at the end keeps its own name.
+        assert_eq!(
+            stored_path(&real.join("to-file")).unwrap(),
+            real.join("to-file")
+        );
+        // Ending in `..`: the folder it leads to.
+        assert_eq!(stored_path(&real.join("..")).unwrap(), root);
+        assert!(stored_path(&real.join("missing")).unwrap_err().is_gone());
+    }
+
+    /// A volume's root has no name of its own to convert.
+    #[test]
+    fn name_mode_on_the_root_does_nothing() {
+        for p in ["/", "/.."] {
+            let p = Path::new(p);
+            assert!(
+                normalize_single_file(p, NormalizationTarget::NFC)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                preview_single_file(p, NormalizationTarget::NFD)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     /// A folder on the way that became a file: the item is gone, not an error.

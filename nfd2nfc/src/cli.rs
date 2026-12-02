@@ -529,7 +529,8 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
     for raw in paths {
         let mut path = resolve_check_path(raw);
         // Judge the name as stored (the watcher sees that), not as typed: the volume
-        // finds an NFD name typed in NFC and the other way round.
+        // finds an NFD name typed in NFC and the other way round. Only the name is
+        // swapped (not `normalizer::stored_path`): the path may not exist yet.
         if path.file_name().is_some()
             && let Ok(stored) = get_actual_file_name(&path)
         {
