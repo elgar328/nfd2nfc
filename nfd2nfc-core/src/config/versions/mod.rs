@@ -58,20 +58,27 @@ pub(super) fn detect_version(table: &toml::Table) -> Result<u32, ConfigError> {
 
 /// The `config_version` written at the top level of `text`, read from the text
 /// itself, for a file that does not parse. Only lines before the first table header
-/// are looked at.
+/// are looked at. The key may be bare or quoted; a number too large for `u64` reads
+/// as `u64::MAX` (newer than any version).
 fn declared_version(text: &str) -> Option<u64> {
+    let keys = [
+        VERSION_KEY.to_string(),
+        format!("\"{VERSION_KEY}\""),
+        format!("'{VERSION_KEY}'"),
+    ];
     text.lines()
         .map(str::trim_start)
         .take_while(|line| !line.starts_with('['))
         .find_map(|line| {
-            let rest = line.strip_prefix(VERSION_KEY)?.trim_start();
-            let rest = rest.strip_prefix('=')?.trim_start();
+            let rest = keys.iter().find_map(|k| line.strip_prefix(k.as_str()))?;
+            let rest = rest.trim_start().strip_prefix('=')?.trim_start();
             let digits: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '_')
                 .filter(|c| *c != '_')
                 .collect();
-            digits.parse().ok()
+            // All digits: parsing fails only when the number is too large.
+            (!digits.is_empty()).then(|| digits.parse().unwrap_or(u64::MAX))
         })
 }
 
@@ -166,10 +173,24 @@ mod tests {
             version_of("# note\n  config_version=1_0 # comment\nbad =\n"),
             Err(ConfigError::TooNew(10))
         ));
+        assert!(matches!(
+            version_of("\"config_version\" = 4\nbad =\n"),
+            Err(ConfigError::TooNew(4))
+        ));
+        assert!(matches!(
+            version_of("'config_version' = 5\nbad =\n"),
+            Err(ConfigError::TooNew(5))
+        ));
+        assert!(matches!(
+            version_of("config_version = 123456789012345678901234567890\n"),
+            Err(ConfigError::TooNew(u64::MAX))
+        ));
         // Not at the top level, or not newer: the parse error stands.
         for text in [
             "[t]\nconfig_version = 9\nbad =\n",
             "config_version = 3\nbad =\n",
+            "config_version = x\nbad =\n",
+            "config_versions = 9\nbad =\n",
             "bad =\n",
         ] {
             assert!(
