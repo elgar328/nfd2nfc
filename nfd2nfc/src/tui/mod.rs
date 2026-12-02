@@ -111,8 +111,8 @@ mod tests {
     }
 
     /// The header, every tab (the Config modals, a Browser converting, Logs with
-    /// entries) and a toast draw at any size, down to an empty terminal, without
-    /// panicking (overflow checks are on in tests).
+    /// entries and still loading) and a toast draw at any size, down to an empty
+    /// terminal, without panicking (overflow checks are on in tests).
     #[test]
     fn draws_at_tiny_sizes() {
         let _lock = terminal::WORKER_TEST_LOCK
@@ -146,6 +146,8 @@ mod tests {
             entry("Watcher started"),
             entry("A message long enough to wrap on a narrow terminal"),
         ]);
+        // Still loading: nothing is read before the tab is shown.
+        let mut not_started_logs = LogsState::new();
         let mut toast = ToastState::new();
         toast.push(
             "A message long enough to wrap".to_string(),
@@ -185,6 +187,7 @@ mod tests {
                         browser.render(f, area, &shared, &mut mouse);
                         converting.render(f, area, &shared, &mut mouse);
                         logs.render(f, area, &shared, &mut mouse);
+                        not_started_logs.render(f, area, &shared, &mut mouse);
                         toast.render(f, area);
                     })
                     .unwrap();

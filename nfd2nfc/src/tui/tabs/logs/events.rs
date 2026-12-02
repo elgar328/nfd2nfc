@@ -167,6 +167,21 @@ mod tests {
         }
     }
 
+    /// Ticks on another tab read nothing (no `log` process is started).
+    #[test]
+    fn nothing_is_read_before_the_tab_is_shown() {
+        let mut state = LogsState::new();
+        let home = SharedState {
+            current_tab: Tab::Home,
+            ..shared()
+        };
+        assert!(state.tick(&home).is_none());
+        assert!(!state.is_started());
+        assert!(state.is_loading());
+        let out = draw(&mut state);
+        assert!(out.contains("Loading logs..."), "{out}");
+    }
+
     /// The text of a toast `action`, if it is one.
     fn toast(action: Option<Action>) -> Option<String> {
         match action {

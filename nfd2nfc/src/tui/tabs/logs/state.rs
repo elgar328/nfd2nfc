@@ -212,6 +212,8 @@ pub struct LogsState {
     /// The entry at entries[0] has absolute index = next_entry_index - entries.len().
     next_entry_index: usize,
 
+    /// Reading has started (`start`): the first time the tab was shown.
+    started: bool,
     /// The result of reading past logs, until it has come. A channel of its own: a
     /// reading thread that ends without a result disconnects it.
     history: Option<Receiver<History>>,
@@ -234,12 +236,53 @@ impl std::fmt::Debug for LogsState {
             .field("scroll_offset", &self.scroll_offset)
             .field("auto_scroll", &self.auto_scroll)
             .field("is_initial_loading", &self.is_initial_loading)
+            .field("started", &self.started)
             .finish()
     }
 }
 
 impl LogsState {
+    /// Nothing is read until `start`.
     pub fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            scroll_offset: 0,
+            auto_scroll: true,
+            line_cache: LineCache::new(),
+            is_initial_loading: true,
+            history_error: None,
+            stream_error: None,
+            visible_height: 0,
+            log_rows: Rect::default(),
+            next_entry_index: 0,
+            started: false,
+            history: None,
+            live: None,
+            log_stream: None,
+            history_cutoff: None,
+            stream_notice: None,
+        }
+    }
+
+    /// The toast for why new entries stopped, once.
+    pub fn take_stream_notice(&mut self) -> Option<String> {
+        self.stream_notice.take()
+    }
+
+    /// Start reading, once: the stream first, so no entry falls between it and the
+    /// past logs (`merge_initial` drops what both have), then `log show` on a thread
+    /// of its own.
+    pub fn start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+
+        match LogStream::start(Stdio::null()) {
+            Ok((stream, entries)) => self.follow(stream, entries),
+            Err(e) => self.stream_failed(format!("New logs not shown: {e}"), e),
+        }
+
         // Initial load thread. If it cannot be started, the sender is dropped with it
         // and the history channel reports that as an error.
         let (history_tx, history_rx) = mpsc::channel();
@@ -248,17 +291,7 @@ impl LogsState {
             .spawn(move || {
                 let _ = history_tx.send(load_all_logs());
             });
-
-        let mut state = Self {
-            history: Some(history_rx),
-            ..Self::empty()
-        };
-
-        match LogStream::start(Stdio::null()) {
-            Ok((stream, entries)) => state.follow(stream, entries),
-            Err(e) => state.stream_failed(format!("New logs not shown: {e}"), e),
-        }
-        state
+        self.history = Some(history_rx);
     }
 
     /// Read `entries` of `stream` on a thread of its own. It ends when the stream is
@@ -288,32 +321,6 @@ impl LogsState {
     fn stream_failed(&mut self, notice: String, reason: String) {
         self.stream_notice = Some(notice);
         self.stream_error = Some(reason);
-    }
-
-    /// The toast for why new entries stopped, once.
-    pub fn take_stream_notice(&mut self) -> Option<String> {
-        self.stream_notice.take()
-    }
-
-    /// Nothing read and nothing to read.
-    fn empty() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            scroll_offset: 0,
-            auto_scroll: true,
-            line_cache: LineCache::new(),
-            is_initial_loading: true,
-            history_error: None,
-            stream_error: None,
-            visible_height: 0,
-            log_rows: Rect::default(),
-            next_entry_index: 0,
-            history: None,
-            live: None,
-            log_stream: None,
-            history_cutoff: None,
-            stream_notice: None,
-        }
     }
 
     /// With these entries as the loaded history, and no `log` process.
@@ -361,9 +368,10 @@ impl LogsState {
         let (history_tx, history_rx) = mpsc::channel();
         let (live_tx, live_rx) = mpsc::channel();
         let state = Self {
+            started: true,
             history: Some(history_rx),
             live: Some(live_rx),
-            ..Self::empty()
+            ..Self::new()
         };
         (state, history_tx, live_tx)
     }
@@ -552,6 +560,13 @@ impl LogsState {
         }
     }
 
+    /// Whether `start` has run.
+    #[cfg(test)]
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// Until past logs are read, also before reading has started.
     pub fn is_loading(&self) -> bool {
         self.is_initial_loading
     }
