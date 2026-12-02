@@ -77,21 +77,25 @@ pub fn render_pattern_modal(
     let input_inner = input_block.inner(chunks[0]);
     let (text, cursor_col) = modal.input.visible(input_inner.width as usize);
     f.render_widget(Paragraph::new(text).block(input_block), chunks[0]);
-    f.set_cursor_position(Position::new(
-        input_inner.x + cursor_col as u16,
-        input_inner.y,
-    ));
+    // No room for the text (a tiny terminal): no cursor.
+    if input_inner.width > 0 && input_inner.height > 0 {
+        f.set_cursor_position(Position::new(
+            input_inner.x + cursor_col as u16,
+            input_inner.y,
+        ));
+    }
 
     let gray = Style::default().fg(Color::Gray);
-    let description = match &validation {
-        Ok(PatternKind::Name) | Err(_) if modal.input.value().trim().is_empty() => {
-            "Enter a name (e.g. *.app) or a path starting with / or ~/."
+    let description = if modal.input.value().trim().is_empty() {
+        "Enter a name (e.g. *.app) or a path starting with / or ~/."
+    } else {
+        match &validation {
+            Ok(PatternKind::Name) => {
+                "Name pattern: protects any item with a matching name, and everything inside it."
+            }
+            Ok(PatternKind::Path) => "Path pattern: protects this folder and everything inside it.",
+            Err(_) => "",
         }
-        Ok(PatternKind::Name) => {
-            "Name pattern: protects any item with a matching name, and everything inside it."
-        }
-        Ok(PatternKind::Path) => "Path pattern: protects this folder and everything inside it.",
-        Err(_) => "",
     };
     f.render_widget(
         Paragraph::new(description)

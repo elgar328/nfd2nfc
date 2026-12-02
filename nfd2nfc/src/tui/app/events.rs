@@ -79,6 +79,12 @@ impl MouseState {
         self.areas.iter().find(|area| area.rect.contains(pos))
     }
 
+    /// The key of the area at a position (tests).
+    #[cfg(test)]
+    pub fn key_at(&self, x: u16, y: u16) -> Option<KeyCode> {
+        self.area_at(x, y).map(|area| area.action)
+    }
+
     /// Records a click and returns whether it forms a double-click with the previous one.
     fn detect_double_click(&mut self, x: u16, y: u16, now: Instant) -> bool {
         let is_double = self

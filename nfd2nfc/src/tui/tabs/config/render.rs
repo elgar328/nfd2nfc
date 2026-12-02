@@ -50,7 +50,7 @@ use nfd2nfc_core::utils::abbreviate_home_path;
 use std::path::Path;
 
 const PROTECT_SUFFIX: &str =
-    "never renamed: by the watcher, and by Browser/CLI conversion while Protect is on.";
+    "never renamed by the watcher, or by Browser/CLI conversion while Protect is on.";
 
 fn path_description(idx: usize, entries: &[PathEntry]) -> String {
     let entry = &entries[idx];
@@ -329,13 +329,19 @@ fn render_paths(
 
     f.render_stateful_widget(table, table_area, &mut state.table_state);
 
-    // Clicking the Action header cycles the action ('t' key)
-    if register {
+    // Clicking the Action header cycles the action ('t' key): only where the header
+    // is drawn, within its column (narrow on a small terminal).
+    if register && table_area.height > 0 {
         let col_rects = Layout::horizontal(widths)
             .spacing(COLUMN_SPACING)
             .split(table_area);
-        let action_rect = Rect::new(col_rects[2].x, table_area.y, ACTION_HEADER.len() as u16, 1);
-        mouse.add(action_rect, KeyCode::Char('t'));
+        let width = (ACTION_HEADER.len() as u16).min(col_rects[2].width);
+        if width > 0 {
+            mouse.add(
+                Rect::new(col_rects[2].x, table_area.y, width, 1),
+                KeyCode::Char('t'),
+            );
+        }
     }
 
     if let (Some(text), Some(area)) = (description, desc_area) {
@@ -530,6 +536,31 @@ mod tests {
         let out = draw_at(&mut state, width, 24);
         // In the path box and in the list.
         assert_eq!(out.matches("TAIL").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn action_header_click_stays_in_its_column() {
+        let mut state = ConfigState::from_config(Config::default());
+        state.config.paths.push(PathEntry::new(
+            std::path::PathBuf::from("/tmp"),
+            PathAction::WatchTopLevel,
+        ));
+        let action_cells = |state: &mut ConfigState, width: u16, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut mouse = MouseState::default();
+            terminal
+                .draw(|f| render(state, f, f.area(), &shared(), &mut mouse))
+                .unwrap();
+            (0..width)
+                .flat_map(|x| (0..height).map(move |y| (x, y)))
+                .filter(|&(x, y)| mouse.key_at(x, y) == Some(KeyCode::Char('t')))
+                .count()
+        };
+        // The table is 40 wide: the Action column gets 4 columns.
+        assert_eq!(action_cells(&mut state, 42, 24), 4);
+        assert_eq!(action_cells(&mut state, 80, 24), ACTION_HEADER.len());
+        // No room for the table: no header to click.
+        assert_eq!(action_cells(&mut state, 80, 2), 0);
     }
 
     #[test]

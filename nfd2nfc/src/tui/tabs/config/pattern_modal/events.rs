@@ -27,6 +27,14 @@ pub fn handle_pattern_modal_key(
                 return (None, None);
             }
             let value = modal.input.value().trim().to_string();
+            // Nothing changed: just close (no toast, no "[unsaved]"). Patterns are
+            // stored trimmed.
+            if let Some(i) = modal.editing
+                && config.protect.get(i).is_some_and(|p| p.raw == value)
+            {
+                modal.close();
+                return (None, None);
+            }
             let (result, message) = match modal.editing {
                 Some(i) => (PatternModalResult::Edit(i, value), "Pattern updated"),
                 None => (PatternModalResult::Add(value), "Pattern added"),
@@ -44,5 +52,27 @@ pub fn handle_pattern_modal_key(
             modal.input.handle_key(other);
             (None, None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::text_input::TextInput;
+
+    #[test]
+    fn saving_an_unchanged_pattern_just_closes() {
+        let config = Config::default();
+        let mut modal = PatternModalState::default();
+        modal.open_edit(0, &config.protect[0].raw);
+        let (action, result) = handle_pattern_modal_key(&mut modal, &config, KeyCode::Enter);
+        assert!(action.is_none() && result.is_none());
+        assert!(!modal.show);
+
+        modal.open_edit(0, &config.protect[0].raw);
+        modal.input = TextInput::new("*.changed");
+        let (action, result) = handle_pattern_modal_key(&mut modal, &config, KeyCode::Enter);
+        assert!(action.is_some());
+        assert!(matches!(result, Some(PatternModalResult::Edit(0, ref raw)) if raw == "*.changed"));
     }
 }
