@@ -15,6 +15,8 @@ use crate::tui::tabs::Tab;
 pub enum ClickResult {
     DoubleClick,
     AreaAction(KeyCode),
+    /// A quick second click on a shortcut that is not repeated (see `repeats_on_click`).
+    Ignored,
     PassThrough,
 }
 
@@ -32,7 +34,29 @@ const DOUBLE_CLICK_THRESHOLD_MS: u128 = 300;
 #[derive(Default)]
 pub struct MouseState {
     areas: Vec<ClickableArea>,
+    /// The last click outside any area, for double-click detection.
     last_click: Option<(u16, u16, Instant)>,
+    /// The last click on an area, to tell a quick second click on it.
+    last_area_click: Option<(Rect, Instant)>,
+}
+
+/// Whether a quick second click on a shortcut repeats it: only for moving through a
+/// list. Others (delete, cycle, save, …) are ignored, as a double-click would
+/// otherwise do them twice.
+fn repeats_on_click(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+    )
+}
+
+fn within_double_click(since: Instant, now: Instant) -> bool {
+    now.duration_since(since).as_millis() < DOUBLE_CLICK_THRESHOLD_MS
 }
 
 impl MouseState {
@@ -44,20 +68,17 @@ impl MouseState {
         self.areas.push(ClickableArea { rect, action });
     }
 
-    pub fn find_at(&self, x: u16, y: u16) -> Option<&KeyCode> {
+    fn area_at(&self, x: u16, y: u16) -> Option<&ClickableArea> {
         let pos = Position { x, y };
-        self.areas
-            .iter()
-            .find(|area| area.rect.contains(pos))
-            .map(|area| &area.action)
+        self.areas.iter().find(|area| area.rect.contains(pos))
     }
 
     /// Records a click and returns whether it forms a double-click with the previous one.
     fn detect_double_click(&mut self, x: u16, y: u16) -> bool {
         let now = Instant::now();
-        let is_double = self.last_click.is_some_and(|(lx, ly, lt)| {
-            lx == x && ly == y && now.duration_since(lt).as_millis() < DOUBLE_CLICK_THRESHOLD_MS
-        });
+        let is_double = self
+            .last_click
+            .is_some_and(|(lx, ly, lt)| lx == x && ly == y && within_double_click(lt, now));
 
         self.last_click = if is_double { None } else { Some((x, y, now)) };
         is_double
@@ -85,11 +106,24 @@ impl MouseState {
         all_spans
     }
 
+    /// Shortcut areas come first, so clicking one twice quickly is not taken for a
+    /// double-click elsewhere.
     pub fn resolve_click(&mut self, x: u16, y: u16) -> ClickResult {
+        if let Some(area) = self.area_at(x, y).cloned() {
+            let now = Instant::now();
+            let again = self
+                .last_area_click
+                .is_some_and(|(rect, t)| rect == area.rect && within_double_click(t, now));
+            self.last_area_click = Some((area.rect, now));
+            self.last_click = None;
+            if again && !repeats_on_click(area.action) {
+                return ClickResult::Ignored;
+            }
+            return ClickResult::AreaAction(area.action);
+        }
+        self.last_area_click = None;
         if self.detect_double_click(x, y) {
             ClickResult::DoubleClick
-        } else if let Some(action) = self.find_at(x, y).cloned() {
-            ClickResult::AreaAction(action)
         } else {
             ClickResult::PassThrough
         }
@@ -167,6 +201,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                     handle_key(app, action);
                 }
             }
+            ClickResult::Ignored => {}
             ClickResult::PassThrough => dispatch_click(app, x, y),
         },
         MouseEventKind::ScrollUp => dispatch_scroll(app, ScrollDirection::Up),
@@ -268,5 +303,56 @@ pub fn process_action(app: &mut App, action: Action) {
             let label = app.config.view.label();
             app.show_toast(format!("{label}: changes cancelled"), false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clicks(mouse: &mut MouseState, x: u16, y: u16) -> [ClickResult; 2] {
+        [mouse.resolve_click(x, y), mouse.resolve_click(x, y)]
+    }
+
+    #[test]
+    fn quick_clicks_on_a_navigation_shortcut_repeat_it() {
+        let mut mouse = MouseState::default();
+        mouse.add(Rect::new(0, 0, 1, 1), KeyCode::Down);
+        assert!(matches!(
+            clicks(&mut mouse, 0, 0),
+            [
+                ClickResult::AreaAction(KeyCode::Down),
+                ClickResult::AreaAction(KeyCode::Down)
+            ]
+        ));
+    }
+
+    #[test]
+    fn quick_clicks_on_other_shortcuts_act_once() {
+        let mut mouse = MouseState::default();
+        mouse.add(Rect::new(0, 0, 6, 1), KeyCode::Char('d'));
+        mouse.add(Rect::new(10, 0, 4, 1), KeyCode::Char('s'));
+        assert!(matches!(
+            clicks(&mut mouse, 1, 0),
+            [
+                ClickResult::AreaAction(KeyCode::Char('d')),
+                ClickResult::Ignored
+            ]
+        ));
+        // Another area right after counts as a new click.
+        assert!(matches!(
+            mouse.resolve_click(11, 0),
+            ClickResult::AreaAction(KeyCode::Char('s'))
+        ));
+    }
+
+    #[test]
+    fn quick_clicks_outside_areas_are_a_double_click() {
+        let mut mouse = MouseState::default();
+        mouse.add(Rect::new(0, 0, 1, 1), KeyCode::Down);
+        assert!(matches!(
+            clicks(&mut mouse, 5, 5),
+            [ClickResult::PassThrough, ClickResult::DoubleClick]
+        ));
     }
 }

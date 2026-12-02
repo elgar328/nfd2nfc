@@ -77,7 +77,7 @@ pub fn render(
                 Span::styled("U", key_style()),
                 Span::styled("p", label_style()),
             ],
-            Some(KeyCode::Char('u')),
+            Some(KeyCode::PageUp),
         ),
         (vec![Span::styled("/", label_style())], None),
         (
@@ -85,7 +85,7 @@ pub fn render(
                 Span::styled("D", key_style()),
                 Span::styled("own", label_style()),
             ],
-            Some(KeyCode::Char('d')),
+            Some(KeyCode::PageDown),
         ),
         gap(),
         shortcut("T", "op", KeyCode::Char('t')),
