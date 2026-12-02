@@ -679,6 +679,49 @@ fn convert_dry_run_matches_conversion() {
         "--json",
     ]);
     assert_eq!(again["count"], 0);
+    let out = home.run(&["convert", "~/w", "--mode", "recursive", "--dry-run"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("Nothing to convert.\n"), "{stdout}");
+    fs::create_dir(home.join("empty")).unwrap();
+    let out = home.run(&["convert", "~/empty", "--mode", "recursive"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Nothing to convert.\n"
+    );
+}
+
+/// A path that cannot be reached is reported as such, not as missing; a file where a
+/// folder was expected on the way is missing.
+#[test]
+fn convert_inaccessible_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let locked = home.join("locked");
+    fs::create_dir_all(locked.join("inner")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let errors: Vec<String> = ["name", "top_level", "recursive"]
+        .iter()
+        .map(|mode| {
+            let out = home.run(&["convert", "~/locked/inner", "--mode", mode, "--dry-run"]);
+            assert_eq!(out.status.code(), Some(1), "{mode}");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        })
+        .collect();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    for err in errors {
+        assert!(
+            err.contains("Cannot access ~/locked/inner: Permission denied"),
+            "{err}"
+        );
+        assert!(!err.contains("does not exist"), "{err}");
+    }
+
+    fs::write(home.join("f"), "").unwrap();
+    for mode in ["name", "recursive"] {
+        let err = home.fails(&["convert", "~/f/x", "--mode", mode]);
+        assert!(err.contains("Path does not exist: ~/f/x"), "{err}");
+    }
 }
 
 /// Folder modes refuse a file and point at Name mode, also in dry runs.

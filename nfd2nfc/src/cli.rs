@@ -1353,14 +1353,16 @@ fn cmd_convert(
 
     // Name mode renames a symlink itself, so a link to a missing item counts too;
     // folder modes work on what the path leads to.
-    let found = match mode_val {
-        ConvertMode::Name => fs::symlink_metadata(&expanded).is_ok(),
-        ConvertMode::TopLevel | ConvertMode::Recursive => expanded.exists(),
-    };
-    if !found {
-        return Err(format!("Path does not exist: {}", path).into());
+    let meta = match mode_val {
+        ConvertMode::Name => fs::symlink_metadata(&expanded),
+        ConvertMode::TopLevel | ConvertMode::Recursive => fs::metadata(&expanded),
     }
-    if !matches!(mode_val, ConvertMode::Name) && !expanded.is_dir() {
+    .map_err(|e| match e.raw_os_error() {
+        // Gone, or a file where a folder was expected on the way.
+        Some(libc::ENOENT | libc::ENOTDIR) => format!("Path does not exist: {path}"),
+        _ => format!("Cannot access {path}: {e}"),
+    })?;
+    if !matches!(mode_val, ConvertMode::Name) && !meta.is_dir() {
         return Err(
             format!("Not a directory: {path}; use --mode name to convert its own name").into(),
         );
@@ -1515,7 +1517,7 @@ fn print_report(
     dry_run: bool,
 ) {
     if done.is_empty() && errors.is_empty() {
-        println!("No files need conversion.");
+        println!("Nothing to convert.");
         return;
     }
     if !done.is_empty() {
