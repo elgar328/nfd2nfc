@@ -280,8 +280,10 @@ pub fn render(
     ];
 
     // Row 1: a running conversion, or the protect notice (if any); row 2: options.
-    // The area height stays 2 lines.
+    // The area is 2 lines high, or none on a small terminal: then neither is drawn
+    // (the shortcut bar is drawn there).
     let notice = match &state.converting {
+        _ if options_area.height < 2 => None,
         Some(job) => {
             // The name is cut to keep the seconds in view.
             let prefix = "◐ Converting ";
@@ -305,11 +307,10 @@ pub fn render(
             Rect::new(options_area.x, options_area.y, options_area.width, 1),
         );
     }
-    let options_row = Rect::new(
-        options_area.x,
-        options_area.y + options_area.height.saturating_sub(1),
-        options_area.width,
-        1,
-    );
+    let options_row = Rect {
+        y: options_area.bottom().saturating_sub(1),
+        height: options_area.height.min(1),
+        ..options_area
+    };
     render_centered_options(option_items, options_row, f, mouse);
 }

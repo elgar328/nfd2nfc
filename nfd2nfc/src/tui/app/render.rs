@@ -78,7 +78,7 @@ pub fn render_header(f: &mut Frame, area: Rect, shared: &SharedState, mouse: &mu
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    // Build tab items — add_shortcuts registers click areas and returns spans
+    // Build tab items — add_shortcuts_within registers click areas and returns spans
     let mut items: Vec<(Vec<Span>, Option<crossterm::event::KeyCode>)> = Vec::new();
     // Leading space to match original Tabs widget padding
     items.push((vec![Span::raw(" ")], None));
@@ -106,11 +106,15 @@ pub fn render_header(f: &mut Frame, area: Rect, shared: &SharedState, mouse: &mu
         result
     }));
 
-    let spans = mouse.add_shortcuts(items, inner.x, inner.y);
+    // One row inside the borders: nothing (drawn or clickable) without one.
+    let tabs_row = Rect {
+        height: inner.height.min(1),
+        ..inner
+    };
+    let spans = mouse.add_shortcuts_within(items, inner.x, inner.y, tabs_row);
 
     // Render tabs directly using the same spans used for click areas
-    let tabs_line = Paragraph::new(Line::from(spans));
-    f.render_widget(tabs_line, Rect::new(inner.x, inner.y, inner.width, 1));
+    f.render_widget(Paragraph::new(Line::from(spans)), tabs_row);
 }
 
 fn draw_content(f: &mut Frame, app: &mut App) {
@@ -121,5 +125,60 @@ fn draw_content(f: &mut Frame, app: &mut App) {
         Tab::Config => app.config.render(f, area, &shared, &mut app.mouse_state),
         Tab::Logs => app.logs.render(f, area, &shared, &mut app.mouse_state),
         Tab::Browser => app.browser.render(f, area, &shared, &mut app.mouse_state),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn header_tab_areas_stay_inside_the_header() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        let mut mouse = MouseState::default();
+        let shared = SharedState {
+            watcher_running: true,
+            watcher_waiting: false,
+            watcher_stream_down: false,
+            pending_operation: None,
+            current_tab: Tab::Home,
+        };
+        terminal
+            .draw(|f| render_header(f, f.area(), &shared, &mut mouse))
+            .unwrap();
+        assert_eq!(mouse.key_at(2, 1), Some(KeyCode::Char('1')));
+        // The right border and beyond: nothing (the tabs that do not fit are cut).
+        for x in 19..40 {
+            assert_eq!(mouse.key_at(x, 1), None, "x = {x}");
+        }
+        for (x, y) in (0..40).flat_map(|x| (0..3).map(move |y| (x, y))) {
+            assert_ne!(mouse.key_at(x, y), Some(KeyCode::Char('4')));
+        }
+        mouse.assert_areas_match(terminal.backend().buffer());
+    }
+
+    #[test]
+    fn header_without_an_inner_row_draws_no_tabs() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 2)).unwrap();
+        let mut mouse = MouseState::default();
+        let shared = SharedState {
+            watcher_running: true,
+            watcher_waiting: false,
+            watcher_stream_down: false,
+            pending_operation: None,
+            current_tab: Tab::Home,
+        };
+        terminal
+            .draw(|f| render_header(f, f.area(), &shared, &mut mouse))
+            .unwrap();
+        // Not drawn over the bottom border, and nothing to click.
+        let buffer = terminal.backend().buffer();
+        let bottom: String = (0..40).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert!(!bottom.contains("Home"), "{bottom}");
+        for (x, y) in (0..40).flat_map(|x| (0..2).map(move |y| (x, y))) {
+            assert_eq!(mouse.key_at(x, y), None, "({x}, {y})");
+        }
     }
 }

@@ -110,6 +110,64 @@ mod tests {
         }
     }
 
+    /// At every size, what can be clicked is what is drawn there: no two click areas
+    /// overlap, and each shows its own text (header, Browser with its options and a
+    /// protect notice, both Config views and the Add Path modal, which hides the
+    /// header).
+    #[test]
+    fn click_areas_match_what_is_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("\u{1100}\u{1161}.txt"), "").unwrap();
+        let mut browser = BrowserState::new();
+        browser.config_path = dir.path().join("config.toml");
+        std::fs::write(&browser.config_path, "protect_patterns = [\"a\"]\n").unwrap();
+        browser.reload_rules();
+        browser.dir_browser.enter_directory(dir.path());
+        browser.dir_browser.list_state.select(Some(1));
+        browser.mode = BrowserMode::TopLevel;
+        let mut config = Config::default();
+        config
+            .paths
+            .push(PathEntry::new(dir.path().to_path_buf(), PathAction::Watch));
+        let mut config = ConfigState::from_config(config);
+        config.modal.browser.enter_directory(dir.path());
+        config.modal.browser.list_state.select(Some(1));
+
+        for width in (20..=120).step_by(5) {
+            for height in 1..=40 {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                for step in 0..4 {
+                    config.view = if step == 1 {
+                        ConfigView::Protect
+                    } else {
+                        ConfigView::Paths
+                    };
+                    config.modal.show = step == 2;
+                    let mut mouse = MouseState::default();
+                    terminal
+                        .draw(|f| {
+                            let layout = app::render::layout(f.area());
+                            let tab = if step == 3 { Tab::Browser } else { Tab::Config };
+                            let shared = shared(tab);
+                            // Not under the modal, which covers the header too (its
+                            // keys go to the modal then).
+                            if step != 2 {
+                                app::render::render_header(f, layout.header, &shared, &mut mouse);
+                            }
+                            if step == 3 {
+                                browser.render(f, layout.content, &shared, &mut mouse);
+                            } else {
+                                config.render(f, layout.content, &shared, &mut mouse);
+                            }
+                        })
+                        .unwrap();
+                    mouse.assert_areas_match(terminal.backend().buffer());
+                }
+            }
+        }
+    }
+
     /// The header, every tab (the Config modals, a Browser converting, Logs with
     /// entries and still loading) and a toast draw at any size, down to an empty
     /// terminal, without panicking (overflow checks are on in tests).

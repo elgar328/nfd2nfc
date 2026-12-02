@@ -27,6 +27,9 @@ pub enum ClickResult {
 pub struct ClickableArea {
     pub rect: Rect,
     pub action: KeyCode,
+    /// The text drawn where the area is, when registered with it (tests).
+    #[cfg(test)]
+    pub label: Option<String>,
 }
 
 /// Double-click threshold in milliseconds
@@ -72,7 +75,44 @@ impl MouseState {
     }
 
     pub fn add(&mut self, rect: Rect, action: KeyCode) {
-        self.areas.push(ClickableArea { rect, action });
+        self.areas.push(ClickableArea {
+            rect,
+            action,
+            #[cfg(test)]
+            label: None,
+        });
+    }
+
+    /// Assert that no two areas overlap and that each area registered with its text
+    /// shows that text in `buffer` (nothing drawn over it, nothing beyond it).
+    #[cfg(test)]
+    pub fn assert_areas_match(&self, buffer: &ratatui::buffer::Buffer) {
+        for (i, a) in self.areas.iter().enumerate() {
+            for b in &self.areas[i + 1..] {
+                assert!(
+                    !a.rect.intersects(b.rect),
+                    "{:?} and {:?} overlap",
+                    a.action,
+                    b.action
+                );
+            }
+            assert_eq!(a.rect.intersection(buffer.area), a.rect, "{a:?} off screen");
+            let Some(label) = &a.label else {
+                continue;
+            };
+            let mut shown = String::new();
+            let mut skip = 0;
+            for x in a.rect.left()..a.rect.right() {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let symbol = buffer[(x, a.rect.y)].symbol();
+                skip = symbol.width().saturating_sub(1);
+                shown.push_str(symbol);
+            }
+            assert_eq!(&shown, label, "{a:?}");
+        }
     }
 
     fn area_at(&self, x: u16, y: u16) -> Option<&ClickableArea> {
@@ -96,20 +136,9 @@ impl MouseState {
         is_double
     }
 
-    /// Register click areas from a list of (spans, optional key) items,
-    /// automatically computing x positions from span widths.
+    /// Register click areas for (spans, optional key) items laid out from `start_x` on
+    /// row `y`, cut to `clip` (what is drawn) so nothing outside it reacts to a click.
     /// Returns the flattened spans for rendering.
-    pub fn add_shortcuts<'a>(
-        &mut self,
-        items: Vec<(Vec<Span<'a>>, Option<KeyCode>)>,
-        start_x: u16,
-        y: u16,
-    ) -> Vec<Span<'a>> {
-        self.add_shortcuts_within(items, start_x, y, Rect::new(0, 0, u16::MAX, u16::MAX))
-    }
-
-    /// [`Self::add_shortcuts`] for items drawn only within `clip`: the areas are cut
-    /// to it, so nothing outside what is drawn reacts to a click.
     pub fn add_shortcuts_within<'a>(
         &mut self,
         items: Vec<(Vec<Span<'a>>, Option<KeyCode>)>,
@@ -126,6 +155,10 @@ impl MouseState {
                 && !rect.is_empty()
             {
                 self.add(rect, key);
+                #[cfg(test)]
+                if let Some(area) = self.areas.last_mut() {
+                    area.label = Some(text_within(&spans, rect.x - x, rect.width));
+                }
             }
             x += width;
             all_spans.extend(spans);
@@ -160,6 +193,22 @@ impl MouseState {
             ClickResult::PassThrough
         }
     }
+}
+
+/// The characters of `spans` from column `skip` within `width` columns (tests).
+#[cfg(test)]
+fn text_within(spans: &[Span], skip: u16, width: u16) -> String {
+    let (start, end) = (usize::from(skip), usize::from(skip) + usize::from(width));
+    let mut col = 0;
+    let mut out = String::new();
+    for c in spans.iter().flat_map(|s| s.content.chars()) {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if col >= start && col + w <= end {
+            out.push(c);
+        }
+        col += w;
+    }
+    out
 }
 
 // ─────────────────────────────────────────────────────────────

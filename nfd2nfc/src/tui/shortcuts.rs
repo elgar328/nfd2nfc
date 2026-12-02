@@ -42,7 +42,10 @@ impl<'a> ShortcutBlock<'a> {
         let bottom_y = area.bottom().saturating_sub(1);
         let base_x = area.x + 1;
 
-        let shortcut_spans = mouse.add_shortcuts(self.items, base_x, bottom_y);
+        // The bottom title is drawn inside the borders on the last row (nothing of
+        // it when the area has no rows: `bottom_y` then is the row above).
+        let bar = Rect::new(base_x, bottom_y, area.width.saturating_sub(2), 1).intersection(area);
+        let shortcut_spans = mouse.add_shortcuts_within(self.items, base_x, bottom_y, bar);
         let shortcuts = Line::from(shortcut_spans);
 
         let mut block = Block::default()
@@ -56,8 +59,9 @@ impl<'a> ShortcutBlock<'a> {
         let inner = block.inner(area);
         f.render_widget(block, area);
 
-        // Draw clickable title items centered on the top border.
-        if let Some(items) = self.title_items {
+        // Draw clickable title items centered on the top border (not where it is
+        // also the bottom one, which holds the shortcuts).
+        if let Some(items) = self.title_items.filter(|_| area.height >= 2) {
             let width: u16 = items
                 .iter()
                 .flat_map(|(spans, _)| spans.iter())
@@ -65,11 +69,9 @@ impl<'a> ShortcutBlock<'a> {
                 .sum();
             let available = area.width.saturating_sub(2);
             let x = area.x + 1 + available.saturating_sub(width) / 2;
-            let spans = mouse.add_shortcuts(items, x, area.y);
-            f.render_widget(
-                Paragraph::new(Line::from(spans)),
-                Rect::new(x, area.y, width.min(available), 1),
-            );
+            let drawn = Rect::new(x, area.y, width.min(available), 1).intersection(area);
+            let spans = mouse.add_shortcuts_within(items, x, area.y, drawn);
+            f.render_widget(Paragraph::new(Line::from(spans)), drawn);
         }
         inner
     }
@@ -153,12 +155,15 @@ pub fn render_centered_options(
         .map(|s| s.content.width() as u16)
         .sum();
     let x_start = area.x + (area.width.saturating_sub(total_width)) / 2;
-    let spans = mouse.add_shortcuts_within(items, x_start, area.y, area);
-    let para = Paragraph::new(Line::from(spans));
-    f.render_widget(
-        para,
-        Rect::new(x_start, area.y, total_width.min(area.width), 1),
+    // On the first row of the area; nothing in an area without rows.
+    let drawn = Rect::new(
+        x_start,
+        area.y,
+        total_width.min(area.width),
+        area.height.min(1),
     );
+    let spans = mouse.add_shortcuts_within(items, x_start, area.y, drawn);
+    f.render_widget(Paragraph::new(Line::from(spans)), drawn);
 }
 
 /// Single space separator.
@@ -175,6 +180,35 @@ pub fn gap() -> (Vec<Span<'static>>, Option<KeyCode>) {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn block_shortcut_areas_stay_inside_the_block() {
+        let a = Some(KeyCode::Char('a'));
+        let long = || vec![(vec![Span::raw("x".repeat(20))], Some(KeyCode::Char('a')))];
+        let draw = |title: bool| {
+            let mut terminal = Terminal::new(TestBackend::new(30, 5)).unwrap();
+            let mut mouse = MouseState::default();
+            terminal
+                .draw(|f| {
+                    let block = ShortcutBlock::new(Line::from("t"));
+                    let block = if title {
+                        block.title_items(long())
+                    } else {
+                        block.items(long())
+                    };
+                    block.render(f, Rect::new(2, 0, 10, 5), &mut mouse);
+                })
+                .unwrap();
+            mouse
+        };
+        // Drawn from column 3 to 10, inside the borders of a block at 2..12.
+        let bar = draw(false);
+        assert_eq!((bar.key_at(3, 4), bar.key_at(10, 4)), (a, a));
+        assert_eq!((bar.key_at(11, 4), bar.key_at(20, 4)), (None, None));
+        let title = draw(true);
+        assert_eq!((title.key_at(3, 0), title.key_at(10, 0)), (a, a));
+        assert_eq!((title.key_at(11, 0), title.key_at(20, 0)), (None, None));
+    }
 
     #[test]
     fn centered_option_areas_stay_in_their_area() {

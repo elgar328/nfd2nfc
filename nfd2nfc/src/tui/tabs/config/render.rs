@@ -539,6 +539,27 @@ mod tests {
     }
 
     #[test]
+    fn add_path_modal_clicks_stay_in_the_modal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ConfigState::from_config(Config::default());
+        state.modal.show = true;
+        state.modal.browser.enter_directory(dir.path());
+        let (width, height) = (30, 24);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut mouse = MouseState::default();
+        terminal
+            .draw(|f| render(&mut state, f, f.area(), &shared(), &mut mouse))
+            .unwrap();
+        let modal = crate::tui::tabs::config::modal::modal_area(Rect::new(0, 0, width, height));
+        let outside = (0..width)
+            .flat_map(|x| (0..height).map(move |y| (x, y)))
+            .filter(|&(x, y)| !modal.contains(ratatui::layout::Position { x, y }));
+        for (x, y) in outside {
+            assert_eq!(mouse.key_at(x, y), None, "({x}, {y})");
+        }
+    }
+
+    #[test]
     fn action_header_click_stays_in_its_column() {
         let mut state = ConfigState::from_config(Config::default());
         state.config.paths.push(PathEntry::new(
