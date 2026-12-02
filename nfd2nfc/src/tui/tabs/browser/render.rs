@@ -29,9 +29,9 @@ pub fn render(
     _shared: &SharedState,
     mouse: &mut MouseState,
 ) {
-    // Hide Convert button for Parent and ASCII file selections
+    // Hide Convert button for Parent and files with nothing to convert
     let kind = state.dir_browser.selection_kind();
-    let hide_convert = matches!(kind, SelectionKind::Parent | SelectionKind::FileAscii);
+    let hide_convert = matches!(kind, SelectionKind::Parent | SelectionKind::FileInvariant);
 
     // While a conversion runs, Convert and the options cannot be used.
     let busy = state.converting.is_some();
@@ -119,7 +119,7 @@ pub fn render(
                     Span::styled(entry.name.clone(), style),
                 ];
 
-                if entry.form != UnicodeForm::ASCII {
+                if entry.form != UnicodeForm::Invariant {
                     let is_selected = selected_idx == Some(i);
                     let badge_style = if is_selected {
                         Style::default().fg(entry.form.color()).bg(Color::DarkGray)

@@ -7,14 +7,14 @@ use ratatui::{
     widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 
-/// Timestamp column width: "01-21 11:23:45" (14) + "  " (2)
-const TIMESTAMP_COL_WIDTH: usize = 16;
-
 use crate::tui::app::events::MouseState;
 use crate::tui::component::SharedState;
 use crate::tui::shortcuts::{ShortcutBlock, gap, shortcut, space};
 use crate::tui::styles::{key_style, label_style};
 use crate::tui::tabs::logs::state::{LogsState, MAX_LOG_ENTRIES};
+
+/// Timestamp column width: "01-21 11:23:45" (14) + "  " (2)
+const TIMESTAMP_COL_WIDTH: usize = 16;
 
 fn format_count(n: usize) -> String {
     if n == 0 {

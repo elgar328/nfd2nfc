@@ -10,7 +10,7 @@ use ratatui::{
 
 const DISPLAY_DURATION: Duration = Duration::from_secs(3);
 const ERROR_DISPLAY_DURATION: Duration = Duration::from_secs(6);
-const SLIDE_PX_PER_SEC: f64 = 80.0;
+const SLIDE_COLS_PER_SEC: f64 = 80.0;
 const MAX_TOASTS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +186,7 @@ impl ToastState {
 }
 
 fn slide_offset(started_at: Instant) -> u16 {
-    (started_at.elapsed().as_secs_f64() * SLIDE_PX_PER_SEC) as u16
+    (started_at.elapsed().as_secs_f64() * SLIDE_COLS_PER_SEC) as u16
 }
 
 #[cfg(test)]

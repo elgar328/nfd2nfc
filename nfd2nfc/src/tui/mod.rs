@@ -38,7 +38,14 @@ pub fn run(startup_note: Option<(String, bool)>) -> Result<(), Box<dyn std::erro
     let mut app = App::new(notes);
 
     // Run the main loop
-    tokio::runtime::Runtime::new()?.block_on(run_app(&mut terminal, &mut app))
+    ui_runtime()?.block_on(run_app(&mut terminal, &mut app))
+}
+
+/// One thread: the loop only waits on input and a timer (workers are std threads).
+fn ui_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
 }
 
 async fn run_app(
@@ -167,6 +174,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The runtime has the timer the UI tick needs.
+    #[test]
+    fn ui_runtime_ticks() {
+        ui_runtime().unwrap().block_on(async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            tick.tick().await;
+            tick.tick().await;
+        });
     }
 
     /// The header, every tab (the Config modals, a Browser converting, Logs with

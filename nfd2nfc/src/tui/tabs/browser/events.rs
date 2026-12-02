@@ -58,7 +58,7 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
         KeyCode::Char('m') => {
             let kind = state.dir_browser.selection_kind();
             if kind.is_dir() {
-                if kind == SelectionKind::DirAscii {
+                if kind == SelectionKind::DirInvariant {
                     state.mode = state.mode.cycle_skip_name_only();
                 } else {
                     state.cycle_mode();

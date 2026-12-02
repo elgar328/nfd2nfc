@@ -35,7 +35,9 @@ fn dir_stamp(path: &std::path::Path) -> Option<DirStamp> {
 pub enum UnicodeForm {
     NFC,
     NFD,
-    ASCII,
+    /// Nothing to convert: the same in NFC and NFD (ASCII, CJK ideographs, emoji, …),
+    /// or not UTF-8.
+    Invariant,
     Mixed,
 }
 
@@ -44,7 +46,7 @@ impl UnicodeForm {
         match self {
             UnicodeForm::NFC => "NFC",
             UnicodeForm::NFD => "NFD",
-            UnicodeForm::ASCII => "",
+            UnicodeForm::Invariant => "",
             UnicodeForm::Mixed => "Mixed",
         }
     }
@@ -53,7 +55,7 @@ impl UnicodeForm {
         match self {
             UnicodeForm::NFC => Color::Green,
             UnicodeForm::NFD => Color::Yellow,
-            UnicodeForm::ASCII => Color::White,
+            UnicodeForm::Invariant => Color::White,
             UnicodeForm::Mixed => Color::Magenta,
         }
     }
@@ -66,23 +68,23 @@ pub enum SelectionKind {
     Parent,
     /// Folder whose name changes in NFC or NFD (an NFD, NFC or mixed name)
     DirUnicode,
-    /// Folder whose name is the same in NFC and NFD (ASCII, also CJK or emoji)
-    DirAscii,
+    /// Folder whose name has nothing to convert (`UnicodeForm::Invariant`)
+    DirInvariant,
     /// File whose name changes in NFC or NFD: the action follows the name
     FileUnicode,
-    /// File whose name is the same in NFC and NFD: nothing to convert
-    FileAscii,
+    /// File whose name has nothing to convert (`UnicodeForm::Invariant`)
+    FileInvariant,
     /// No selection
     None,
 }
 
 impl SelectionKind {
     pub fn is_dir(&self) -> bool {
-        matches!(self, Self::DirUnicode | Self::DirAscii)
+        matches!(self, Self::DirUnicode | Self::DirInvariant)
     }
 
     pub fn is_inactive(&self) -> bool {
-        matches!(self, Self::Parent | Self::FileAscii | Self::None)
+        matches!(self, Self::Parent | Self::FileInvariant | Self::None)
     }
 }
 
@@ -252,7 +254,7 @@ impl DirBrowser {
                     name: "..".to_string(),
                     is_dir: true,
                     is_parent: true,
-                    form: UnicodeForm::ASCII,
+                    form: UnicodeForm::Invariant,
                 },
             );
         }
@@ -287,11 +289,11 @@ impl DirBrowser {
             None => SelectionKind::None,
             Some(e) if e.is_parent => SelectionKind::Parent,
             Some(e) if e.is_dir => match e.form {
-                UnicodeForm::ASCII => SelectionKind::DirAscii,
+                UnicodeForm::Invariant => SelectionKind::DirInvariant,
                 _ => SelectionKind::DirUnicode,
             },
             Some(e) => match e.form {
-                UnicodeForm::ASCII => SelectionKind::FileAscii,
+                UnicodeForm::Invariant => SelectionKind::FileInvariant,
                 _ => SelectionKind::FileUnicode,
             },
         }
@@ -394,7 +396,7 @@ impl DirBrowser {
 pub fn detect_unicode_form(name: &str) -> UnicodeForm {
     let is_ascii = name.is_ascii();
     if is_ascii {
-        return UnicodeForm::ASCII;
+        return UnicodeForm::Invariant;
     }
 
     let nfc = is_nfc(name);
@@ -404,7 +406,7 @@ pub fn detect_unicode_form(name: &str) -> UnicodeForm {
         (true, false) => UnicodeForm::NFC,
         (false, true) => UnicodeForm::NFD,
         // The same in both forms (CJK ideographs, emoji, …): nothing to convert.
-        (true, true) => UnicodeForm::ASCII,
+        (true, true) => UnicodeForm::Invariant,
         (false, false) => UnicodeForm::Mixed,
     }
 }

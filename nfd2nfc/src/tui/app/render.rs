@@ -35,15 +35,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Clear all click areas before rendering (each component will populate them)
     app.mouse_state.clear();
 
-    draw_header(f, app);
-    draw_content(f, app);
-
-    let content_area = layout(f.area()).content;
-    app.toast.render(f, content_area);
+    let app_layout = layout(area);
+    draw_header(f, app, app_layout.header);
+    draw_content(f, app, app_layout.content);
+    app.toast.render(f, app_layout.content);
 }
 
-fn draw_header(f: &mut Frame, app: &mut App) {
-    let area = layout(f.area()).header;
+fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     let shared = app.shared_state();
     render_header(f, area, &shared, &mut app.mouse_state);
 }
@@ -117,8 +115,7 @@ pub fn render_header(f: &mut Frame, area: Rect, shared: &SharedState, mouse: &mu
     f.render_widget(Paragraph::new(Line::from(spans)), tabs_row);
 }
 
-fn draw_content(f: &mut Frame, app: &mut App) {
-    let area = layout(f.area()).content;
+fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     let shared = app.shared_state();
     match app.current_tab {
         Tab::Home => app.home.render(f, area, &shared, &mut app.mouse_state),

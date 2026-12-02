@@ -53,7 +53,7 @@ impl BrowserMode {
         }
     }
 
-    /// For ASCII folders: skip NameOnly (TopLevel ↔ Recursive)
+    /// For folders whose name has nothing to convert: skip NameOnly (TopLevel ↔ Recursive)
     pub fn cycle_skip_name_only(&self) -> Self {
         match self {
             BrowserMode::NameOnly => BrowserMode::TopLevel,
@@ -256,7 +256,7 @@ impl BrowserState {
         if let Some(entry) = self.dir_browser.selected_entry()
             && entry.is_dir
             && self.mode == BrowserMode::NameOnly
-            && entry.form == UnicodeForm::ASCII
+            && entry.form == UnicodeForm::Invariant
         {
             self.mode = BrowserMode::TopLevel;
         }
@@ -334,7 +334,7 @@ pub fn name_action(form: UnicodeForm) -> Option<BrowserAction> {
     match form {
         UnicodeForm::NFD | UnicodeForm::Mixed => Some(BrowserAction::Convert),
         UnicodeForm::NFC => Some(BrowserAction::Reverse),
-        UnicodeForm::ASCII => None,
+        UnicodeForm::Invariant => None,
     }
 }
 
