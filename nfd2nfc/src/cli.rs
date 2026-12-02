@@ -150,9 +150,12 @@ struct StatusReport {
     config_path: String,
     config_exists: bool,
     config_applied: &'static str,
+    /// Why the config file cannot be read: (short message, with the details).
+    config_error: Option<(&'static str, String)>,
     plist_path: String,
     plist_exists: bool,
-    summary: ConfigSummary,
+    /// `None` when the config file cannot be read: its counts are not known.
+    summary: Option<ConfigSummary>,
     fda: &'static str,
     update: UpdateStatus,
 }
@@ -179,7 +182,7 @@ impl StatusReport {
             None
         };
 
-        let (config, _) = config::load_config();
+        let (config, config_error) = config::load_config();
 
         StatusReport {
             watcher_running,
@@ -192,9 +195,11 @@ impl StatusReport {
             config_path: abbreviate_home_path(&CONFIG_PATH),
             config_exists: CONFIG_PATH.exists(),
             config_applied: config_applied_status(watcher_running),
+            summary: config_error.is_none().then(|| ConfigSummary::of(&config)),
+            config_error: config_error
+                .map(|e| (e.user_message(), format!("{} ({})", e.user_message(), e))),
             plist_path: abbreviate_home_path(&PLIST_PATH),
             plist_exists: PLIST_PATH.exists(),
-            summary: ConfigSummary::of(&config),
             // FDA check (use raw path for spawning)
             fda: check_fda_via_watcher(&watcher_binary_raw),
             update: check_update_status_with_timeout(),
@@ -226,13 +231,14 @@ impl StatusReport {
                 "path": self.config_path,
                 "exists": self.config_exists,
                 "applied": self.config_applied,
+                "error": self.config_error.as_ref().map(|(_, detail)| detail),
             },
             "plist": {
                 "path": self.plist_path,
                 "exists": self.plist_exists,
             },
-            "registered_paths": self.summary.paths_json(),
-            "protect_patterns": self.summary.protect_json(),
+            "registered_paths": self.summary.as_ref().map(ConfigSummary::paths_json),
+            "protect_patterns": self.summary.as_ref().map(ConfigSummary::protect_json),
             "full_disk_access": self.fda,
             "update_status": update_status,
             "latest_version": latest_version,
@@ -279,7 +285,13 @@ impl StatusReport {
             None => writeln!(out, "Watcher binary:   not registered")?,
         }
 
-        if self.config_exists {
+        if let Some((message, _)) = &self.config_error {
+            writeln!(
+                out,
+                "Config:           {} (cannot be read: {message}; see 'nfd2nfc config list')",
+                self.config_path
+            )?;
+        } else if self.config_exists {
             writeln!(out, "Config:           {}", self.config_path)?;
         } else {
             writeln!(out, "Config:           not created")?;
@@ -292,8 +304,12 @@ impl StatusReport {
             writeln!(out, "Plist:            not created")?;
         }
 
-        writeln!(out, "Registered paths: {}", self.summary.paths_text())?;
-        writeln!(out, "Protect patterns: {}", self.summary.protect_text())?;
+        let (paths, protect) = match &self.summary {
+            Some(summary) => (summary.paths_text(), summary.protect_text()),
+            None => ("unknown".to_string(), "unknown".to_string()),
+        };
+        writeln!(out, "Registered paths: {paths}")?;
+        writeln!(out, "Protect patterns: {protect}")?;
         writeln!(out, "Full Disk Access: {}", self.fda)?;
         match &self.update {
             UpdateStatus::Available(ver) => writeln!(out, "Update:           v{ver} available"),
@@ -1559,15 +1575,16 @@ mod tests {
             config_path: "~/.config/nfd2nfc/config.toml".to_string(),
             config_exists: true,
             config_applied: "yes",
+            config_error: None,
             plist_path: "~/Library/LaunchAgents/x.plist".to_string(),
             plist_exists: true,
-            summary: ConfigSummary {
+            summary: Some(ConfigSummary {
                 paths: [4, 1, 0, 1, 0, 2],
                 total: 8,
                 protect_total: 16,
                 protect_not_found: 0,
                 protect_invalid: 0,
-            },
+            }),
             fda: "granted",
             update: UpdateStatus::UpToDate("3.0.0".to_string()),
         }
@@ -1612,13 +1629,13 @@ Update:           up to date
         r.stream_down = true;
         r.mismatch_exe_dir = Some("/usr/local/bin".to_string());
         r.config_exists = false;
-        r.summary = ConfigSummary {
+        r.summary = Some(ConfigSummary {
             paths: [0; 6],
             total: 0,
             protect_total: 3,
             protect_not_found: 1,
             protect_invalid: 2,
-        };
+        });
         r.update = UpdateStatus::Available("3.1.0".to_string());
         let (out, err) = text(&r);
         assert!(out.starts_with(
@@ -1697,7 +1714,37 @@ Update:           up to date
         assert_eq!(v["latest_version"], "3.0.0");
         assert_eq!(
             v["config"],
-            json!({"path": "~/.config/nfd2nfc/config.toml", "exists": true, "applied": "yes"})
+            json!({"path": "~/.config/nfd2nfc/config.toml", "exists": true, "applied": "yes", "error": null})
+        );
+    }
+
+    /// A config file that cannot be read: said so, and no counts (not the defaults').
+    #[test]
+    fn status_with_an_unreadable_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "garbage = [").unwrap();
+        let (_, err) = config::load_config_from(&file);
+        let err = err.unwrap();
+        let mut r = report();
+        r.config_error = Some((
+            err.user_message(),
+            format!("{} ({})", err.user_message(), err),
+        ));
+        r.summary = None;
+
+        let (out, _) = text(&r);
+        assert!(out.contains("\nConfig:           ~/.config/nfd2nfc/config.toml (cannot be read: Config file format is invalid; see 'nfd2nfc config list')\n"), "{out}");
+        assert!(out.contains("\nRegistered paths: unknown\n"), "{out}");
+        assert!(out.contains("\nProtect patterns: unknown\n"), "{out}");
+
+        let v = r.to_json();
+        assert!(v["registered_paths"].is_null());
+        assert!(v["protect_patterns"].is_null());
+        let error = v["config"]["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("Config file format is invalid (Parse error"),
+            "{error}"
         );
     }
 
