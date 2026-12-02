@@ -4,20 +4,23 @@
 //! it later. In between, the folder can be replaced by a symlink to somewhere else,
 //! or moved away and a symlink put in its place. Reading by path would then follow
 //! the symlink and convert names outside the watched folder or inside a protected
-//! one. Here the folder is opened without following any symlink in the path and
-//! compared with what was checked before anything is read.
+//! one. Here the folder is first looked at and then opened without following any
+//! symlink in the path, and compared with what was checked before anything is read
+//! (so another folder is never taken for a dataless one).
 
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::{CStr, CString, OsStr, OsString};
-use std::fs;
 use std::io;
-use std::os::macos::fs::MetadataExt as _;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// `st_flags` bit of a dataless file or folder (contents not downloaded yet).
 pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
+
+/// `fstatat` flag: fail if a symlink is met anywhere in the path. Not in the `libc`
+/// crate.
+const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
 
 /// One item in a folder.
 #[derive(Debug, Clone)]
@@ -38,17 +41,19 @@ pub(crate) enum DirRead {
 
 /// Read the folder at `path` if it is still the folder `(dev, ino)`.
 pub(crate) fn read_dir_checked(path: &Path, dev: u64, ino: u64) -> io::Result<DirRead> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // Decide about dataless folders before opening anything: manual conversion
     // runs without the watcher's no-materialize I/O policy.
-    match fs::symlink_metadata(path) {
-        Ok(m) if !m.file_type().is_dir() => return Ok(DirRead::Changed),
-        Ok(m) if m.st_flags() & SF_DATALESS != 0 => return Ok(DirRead::Dataless),
-        Ok(_) => {}
+    match stat_nofollow_any(&c_path) {
+        Ok(st) => {
+            if let Some(verdict) = verdict(&st, dev, ino) {
+                return Ok(verdict);
+            }
+        }
         Err(e) if is_gone(&e) => return Ok(DirRead::Changed),
         Err(e) => return Err(e),
     }
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let fd = match open_dir(&c_path) {
         Ok(fd) => fd,
         Err(e) if is_gone(&e) => return Ok(DirRead::Changed),
@@ -56,14 +61,42 @@ pub(crate) fn read_dir_checked(path: &Path, dev: u64, ino: u64) -> io::Result<Di
     };
     // From here on the folder is closed by the guard.
     let dir = OpenDir::from_fd(fd)?;
-    let st = dir.stat()?;
-    if st.st_dev as u64 != dev || st.st_ino != ino {
-        return Ok(DirRead::Changed);
-    }
-    if st.st_flags & SF_DATALESS != 0 {
-        return Ok(DirRead::Dataless);
+    if let Some(verdict) = verdict(&dir.stat()?, dev, ino) {
+        return Ok(verdict);
     }
     dir.read_all().map(DirRead::Items)
+}
+
+/// `lstat` that follows no symlink anywhere in the path. Where the flag is not known
+/// (`EINVAL` before macOS 11), a plain `lstat`.
+fn stat_nofollow_any(path: &CStr) -> io::Result<libc::stat> {
+    let stat_with = |flags| {
+        // SAFETY: `stat` is a plain C struct; all-zero is a valid value.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is a valid NUL-terminated C string and `st` is writable.
+        let rc = unsafe { libc::fstatat(libc::AT_FDCWD, path.as_ptr(), &mut st, flags) };
+        if rc == 0 {
+            Ok(st)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    match stat_with(AT_SYMLINK_NOFOLLOW_ANY) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => stat_with(libc::AT_SYMLINK_NOFOLLOW),
+        result => result,
+    }
+}
+
+/// What a folder's own metadata says before it is read (`None`: read it). Another
+/// item than the one checked is `Changed`, even when its contents are not downloaded.
+fn verdict(st: &libc::stat, dev: u64, ino: u64) -> Option<DirRead> {
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_dev as u64 != dev || st.st_ino != ino {
+        Some(DirRead::Changed)
+    } else if st.st_flags & SF_DATALESS != 0 {
+        Some(DirRead::Dataless)
+    } else {
+        None
+    }
 }
 
 /// Whether `e` means the item is not there (any more): missing, a folder on the
@@ -169,7 +202,7 @@ impl OpenDir {
 
     /// Whether `name` inside this folder is a folder (not following symlinks).
     fn is_dir_at(&self, name: &OsStr) -> bool {
-        let Ok(c_name) = CString::new(name.to_os_string().into_vec()) else {
+        let Ok(c_name) = CString::new(name.as_bytes()) else {
             return false;
         };
         // SAFETY: `stat` is a plain C struct; all-zero is a valid value.
@@ -198,6 +231,7 @@ impl Drop for OpenDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
@@ -259,6 +293,13 @@ mod tests {
             read_dir_checked(&a.join("b"), dev, ino_b).unwrap(),
             DirRead::Changed
         ));
+        // Not even looked at through it (a dataless folder there is not ours either).
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let err = stat_nofollow_any(&c(&a.join("b"))).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert!(is_gone(&err));
+        let st = stat_nofollow_any(&c(&root.join("moved").join("b"))).unwrap();
+        assert_eq!(st.st_ino, ino_b);
         // Another folder at the same path.
         fs::remove_file(&a).unwrap();
         fs::create_dir(&a).unwrap();
@@ -277,6 +318,23 @@ mod tests {
             read_dir_checked(&a, dev, ino_a).unwrap(),
             DirRead::Changed
         ));
+    }
+
+    /// Another folder is `Changed` even when its contents are not downloaded.
+    #[test]
+    fn verdict_checks_identity_before_dataless() {
+        // SAFETY: `stat` is a plain C struct; all-zero is a valid value.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_mode = libc::S_IFDIR;
+        st.st_dev = 1;
+        st.st_ino = 2;
+        st.st_flags = SF_DATALESS;
+        assert!(matches!(verdict(&st, 1, 3), Some(DirRead::Changed)));
+        assert!(matches!(verdict(&st, 1, 2), Some(DirRead::Dataless)));
+        st.st_flags = 0;
+        assert!(verdict(&st, 1, 2).is_none());
+        st.st_mode = libc::S_IFREG;
+        assert!(matches!(verdict(&st, 1, 2), Some(DirRead::Changed)));
     }
 
     /// The fallback for file systems that give no type in readdir (`DT_UNKNOWN`).
