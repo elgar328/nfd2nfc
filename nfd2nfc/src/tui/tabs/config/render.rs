@@ -67,16 +67,23 @@ fn path_description(idx: usize, entries: &[PathEntry]) -> String {
                     "Excludes this directory, including its own name, and everything inside it from watching."
                 }
             };
-            match entry.overrides {
-                Some(p) if entry.action.is_watch() && entries[p].action == PathAction::Watch => {
+            match (entry.other_volume_in, entry.overrides) {
+                (Some(p), _) => format!(
+                    "On another volume inside #{}, so it is watched on its own. {}",
+                    p + 1,
+                    desc
+                ),
+                (None, Some(p))
+                    if entry.action.is_watch() && entries[p].action == PathAction::Watch =>
+                {
                     format!(
                         "Re-includes a protected location under #{}. {}",
                         p + 1,
                         desc
                     )
                 }
-                Some(p) => format!("Overrides #{}. {}", p + 1, desc),
-                None => desc.to_string(),
+                (None, Some(p)) => format!("Overrides #{}. {}", p + 1, desc),
+                (None, None) => desc.to_string(),
             }
         }
         PathStatus::Redundant(n) => {

@@ -33,8 +33,9 @@ fn covered_by_recursive_stream(entry: &ActiveEntry, entries: &[ActiveEntry]) -> 
 /// Paths to register with FSEvents.
 ///
 /// A watch entry nested inside another recursive watch (e.g. one that re-includes a
-/// protected location) gets no root of its own, because the outer one already
-/// delivers its events; it still takes part in event filtering.
+/// protected location, or one on a volume mounted inside it) gets no root of its own,
+/// because the outer one already delivers its events (also those of an inner volume,
+/// verified 2026-12-02); it still takes part in event filtering.
 pub(super) fn watch_roots(entries: &[ActiveEntry]) -> Vec<Root> {
     entries
         .iter()

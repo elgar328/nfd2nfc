@@ -302,6 +302,16 @@ fn protect_patterns() {
 }
 
 #[test]
+fn watch_path_on_a_volume_inside_another() {
+    let home = Home::new();
+    home.json(&["config", "add", "/", "--json"]);
+    // `/dev` is a separate file system: its own entry, not covered by `/`.
+    let added = home.json(&["config", "add", "/dev", "--json"]);
+    assert_eq!(added["added"]["status"], "active");
+    assert_eq!(added["added"]["note"], "on another volume inside #1: /");
+}
+
+#[test]
 fn config_check_decisions() {
     let home = Home::new();
     fs::create_dir_all(home.join("w/ex")).unwrap();

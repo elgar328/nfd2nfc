@@ -639,9 +639,15 @@ fn path_status_to_str(status: &PathStatus) -> &'static str {
     }
 }
 
-fn path_status_note(status: &PathStatus, paths: &[PathEntry]) -> Option<String> {
-    match status {
-        PathStatus::Active => None,
+fn path_status_note(entry: &PathEntry, paths: &[PathEntry]) -> Option<String> {
+    match &entry.status {
+        PathStatus::Active => entry.other_volume_in.map(|idx| {
+            format!(
+                "on another volume inside #{}: {}",
+                idx + 1,
+                abbreviate_path_str(&paths[idx].raw)
+            )
+        }),
         PathStatus::Redundant(idx) => Some(format!(
             "covered by #{}: {}",
             idx + 1,
@@ -663,7 +669,7 @@ fn abbreviate_path_str(path: &str) -> String {
 }
 
 fn entry_to_json(index: usize, entry: &PathEntry, paths: &[PathEntry]) -> serde_json::Value {
-    let note = path_status_note(&entry.status, paths);
+    let note = path_status_note(entry, paths);
     json!({
         "index": index + 1,
         "path": abbreviate_path_str(&entry.raw),
@@ -735,7 +741,7 @@ fn print_affected_entries(affected: &[usize], paths: &[PathEntry]) {
         println!("  Affected entries:");
         for &i in affected {
             let e = &paths[i];
-            let n = path_status_note(&e.status, paths);
+            let n = path_status_note(e, paths);
             println!(
                 "    #{}: {} → {}{}",
                 i + 1,
@@ -767,7 +773,7 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         for (i, entry) in config.paths.iter().enumerate() {
-            let note = path_status_note(&entry.status, &config.paths);
+            let note = path_status_note(entry, &config.paths);
             let note_str = match &note {
                 Some(n) => format!("  ({})", n),
                 None => String::new(),
@@ -843,7 +849,7 @@ fn cmd_config_add(
                 json!({"would_add": added_json, "affected": affected_json})
             );
         } else {
-            let note = path_status_note(&new_entry.status, &config.paths);
+            let note = path_status_note(new_entry, &config.paths);
             println!(
                 "[dry-run] Would add: {} ({})",
                 abbreviate_path_str(&raw),

@@ -103,9 +103,14 @@ pub struct PathEntry {
     pub raw: String,
     pub action: PathAction,
     pub canonical: Option<PathBuf>,
+    /// Device (`st_dev`) of the canonical folder; `None` while there is none.
+    pub dev: Option<u64>,
     pub status: PathStatus,
     /// Index of the less specific entry whose rule this entry changes.
     pub overrides: Option<usize>,
+    /// Index of the watch entry this one lies in while it is on another volume: the
+    /// outer entry does not reach into it, so this one stays Active as its own root.
+    pub other_volume_in: Option<usize>,
     /// Absolute path the entry stands for while it has no canonical path (its folder
     /// does not exist), resolved as far as it exists.
     pub missing_path: Option<PathBuf>,
@@ -118,14 +123,20 @@ impl PathEntry {
     }
 
     fn from_raw(raw: String, action: PathAction) -> Self {
-        let (canonical, status) = validate_path(&raw);
+        let Validated {
+            canonical,
+            status,
+            dev,
+        } = validate_path(&raw);
         let missing_path = missing_path(&raw, canonical.as_deref());
         Self {
             raw,
             action,
             canonical,
+            dev,
             status,
             overrides: None,
+            other_volume_in: None,
             missing_path,
         }
     }
@@ -206,28 +217,47 @@ fn io_error_to_status(e: &std::io::Error) -> PathStatus {
     }
 }
 
-/// Validate a single path string. Returns (canonical PathBuf if valid, status).
+/// Result of [`validate_path`].
+pub(crate) struct Validated {
+    /// The canonical folder, if the path leads to one.
+    pub canonical: Option<PathBuf>,
+    pub status: PathStatus,
+    /// Device of `canonical`.
+    pub dev: Option<u64>,
+}
+
+impl Validated {
+    fn failed(status: PathStatus) -> Self {
+        Self {
+            canonical: None,
+            status,
+            dev: None,
+        }
+    }
+}
+
+/// Validate a single path string.
 /// A relative path (or empty text) is Not found: it would depend on the current
 /// directory of whichever process reads the config.
-pub(crate) fn validate_path(path_str: &str) -> (Option<PathBuf>, PathStatus) {
+pub(crate) fn validate_path(path_str: &str) -> Validated {
+    use std::os::unix::fs::MetadataExt;
     let expanded = expand_tilde(path_str);
     if !expanded.is_absolute() {
-        return (None, PathStatus::NotFound);
+        return Validated::failed(PathStatus::NotFound);
     }
     let canonical = match fs::canonicalize(&expanded) {
         Ok(p) => prefer_firmlink_path(p),
-        Err(e) => return (None, io_error_to_status(&e)),
+        Err(e) => return Validated::failed(io_error_to_status(&e)),
     };
 
     match fs::metadata(&canonical) {
-        Ok(meta) => {
-            if !meta.is_dir() {
-                (None, PathStatus::NotADirectory)
-            } else {
-                (Some(canonical), PathStatus::Active)
-            }
-        }
-        Err(e) => (None, io_error_to_status(&e)),
+        Ok(meta) if meta.is_dir() => Validated {
+            canonical: Some(canonical),
+            status: PathStatus::Active,
+            dev: Some(meta.dev()),
+        },
+        Ok(_) => Validated::failed(PathStatus::NotADirectory),
+        Err(e) => Validated::failed(io_error_to_status(&e)),
     }
 }
 
@@ -292,6 +322,8 @@ fn find_fallback_parent(
 /// Phase 2 — Parent-child relationships (shortest path first). For each Active entry E,
 /// find F, the most specific Active ancestor whose rule reaches E (a top-level watch
 /// only for an exclude directly inside it):
+///   - F watch, E watch or top-level watch on another volume → E stays Active as its
+///     own root (`other_volume_in`): a watch does not reach into other volumes.
 ///   - F watch, E watch or top-level watch → Redundant(F), unless a protect pattern
 ///     blocks E under F. In that case E stays Active, because it re-includes a protected
 ///     location and must act as its own root.
@@ -309,6 +341,7 @@ pub(crate) fn compute_statuses(entries: &mut [PathEntry], rules: &ProtectRules) 
         })
         .collect();
     let mut overrides: Vec<Option<usize>> = vec![None; entries.len()];
+    let mut other_volume: Vec<Option<usize>> = vec![None; entries.len()];
 
     // Phase 1: exact-path duplicates
     for i in 0..entries.len() {
@@ -339,13 +372,19 @@ pub(crate) fn compute_statuses(entries: &mut [PathEntry], rules: &ProtectRules) 
 
         if let Some(f_idx) = find_fallback_parent(entries, &statuses, idx, canonical) {
             let parent = &entries[f_idx];
-            let redundant = match (parent.action, entries[idx].action) {
-                (PathAction::Watch, PathAction::Watch | PathAction::WatchTopLevel) => parent
+            let watch_in_watch =
+                parent.action == PathAction::Watch && entries[idx].action.is_watch();
+            if watch_in_watch && parent.dev != entries[idx].dev {
+                other_volume[idx] = Some(f_idx);
+                continue;
+            }
+            let redundant = if watch_in_watch {
+                parent
                     .canonical
                     .as_ref()
-                    .is_some_and(|pc| rules.check(pc, canonical).is_none()),
-                (PathAction::Exclude, PathAction::Exclude) => true,
-                _ => false,
+                    .is_some_and(|pc| rules.check(pc, canonical).is_none())
+            } else {
+                parent.action == PathAction::Exclude && entries[idx].action == PathAction::Exclude
             };
             if redundant {
                 statuses[idx] = PathStatus::Redundant(f_idx);
@@ -355,9 +394,10 @@ pub(crate) fn compute_statuses(entries: &mut [PathEntry], rules: &ProtectRules) 
         }
     }
 
-    for i in 0..entries.len() {
-        entries[i].status = statuses[i];
-        entries[i].overrides = overrides[i];
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.status = statuses[i];
+        entry.overrides = overrides[i];
+        entry.other_volume_in = other_volume[i];
     }
 }
 
@@ -812,11 +852,17 @@ impl Config {
         let rules = ProtectRules::new(&self.protect);
 
         for entry in &mut self.paths {
-            let (canonical, status) = validate_path(&entry.raw);
+            let Validated {
+                canonical,
+                status,
+                dev,
+            } = validate_path(&entry.raw);
             entry.missing_path = missing_path(&entry.raw, canonical.as_deref());
             entry.canonical = canonical;
+            entry.dev = dev;
             entry.status = status;
             entry.overrides = None;
+            entry.other_volume_in = None;
         }
         sort_paths(&mut self.paths);
         compute_statuses(&mut self.paths, &rules);
@@ -884,7 +930,7 @@ impl Config {
     /// Index of an existing entry for the same directory as `raw`, if any.
     /// Compares canonical paths, or expanded paths when either does not exist.
     pub fn find_path(&self, raw: &str) -> Option<usize> {
-        let (canonical, _) = validate_path(raw);
+        let canonical = validate_path(raw).canonical;
         let expanded = expand_tilde(raw);
         self.paths
             .iter()
@@ -972,8 +1018,10 @@ mod tests {
             raw: canonical.to_string(),
             action,
             canonical: Some(PathBuf::from(canonical)),
+            dev: Some(1),
             status: PathStatus::Active,
             overrides: None,
+            other_volume_in: None,
             missing_path: None,
         }
     }
@@ -983,8 +1031,10 @@ mod tests {
             raw: raw.to_string(),
             action: PathAction::Watch,
             canonical: None,
+            dev: None,
             status: PathStatus::NotFound,
             overrides: None,
+            other_volume_in: None,
             missing_path: None,
         }
     }
@@ -1140,6 +1190,52 @@ mod tests {
         assert!(should_convert(Path::new("/h/Library/X/f"), &active, &r));
         assert!(!should_convert(Path::new("/h/Library/Y/f"), &active, &r));
         assert!(should_convert(Path::new("/h/Docs/f"), &active, &r));
+    }
+
+    #[test]
+    fn nested_watch_on_other_volume_is_its_own_entry() {
+        let on = |path, action, dev| PathEntry {
+            dev: Some(dev),
+            ..make_entry(path, action)
+        };
+        let mut entries = vec![
+            on("/a", Watch, 1),
+            on("/a/m", Watch, 2),
+            on("/a/m/x", Exclude, 2),
+            on("/a/m/y", Watch, 2),
+            on("/a/n", WatchTopLevel, 2),
+            on("/a/e", Exclude, 2),
+            on("/b", Exclude, 1),
+            on("/b/c", Exclude, 2),
+        ];
+        statuses(&mut entries);
+        assert_eq!(entries[1].status, PathStatus::Active);
+        assert_eq!(entries[1].other_volume_in, Some(0));
+        assert_eq!(entries[1].overrides, None);
+        assert_eq!(entries[2].overrides, Some(1));
+        assert_eq!(entries[3].status, PathStatus::Redundant(1));
+        assert_eq!(entries[4].status, PathStatus::Active);
+        assert_eq!(entries[4].other_volume_in, Some(0));
+        // Exclusion is by path: other volumes do not matter.
+        assert_eq!(entries[5].overrides, Some(0));
+        assert_eq!(entries[5].other_volume_in, None);
+        assert_eq!(entries[7].status, PathStatus::Redundant(6));
+    }
+
+    #[test]
+    fn mounted_volume_inside_watch_is_active() {
+        // `/dev` is a separate file system on macOS.
+        let mut config = Config {
+            paths: vec![
+                PathEntry::from_raw("/".into(), Watch),
+                PathEntry::from_raw("/dev".into(), Watch),
+            ],
+            protect: Vec::new(),
+        };
+        config.refresh_statuses();
+        assert_ne!(config.paths[0].dev, config.paths[1].dev);
+        assert_eq!(config.paths[1].status, PathStatus::Active);
+        assert_eq!(config.paths[1].other_volume_in, Some(0));
     }
 
     // --- effective_entry / should_convert ---
