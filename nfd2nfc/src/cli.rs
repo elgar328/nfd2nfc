@@ -277,15 +277,15 @@ impl StatusReport {
                 if let Some(exe_dir) = &self.mismatch_exe_dir {
                     writeln!(
                         err,
-                        "  ⚠ Mismatch: current nfd2nfc is at {exe_dir}, but plist points elsewhere."
+                        "  ⚠ Mismatch: this nfd2nfc is at {exe_dir}, but the plist runs a different watcher."
                     )?;
                     writeln!(
                         err,
-                        "              Run 'nfd2nfc watcher restart' to update plist."
+                        "              Run 'nfd2nfc watcher restart' to update the plist."
                     )?;
                 }
             }
-            Some(_) => writeln!(out, "Watcher binary:   not found")?,
+            Some(p) => writeln!(out, "Watcher binary:   {p} (not found)")?,
             None if self.plist_exists => {
                 writeln!(out, "Watcher binary:   unknown (failed to parse plist)")?
             }
@@ -401,7 +401,7 @@ fn get_watcher_binary_from_plist() -> (Option<String>, Option<String>, bool) {
     let exists = path_buf.exists();
     let display_path = fs::canonicalize(path_buf)
         .map(|p| abbreviate_home_path(&p))
-        .unwrap_or_else(|_| raw_path.clone());
+        .unwrap_or_else(|_| abbreviate_home_path(path_buf));
     (Some(display_path), Some(raw_path), exists)
 }
 
@@ -1811,7 +1811,7 @@ Update:           up to date
         );
         assert_eq!(
             err,
-            "  ⚠ Mismatch: current nfd2nfc is at /usr/local/bin, but plist points elsewhere.\n              Run 'nfd2nfc watcher restart' to update plist.\n"
+            "  ⚠ Mismatch: this nfd2nfc is at /usr/local/bin, but the plist runs a different watcher.\n              Run 'nfd2nfc watcher restart' to update the plist.\n"
         );
 
         // Waiting wins over a stream that is down; a missing watcher shows no warning.
@@ -1820,7 +1820,10 @@ Update:           up to date
         r.update = UpdateStatus::Unknown;
         let (out, err) = text(&r);
         assert!(out.starts_with("Watcher:          running, waiting to open the watch folders (macOS may be asking for permission)\n"), "{out}");
-        assert!(out.contains("\nWatcher binary:   not found\n"), "{out}");
+        assert!(
+            out.contains("\nWatcher binary:   /opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc-watcher (not found)\n"),
+            "{out}"
+        );
         assert!(out.ends_with("\nUpdate:           unknown\n"), "{out}");
         assert_eq!(err, "");
 
