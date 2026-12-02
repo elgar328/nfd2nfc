@@ -299,9 +299,13 @@ pub fn render(
     }
 }
 
-/// Remember where table data rows are drawn (header row + 1 line margin).
+/// Remember where table data rows are drawn (below the header row and its margin).
 fn record_table_rows(state: &mut ConfigState, table_area: Rect) {
-    state.table_rows_y = (table_area.y + 2, table_area.y + table_area.height);
+    state.table_rows = Rect {
+        y: table_area.y.saturating_add(2),
+        height: table_area.height.saturating_sub(2),
+        ..table_area
+    };
 }
 
 fn render_paths(
@@ -526,5 +530,27 @@ mod tests {
         let modal = draw(&mut state);
         assert!(modal.contains("Add protect pattern"), "{}", modal);
         assert!(modal.contains("Paths must start with / or ~/"), "{}", modal);
+    }
+
+    #[test]
+    fn clicks_hit_the_drawn_rows() {
+        use crate::tui::tabs::config::events::handle_mouse_click;
+
+        let mut state = ConfigState::from_config(Config::default());
+        state.switch_view(ConfigView::Protect);
+        let out = draw(&mut state);
+        let rows = state.table_rows;
+        let first = &state.config.protect[0].raw;
+        let line = out.lines().nth(rows.y as usize).unwrap();
+        assert!(line.contains(first.as_str()), "{out}");
+
+        state.protect_table_state.select(Some(2));
+        // The header row and the box border are not rows.
+        handle_mouse_click(&mut state, rows.x + 1, rows.y - 2);
+        handle_mouse_click(&mut state, rows.x - 1, rows.y);
+        assert_eq!(state.protect_table_state.selected(), Some(2));
+        // The first data row is item 0.
+        handle_mouse_click(&mut state, rows.x + 1, rows.y);
+        assert_eq!(state.protect_table_state.selected(), Some(0));
     }
 }

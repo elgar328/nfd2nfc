@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crossterm::event::KeyCode;
+use ratatui::layout::Position;
 
 use crate::tui::component::{Action, ScrollDirection};
 use crate::tui::dir_browser::SelectionKind;
@@ -86,44 +87,27 @@ pub fn handle_modal_scroll(
     None
 }
 
-/// Resolve a click at the given y coordinate to a dir entry index in the modal browser.
-fn resolve_click_index(modal: &AddModalState, y: u16) -> Option<usize> {
-    let full_area = ratatui::layout::Rect::new(
-        0,
-        0,
-        crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80),
-        crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24),
-    );
-
-    let modal_rect = super::modal_area(full_area);
-    let modal_y = modal_rect.y;
-
-    let inner_y = modal_y + 1;
-    let list_block_y = inner_y + modal.path_box_height;
-    let list_start_y = list_block_y + 1;
-    let list_end_y = modal_y + modal_rect.height - 1 - 2 - 1;
-
+/// Resolve a click to an entry index in the modal browser (its list shows folders only).
+fn resolve_click_index(modal: &AddModalState, x: u16, y: u16) -> Option<usize> {
     let dir_entries = modal.browser.dir_indices();
-
     let clicked = text_util::clicked_list_index(
-        y,
-        list_start_y,
-        list_end_y,
+        Position { x, y },
+        modal.browser.list_rows,
         modal.browser.render_offset,
         dir_entries.len(),
     )?;
     dir_entries.get(clicked).copied()
 }
 
-pub fn handle_modal_mouse_click(modal: &mut AddModalState, _x: u16, y: u16) -> Option<Action> {
-    if let Some(index) = resolve_click_index(modal, y) {
+pub fn handle_modal_mouse_click(modal: &mut AddModalState, x: u16, y: u16) -> Option<Action> {
+    if let Some(index) = resolve_click_index(modal, x, y) {
         modal.browser.list_state.select(Some(index));
     }
     None
 }
 
-pub fn handle_modal_double_click(modal: &mut AddModalState, _x: u16, y: u16) -> Option<Action> {
-    if let Some(index) = resolve_click_index(modal, y)
+pub fn handle_modal_double_click(modal: &mut AddModalState, x: u16, y: u16) -> Option<Action> {
+    if let Some(index) = resolve_click_index(modal, x, y)
         && let Some(entry) = modal.browser.entries.get(index)
     {
         if entry.is_parent {

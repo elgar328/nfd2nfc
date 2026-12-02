@@ -78,7 +78,6 @@ pub fn render_add_modal(
 
     // Height: border(2) + path line(1)
     let path_box_height = 3u16;
-    modal.path_box_height = path_box_height;
 
     let chunks = Layout::vertical([
         Constraint::Length(path_box_height), // Current path + description
@@ -124,13 +123,13 @@ pub fn render_add_modal(
         })
         .collect();
 
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .title(" Directories ");
+    modal.browser.list_rows = list_block.inner(chunks[1]);
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(ratatui::widgets::BorderType::Rounded)
-                .title(" Directories "),
-        )
+        .block(list_block)
         .highlight_style(Style::default().bg(Color::DarkGray));
 
     // Adjust list state: map from entries index to filtered dir-only index

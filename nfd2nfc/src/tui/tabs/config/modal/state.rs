@@ -6,7 +6,6 @@ pub struct AddModalState {
     pub show: bool,
     pub browser: DirBrowser,
     pub action: PathAction,
-    pub path_box_height: u16,
 }
 
 impl AddModalState {
@@ -15,7 +14,6 @@ impl AddModalState {
             show: false,
             browser: DirBrowser::new(),
             action: PathAction::Watch,
-            path_box_height: 3,
         }
     }
 

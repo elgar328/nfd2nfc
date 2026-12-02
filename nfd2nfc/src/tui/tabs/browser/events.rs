@@ -1,8 +1,8 @@
 use crossterm::event::KeyCode;
+use ratatui::layout::Position;
 
 use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::dir_browser::{SelectionKind, UnicodeForm};
-use crate::tui::tabs::browser::render::browser_list_y_range;
 use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState, ConvertSummary};
 use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
@@ -139,20 +139,15 @@ pub fn handle_scroll(state: &mut BrowserState, direction: ScrollDirection) -> Op
     None
 }
 
-fn clicked_entry_index(state: &BrowserState, y: u16) -> Option<usize> {
-    let (list_start_y, list_end_y) = browser_list_y_range(state.path_height);
-    state.dir_browser.clicked_index(y, list_start_y, list_end_y)
-}
-
-pub fn handle_mouse_click(state: &mut BrowserState, _x: u16, y: u16) -> Option<Action> {
-    if let Some(idx) = clicked_entry_index(state, y) {
+pub fn handle_mouse_click(state: &mut BrowserState, x: u16, y: u16) -> Option<Action> {
+    if let Some(idx) = state.dir_browser.clicked_index(Position { x, y }) {
         state.dir_browser.list_state.select(Some(idx));
     }
     None
 }
 
-pub fn handle_double_click(state: &mut BrowserState, _x: u16, y: u16) -> Option<Action> {
-    if let Some(idx) = clicked_entry_index(state, y) {
+pub fn handle_double_click(state: &mut BrowserState, x: u16, y: u16) -> Option<Action> {
+    if let Some(idx) = state.dir_browser.clicked_index(Position { x, y }) {
         let entry = &state.dir_browser.entries[idx];
         if entry.is_parent {
             state.dir_browser.go_parent();
@@ -162,4 +157,61 @@ pub fn handle_double_click(state: &mut BrowserState, _x: u16, y: u16) -> Option<
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::events::MouseState;
+    use crate::tui::component::TabComponent;
+    use crate::tui::tabs::Tab;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    pub(crate) fn shared() -> SharedState {
+        SharedState {
+            watcher_running: false,
+            watcher_waiting: false,
+            watcher_stream_down: false,
+            async_op_pending: false,
+            pending_operation: None,
+            current_tab: Tab::Browser,
+        }
+    }
+
+    pub(crate) fn draw(state: &mut BrowserState, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut mouse = MouseState::default();
+        terminal
+            .draw(|f| state.render(f, f.area(), &shared(), &mut mouse))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn clicks_hit_the_drawn_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha", "beta"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(dir.path());
+        draw(&mut state, 80, 24);
+        let rows = state.dir_browser.list_rows;
+
+        // The box border is not a row.
+        handle_mouse_click(&mut state, rows.x - 1, rows.y + 1);
+        assert_eq!(state.dir_browser.list_state.selected(), Some(0));
+        // Row 0 is "..", row 1 the first folder.
+        handle_mouse_click(&mut state, rows.x + 2, rows.y + 1);
+        let name = state.dir_browser.selected_entry().map(|e| e.name.clone());
+        assert_eq!(name.as_deref(), Some("alpha"));
+    }
 }

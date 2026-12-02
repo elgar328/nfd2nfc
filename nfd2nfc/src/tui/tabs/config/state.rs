@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
 
 use nfd2nfc_core::config::{Config, PathAction, PathEntry, load_config_from};
@@ -47,8 +48,8 @@ pub struct ConfigState {
     pub pattern_modal: PatternModalState,
     pub paths_changed: bool,
     pub protect_changed: bool,
-    /// Y range (start, end) of the table data rows from the last render, for mouse hit tests.
-    pub table_rows_y: (u16, u16),
+    /// Where the table data rows were drawn in the last render, for mouse hit tests.
+    pub table_rows: Rect,
     status_refresh_timer: TickTimer,
     config_reload_timer: TickTimer,
 }
@@ -64,7 +65,7 @@ impl ConfigState {
             pattern_modal: PatternModalState::default(),
             paths_changed: false,
             protect_changed: false,
-            table_rows_y: (0, 0),
+            table_rows: Rect::default(),
             status_refresh_timer: TickTimer::new(STATUS_REFRESH_INTERVAL),
             config_reload_timer: TickTimer::new(CONFIG_RELOAD_INTERVAL),
         };

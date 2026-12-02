@@ -1,3 +1,4 @@
+use ratatui::layout::{Position, Rect};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Calculate the number of wrapped lines for a message given inner width (unicode-aware).
@@ -64,22 +65,16 @@ pub fn truncate_start(text: &str, max_width: usize) -> String {
     std::iter::once('…').chain(kept.into_iter().rev()).collect()
 }
 
-/// Resolve a mouse click Y coordinate to a list item index.
+/// Resolve a mouse click to a list item index.
 ///
-/// Given the Y range of a visible list area (`list_start_y..list_end_y`),
-/// the scroll `offset`, and total `count` of items, returns the index of
-/// the clicked item, or `None` if the click is outside the list bounds.
-pub fn clicked_list_index(
-    y: u16,
-    list_start_y: u16,
-    list_end_y: u16,
-    offset: usize,
-    count: usize,
-) -> Option<usize> {
-    if y < list_start_y || y >= list_end_y {
+/// `rows` is the area the list items were drawn in (one line each), `offset` the
+/// index of the first item drawn and `count` the number of items. Returns the
+/// index of the clicked item, or `None` if the click is outside the items.
+pub fn clicked_list_index(pos: Position, rows: Rect, offset: usize, count: usize) -> Option<usize> {
+    if !rows.contains(pos) {
         return None;
     }
-    let idx = (y - list_start_y) as usize + offset;
+    let idx = (pos.y - rows.y) as usize + offset;
     (idx < count).then_some(idx)
 }
 
@@ -98,5 +93,21 @@ mod tests {
             UnicodeWidthStr::width(truncate_start("가나다라", 4).as_str()),
             3
         );
+    }
+
+    #[test]
+    fn clicked_list_index_uses_the_drawn_rows() {
+        let rows = Rect::new(2, 5, 10, 3);
+        let at = |x, y| Position { x, y };
+        assert_eq!(clicked_list_index(at(2, 5), rows, 0, 10), Some(0));
+        assert_eq!(clicked_list_index(at(11, 7), rows, 0, 10), Some(2));
+        // Outside the rows: above, below, left and right.
+        assert_eq!(clicked_list_index(at(2, 4), rows, 0, 10), None);
+        assert_eq!(clicked_list_index(at(2, 8), rows, 0, 10), None);
+        assert_eq!(clicked_list_index(at(1, 5), rows, 0, 10), None);
+        assert_eq!(clicked_list_index(at(12, 5), rows, 0, 10), None);
+        // The scroll offset is added; rows past the last item are empty.
+        assert_eq!(clicked_list_index(at(3, 6), rows, 4, 10), Some(5));
+        assert_eq!(clicked_list_index(at(3, 7), rows, 0, 2), None);
     }
 }

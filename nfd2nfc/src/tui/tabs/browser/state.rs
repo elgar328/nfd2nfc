@@ -68,7 +68,6 @@ pub struct BrowserState {
     pub dir_browser: DirBrowser,
     pub action: BrowserAction,
     pub mode: BrowserMode,
-    pub path_height: u16,
     /// Skip items matching protect patterns in folder conversions. Not persisted.
     pub protect: bool,
     pub rules: ProtectRules,
@@ -105,7 +104,6 @@ impl BrowserState {
             dir_browser: DirBrowser::new(),
             action: BrowserAction::Convert,
             mode: BrowserMode::NameOnly,
-            path_height: 3,
             protect: true,
             rules: load_config().0.protect_rules(),
             was_active: false,

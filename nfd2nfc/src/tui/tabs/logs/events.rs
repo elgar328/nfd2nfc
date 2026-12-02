@@ -1,6 +1,6 @@
 use crossterm::event::KeyCode;
+use ratatui::layout::Position;
 
-use crate::tui::app::render::content_area;
 use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::tabs::logs::state::LogsState;
 
@@ -44,13 +44,10 @@ pub fn handle_scroll(state: &mut LogsState, direction: ScrollDirection) -> Optio
     None
 }
 
-pub fn handle_mouse_click(state: &mut LogsState, _x: u16, y: u16) -> Option<Action> {
-    let ca = content_area();
-    let inner_y = ca.y + 1;
-    let inner_height = ca.height.saturating_sub(2);
-
-    if y >= inner_y && y < inner_y + inner_height {
-        let clicked_line = (y - inner_y) as usize;
+pub fn handle_mouse_click(state: &mut LogsState, x: u16, y: u16) -> Option<Action> {
+    let rows = state.log_rows;
+    if rows.contains(Position { x, y }) {
+        let clicked_line = (y - rows.y) as usize;
         let target_offset = state
             .scroll_offset
             .saturating_add(clicked_line)

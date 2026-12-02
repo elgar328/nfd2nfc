@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 use ratatui::widgets::ListState;
 
@@ -90,6 +91,8 @@ pub struct DirBrowser {
     pub list_state: ListState,
     pub show_hidden: bool,
     pub render_offset: usize,
+    /// Where the list items were drawn in the last render, for mouse hit tests.
+    pub list_rows: Rect,
     auto_refresh_timer: TickTimer,
 }
 
@@ -111,6 +114,7 @@ impl DirBrowser {
             list_state: ListState::default(),
             show_hidden: false,
             render_offset: 0,
+            list_rows: Rect::default(),
             auto_refresh_timer: TickTimer::new(AUTO_REFRESH_INTERVAL),
         };
         browser.refresh();
@@ -328,14 +332,9 @@ impl DirBrowser {
         }
     }
 
-    pub fn clicked_index(&self, y: u16, list_start_y: u16, list_end_y: u16) -> Option<usize> {
-        text_util::clicked_list_index(
-            y,
-            list_start_y,
-            list_end_y,
-            self.render_offset,
-            self.entries.len(),
-        )
+    /// The entry drawn at `pos` in the last render.
+    pub fn clicked_index(&self, pos: Position) -> Option<usize> {
+        text_util::clicked_list_index(pos, self.list_rows, self.render_offset, self.entries.len())
     }
 
     pub fn toggle_hidden(&mut self) {

@@ -113,6 +113,7 @@ pub fn render(
     let logs_area = inner;
 
     state.visible_height = logs_area.height as usize;
+    state.log_rows = logs_area;
 
     // Show loading state during initial load
     if state.is_loading() {

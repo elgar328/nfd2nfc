@@ -3,6 +3,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::log_service::{self, LogEntry, LogEvent, LogStream};
 use crate::tui::text_util;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
 // ─────────────────────────────────────────────────────────────
@@ -191,6 +192,8 @@ pub struct LogsState {
 
     pub is_initial_loading: bool,
     pub visible_height: usize,
+    /// Where the log lines were drawn in the last render, for mouse hit tests.
+    pub log_rows: Rect,
 
     /// Monotonically increasing counter for absolute entry indexing.
     /// The entry at entries[0] has absolute index = next_entry_index - entries.len().
@@ -246,6 +249,7 @@ impl LogsState {
             line_cache: LineCache::new(),
             is_initial_loading: true,
             visible_height: 0,
+            log_rows: Rect::default(),
             next_entry_index: 0,
             event_receiver: event_rx,
             _log_stream: log_stream,

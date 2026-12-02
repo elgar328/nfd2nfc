@@ -9,7 +9,6 @@ use ratatui::{
 };
 
 use crate::tui::app::events::MouseState;
-use crate::tui::app::render::content_area;
 use crate::tui::component::SharedState;
 use crate::tui::dir_browser::{SelectionKind, UnicodeForm};
 use crate::tui::shortcuts::{
@@ -67,7 +66,6 @@ pub fn render(
     let path_lines =
         (text_util::wrapped_line_count(&path_text, path_inner_width) as u16).clamp(1, 3);
     let path_height = path_lines + 2; // +2 for top/bottom borders
-    state.path_height = path_height;
 
     let chunks = Layout::vertical([
         Constraint::Length(path_height), // Current path (dynamic)
@@ -134,13 +132,13 @@ pub fn render(
         })
         .collect();
 
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .title(" Files ");
+    state.dir_browser.list_rows = list_block.inner(chunks[1]);
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(ratatui::widgets::BorderType::Rounded)
-                .title(" Files "),
-        )
+        .block(list_block)
         .highlight_style(Style::default().bg(Color::DarkGray));
 
     let mut adjusted_state = state.dir_browser.list_state;
@@ -284,16 +282,4 @@ pub fn render(
         1,
     );
     render_centered_options(option_items, options_row, f, mouse);
-}
-
-// ─────────────────────────────────────────────────────────────
-// Layout helper for mouse click calculations
-// ─────────────────────────────────────────────────────────────
-
-pub fn browser_list_y_range(path_height: u16) -> (u16, u16) {
-    let ca = content_area();
-    let inner_y = ca.y + 1;
-    let list_start_y = inner_y + path_height + 1;
-    let list_end_y = ca.y + ca.height - 1 - 2 - 1;
-    (list_start_y, list_end_y)
 }

@@ -25,11 +25,6 @@ pub fn layout(area: Rect) -> AppLayout {
     }
 }
 
-pub fn content_area() -> Rect {
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    layout(Rect::new(0, 0, cols, rows)).content
-}
-
 pub fn draw(f: &mut Frame, app: &mut App) {
     // Set default style for entire screen (black background, white foreground)
     let area = f.area();
