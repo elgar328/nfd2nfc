@@ -732,6 +732,16 @@ struct Walk<'a> {
     dry_run: bool,
 }
 
+/// Items a folder walk passes over without a report: gone meanwhile, or the mount
+/// point of another volume (a folder conversion never enters other volumes, so the
+/// name on top of one is not its business either).
+fn left_out_of_walk(outcome: &RenameOutcome) -> bool {
+    matches!(
+        outcome,
+        RenameOutcome::Gone | RenameOutcome::Skipped(SkipReason::MountPoint)
+    )
+}
+
 /// Process one item: rename it if needed and return a subfolder to walk.
 fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
     let path = dir.join(&item.name);
@@ -751,7 +761,7 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
             } else {
                 rename_checked(&path, &new_name)
             };
-            if matches!(outcome, RenameOutcome::Gone) {
+            if left_out_of_walk(&outcome) {
                 return EntryOutcome::Processed(Ok(None), None);
             }
             match outcome.into_result(&path, &new_name) {
@@ -798,7 +808,8 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
 ///
 /// If `recursive` is true, subdirectories are also processed.
 /// Symlinks are not followed (their own names are converted), and folders on other
-/// volumes are not entered. A folder is read
+/// volumes are not entered (the mount point's own name is left as it is, without an
+/// error). A folder is read
 /// only if it is still the one that was found (not replaced by a symlink or by
 /// another folder meanwhile), and folders whose contents are not downloaded are not
 /// read at all; they are reported in `not_downloaded`.
@@ -1262,6 +1273,27 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// A folder walk passes over mount points and vanished items without a report,
+    /// but reports every other skip.
+    #[test]
+    fn walk_leaves_out_mount_points() {
+        assert!(left_out_of_walk(&RenameOutcome::Gone));
+        assert!(left_out_of_walk(&RenameOutcome::Skipped(
+            SkipReason::MountPoint
+        )));
+        for reason in [
+            SkipReason::TargetExists,
+            SkipReason::Hfs,
+            SkipReason::CaseSensitive,
+            SkipReason::NotKept,
+        ] {
+            assert!(!left_out_of_walk(&RenameOutcome::Skipped(reason)));
+        }
+        assert!(!left_out_of_walk(&RenameOutcome::Failed(
+            std::io::Error::other("x")
+        )));
     }
 
     /// A mount point is never renamed (`/dev` is one on macOS), and a dry run says
