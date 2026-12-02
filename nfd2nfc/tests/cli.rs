@@ -206,6 +206,71 @@ fn paths_add_list_remove() {
     );
 }
 
+/// Dry runs number existing entries as `config list` does now (the numbers `config
+/// remove` takes), not as they would be after the change.
+#[test]
+fn dry_run_numbers_entries_as_listed_now() {
+    let home = Home::new();
+    fs::create_dir_all(home.join("a/b/c/d")).unwrap();
+    home.json(&["config", "add", "~/a/b", "--json"]);
+    home.json(&["config", "add", "~/a/b/c", "--json"]);
+
+    let preview = home.json(&["config", "add", "~/a", "--dry-run", "--json"]);
+    assert_eq!(preview["would_add"]["index"], 1);
+    assert!(preview["would_add"]["note"].is_null());
+    assert_eq!(
+        preview["affected"],
+        serde_json::json!([
+            {"index": 1, "path": "~/a/b", "action": "watch", "status": "redundant",
+             "note": "covered by the new entry: ~/a"},
+            {"index": 2, "path": "~/a/b/c", "action": "watch", "status": "redundant",
+             "note": "covered by the new entry: ~/a"},
+        ])
+    );
+    let out = home.run(&["config", "add", "~/a", "--dry-run"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("    #1: ~/a/b → redundant (covered by the new entry: ~/a)\n"),
+        "{text}"
+    );
+
+    let preview = home.json(&["config", "remove", "1", "--dry-run", "--json"]);
+    assert_eq!(
+        preview["affected"],
+        serde_json::json!([
+            {"index": 2, "path": "~/a/b/c", "action": "watch", "status": "active", "note": null},
+        ])
+    );
+    let out = home.run(&["config", "remove", "1", "--dry-run"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("    #2: ~/a/b/c → active\n"), "{text}");
+
+    // A new entry covered by an existing one names it by its current number.
+    let preview = home.json(&["config", "add", "~/a/b/c/d", "--dry-run", "--json"]);
+    assert_eq!(preview["would_add"]["note"], "covered by #1: ~/a/b");
+}
+
+/// `config add` says when the entry it added is not simply active.
+#[test]
+fn added_entry_status_is_shown() {
+    let home = Home::new();
+    fs::create_dir(home.join("w")).unwrap();
+    let out = home.run(&["config", "add", "~/nope"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Added: ~/nope (watch)\n  → Status: not_found (path does not exist)\n"
+    );
+    let out = home.run(&["config", "add", "~/w"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Added: ~/w (watch)\n");
+    fs::create_dir(home.join("w/x")).unwrap();
+    let out = home.run(&["config", "add", "~/w/x"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Added: ~/w/x (watch)\n  → Status: redundant (covered by #2: ~/w)\n"
+    );
+}
+
 #[test]
 fn relative_paths_are_stored_absolute() {
     let home = Home::new();
@@ -353,9 +418,19 @@ fn watch_path_on_a_volume_inside_another() {
     let home = Home::new();
     home.json(&["config", "add", "/", "--json"]);
     // `/dev` is a separate file system: its own entry, not covered by `/`.
+    let preview = home.json(&["config", "add", "/dev", "--dry-run", "--json"]);
+    assert_eq!(
+        preview["would_add"]["note"],
+        "on another volume inside #1: /"
+    );
     let added = home.json(&["config", "add", "/dev", "--json"]);
     assert_eq!(added["added"]["status"], "active");
     assert_eq!(added["added"]["note"], "on another volume inside #1: /");
+    // Without `/`, the note goes: that counts as a change.
+    let preview = home.json(&["config", "remove", "1", "--dry-run", "--json"]);
+    assert_eq!(preview["affected"][0]["index"], 2);
+    assert_eq!(preview["affected"][0]["path"], "/dev");
+    assert!(preview["affected"][0]["note"].is_null());
 
     home.json(&["config", "remove", "2", "--json"]);
     let checks = home.json(&["config", "check", "/dev/null", "/bin/ls", "--json"]);

@@ -706,37 +706,52 @@ fn path_status_to_str(status: &PathStatus) -> &'static str {
     }
 }
 
-fn path_status_note(entry: &PathEntry, paths: &[PathEntry]) -> Option<String> {
+/// The note shown after an entry's status, if any. `label(i)` names the entry at index
+/// `i` that the note refers to (see `list_label`).
+fn path_status_note(entry: &PathEntry, label: &dyn Fn(usize) -> String) -> Option<String> {
     match &entry.status {
-        PathStatus::Active => entry.other_volume_in.map(|idx| {
-            format!(
-                "on another volume inside #{}: {}",
-                idx + 1,
-                abbreviate_path_str(&paths[idx].raw)
-            )
-        }),
-        PathStatus::Redundant(idx) => Some(format!(
-            "covered by #{}: {}",
-            idx + 1,
-            abbreviate_path_str(&paths[*idx].raw)
-        )),
-        PathStatus::Duplicate(idx) => Some(format!(
-            "same path as #{}: {}",
-            idx + 1,
-            abbreviate_path_str(&paths[*idx].raw)
-        )),
+        PathStatus::Active => entry
+            .other_volume_in
+            .map(|idx| format!("on another volume inside {}", label(idx))),
+        PathStatus::Redundant(idx) => Some(format!("covered by {}", label(*idx))),
+        PathStatus::Duplicate(idx) => Some(format!("same path as {}", label(*idx))),
         PathStatus::NotFound => Some("path does not exist".to_string()),
         PathStatus::NotADirectory => Some("path is not a directory".to_string()),
         PathStatus::PermissionDenied => Some("permission denied".to_string()),
     }
 }
 
+/// Names an entry by its number in `paths` and its path: `#2: ~/a`.
+fn list_label(paths: &[PathEntry]) -> impl Fn(usize) -> String + '_ {
+    |i| format!("#{}: {}", i + 1, abbreviate_path_str(&paths[i].raw))
+}
+
+/// For a dry run: names an entry of the changed list `after` by its number in the
+/// list as it is now (`map`, see `match_before`), or as the new entry.
+fn current_label<'a>(
+    after: &'a [PathEntry],
+    map: &'a [Option<usize>],
+) -> impl Fn(usize) -> String + 'a {
+    |i| {
+        let path = abbreviate_path_str(&after[i].raw);
+        match map[i] {
+            Some(j) => format!("#{}: {path}", j + 1),
+            None => format!("the new entry: {path}"),
+        }
+    }
+}
+
+/// `note` in parentheses after `gap`, or nothing.
+fn note_suffix(note: Option<String>, gap: &str) -> String {
+    note.map(|n| format!("{gap}({n})")).unwrap_or_default()
+}
+
 fn abbreviate_path_str(path: &str) -> String {
     abbreviate_home_path(Path::new(path))
 }
 
-fn entry_to_json(index: usize, entry: &PathEntry, paths: &[PathEntry]) -> serde_json::Value {
-    let note = path_status_note(entry, paths);
+/// An entry as JSON, numbered `index + 1`, with its note (see `path_status_note`).
+fn entry_to_json(index: usize, entry: &PathEntry, note: Option<String>) -> serde_json::Value {
     json!({
         "index": index + 1,
         "path": abbreviate_path_str(&entry.raw),
@@ -746,81 +761,103 @@ fn entry_to_json(index: usize, entry: &PathEntry, paths: &[PathEntry]) -> serde_
     })
 }
 
-/// A status with index references replaced by the referenced entry's path,
-/// so statuses can be compared between lists whose order differs.
+/// A status with the entry it refers to (the covering, duplicated or outer entry)
+/// named by path, so statuses can be compared between lists whose order differs.
 #[derive(PartialEq)]
-enum StatusKey {
-    Plain(PathStatus),
-    Redundant(String),
-    Duplicate(String),
+struct StatusKey {
+    status: &'static str,
+    refers_to: Option<String>,
 }
 
-fn status_key(status: &PathStatus, paths: &[PathEntry]) -> StatusKey {
-    match status {
-        PathStatus::Redundant(i) => StatusKey::Redundant(paths[*i].raw.clone()),
-        PathStatus::Duplicate(i) => StatusKey::Duplicate(paths[*i].raw.clone()),
-        s => StatusKey::Plain(*s),
+fn status_key(entry: &PathEntry, paths: &[PathEntry]) -> StatusKey {
+    let refers_to = match entry.status {
+        PathStatus::Redundant(i) | PathStatus::Duplicate(i) => Some(i),
+        PathStatus::Active => entry.other_volume_in,
+        _ => None,
+    };
+    StatusKey {
+        status: path_status_to_str(&entry.status),
+        refers_to: refers_to.map(|i| paths[i].raw.clone()),
     }
 }
 
 fn snapshot_statuses(paths: &[PathEntry]) -> Vec<(String, StatusKey)> {
     paths
         .iter()
-        .map(|e| (e.raw.clone(), status_key(&e.status, paths)))
+        .map(|e| (e.raw.clone(), status_key(e, paths)))
         .collect()
 }
 
-/// Indices (in `after`) of entries whose status changed compared to `before`.
-/// `skip` excludes a newly added entry.
+/// For each entry of `after`, its index in `before`; `None` for an entry that was not
+/// there (a newly added one).
+fn match_before(before: &[(String, StatusKey)], after: &[PathEntry]) -> Vec<Option<usize>> {
+    let mut used = vec![false; before.len()];
+    after
+        .iter()
+        .map(|entry| {
+            let j = (0..before.len()).find(|&j| !used[j] && before[j].0 == entry.raw)?;
+            used[j] = true;
+            Some(j)
+        })
+        .collect()
+}
+
+/// Indices (in `after`) of the entries that were there before (`map`, see
+/// `match_before`) and whose status changed.
 fn affected_indices(
     before: &[(String, StatusKey)],
     after: &[PathEntry],
-    skip: Option<usize>,
+    map: &[Option<usize>],
 ) -> Vec<usize> {
-    let mut used = vec![false; before.len()];
-    let mut affected = Vec::new();
-    for (i, entry) in after.iter().enumerate() {
-        if Some(i) == skip {
-            continue;
-        }
-        let Some(j) = (0..before.len()).find(|&j| !used[j] && before[j].0 == entry.raw) else {
-            continue;
-        };
-        used[j] = true;
-        if before[j].1 != status_key(&entry.status, after) {
-            affected.push(i);
-        }
-    }
-    affected
-}
-
-fn affected_entries_json(affected: &[usize], paths: &[PathEntry]) -> Vec<serde_json::Value> {
-    affected
-        .iter()
-        .map(|&i| entry_to_json(i, &paths[i], paths))
+    (0..after.len())
+        .filter(|&i| map[i].is_some_and(|j| before[j].1 != status_key(&after[i], after)))
         .collect()
 }
 
-fn print_affected_entries(affected: &[usize], paths: &[PathEntry]) {
+/// Affected entries of a dry run as JSON, numbered as they are now.
+fn affected_entries_json(
+    affected: &[usize],
+    after: &[PathEntry],
+    map: &[Option<usize>],
+) -> Vec<serde_json::Value> {
+    let label = current_label(after, map);
+    affected
+        .iter()
+        .filter_map(|&i| {
+            let note = path_status_note(&after[i], &label);
+            Some(entry_to_json(map[i]?, &after[i], note))
+        })
+        .collect()
+}
+
+/// Affected entries of a dry run, numbered as they are now.
+fn print_affected_entries(affected: &[usize], after: &[PathEntry], map: &[Option<usize>]) {
     if affected.is_empty() {
         println!("  No existing entries affected.");
-    } else {
-        println!("  Affected entries:");
-        for &i in affected {
-            let e = &paths[i];
-            let n = path_status_note(e, paths);
-            println!(
-                "    #{}: {} → {}{}",
-                i + 1,
-                abbreviate_path_str(&e.raw),
-                path_status_to_str(&e.status),
-                match &n {
-                    Some(n) => format!(" ({})", n),
-                    None => String::new(),
-                },
-            );
-        }
+        return;
     }
+    let label = current_label(after, map);
+    println!("  Affected entries:");
+    for &i in affected {
+        let Some(j) = map[i] else { continue };
+        let e = &after[i];
+        println!(
+            "    #{}: {} → {}{}",
+            j + 1,
+            abbreviate_path_str(&e.raw),
+            path_status_to_str(&e.status),
+            note_suffix(path_status_note(e, &label), " "),
+        );
+    }
+}
+
+/// `  → Status: <status> (<note>)`, after the line naming an added entry.
+fn print_status_line(entry: &PathEntry, note: Option<String>) {
+    println!(
+        "  → Status: {}{}",
+        path_status_to_str(&entry.status),
+        note_suffix(note, " ")
+    );
 }
 
 fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -831,7 +868,13 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
             .paths
             .iter()
             .enumerate()
-            .map(|(i, entry)| entry_to_json(i, entry, &config.paths))
+            .map(|(i, entry)| {
+                entry_to_json(
+                    i,
+                    entry,
+                    path_status_note(entry, &list_label(&config.paths)),
+                )
+            })
             .collect();
         println!("{}", json!(entries));
     } else {
@@ -839,19 +882,15 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
             println!("No paths configured.");
             return Ok(());
         }
+        let label = list_label(&config.paths);
         for (i, entry) in config.paths.iter().enumerate() {
-            let note = path_status_note(entry, &config.paths);
-            let note_str = match &note {
-                Some(n) => format!("  ({})", n),
-                None => String::new(),
-            };
             println!(
                 "#{:<3} {}  {}  {}{}",
                 i + 1,
                 abbreviate_path_str(&entry.raw),
                 entry.action.config_str(),
                 path_status_to_str(&entry.status),
-                note_str,
+                note_suffix(path_status_note(entry, &label), "  "),
             );
         }
     }
@@ -941,39 +980,36 @@ fn cmd_config_add(
     let new_entry = &config.paths[new_idx];
 
     if dry_run {
-        let affected = affected_indices(&before, &config.paths, Some(new_idx));
+        // Other entries are numbered as they are now (the numbers `config remove`
+        // takes); the new entry's `index` is the one it will get.
+        let map = match_before(&before, &config.paths);
+        let affected = affected_indices(&before, &config.paths, &map);
+        let note = path_status_note(new_entry, &current_label(&config.paths, &map));
 
         if json {
-            let added_json = entry_to_json(new_idx, new_entry, &config.paths);
-            let affected_json = affected_entries_json(&affected, &config.paths);
+            let added_json = entry_to_json(new_idx, new_entry, note);
+            let affected_json = affected_entries_json(&affected, &config.paths, &map);
             println!(
                 "{}",
                 json!({"would_add": added_json, "affected": affected_json})
             );
         } else {
-            let note = path_status_note(new_entry, &config.paths);
             println!(
                 "[dry-run] Would add: {} ({})",
                 abbreviate_path_str(&raw),
                 action_val.config_str(),
             );
-            println!(
-                "  → Status: {}{}",
-                path_status_to_str(&new_entry.status),
-                match &note {
-                    Some(n) => format!(" ({})", n),
-                    None => String::new(),
-                },
-            );
-            print_affected_entries(&affected, &config.paths);
+            print_status_line(new_entry, note);
+            print_affected_entries(&affected, &config.paths, &map);
         }
     } else {
         config.save_to_file(&CONFIG_PATH)?;
+        let note = path_status_note(new_entry, &list_label(&config.paths));
 
         if json {
             println!(
                 "{}",
-                json!({"added": entry_to_json(new_idx, new_entry, &config.paths)})
+                json!({"added": entry_to_json(new_idx, new_entry, note)})
             );
         } else {
             println!(
@@ -981,6 +1017,10 @@ fn cmd_config_add(
                 abbreviate_path_str(&raw),
                 action_val.config_str(),
             );
+            // Say when the new entry is not simply active (not found, covered, …).
+            if note.is_some() {
+                print_status_line(new_entry, note);
+            }
         }
     }
 
@@ -1009,15 +1049,20 @@ fn cmd_config_remove(
     }
 
     let before = snapshot_statuses(&config.paths);
-    let removed_json = entry_to_json(idx, &config.paths[idx], &config.paths);
+    let removed_json = entry_to_json(
+        idx,
+        &config.paths[idx],
+        path_status_note(&config.paths[idx], &list_label(&config.paths)),
+    );
     let removed = config.paths.remove(idx);
     config.refresh_statuses();
 
     if dry_run {
-        let affected = affected_indices(&before, &config.paths, None);
+        let map = match_before(&before, &config.paths);
+        let affected = affected_indices(&before, &config.paths, &map);
 
         if json {
-            let affected_json = affected_entries_json(&affected, &config.paths);
+            let affected_json = affected_entries_json(&affected, &config.paths, &map);
             println!(
                 "{}",
                 json!({"would_remove": removed_json, "affected": affected_json})
@@ -1029,7 +1074,7 @@ fn cmd_config_remove(
                 abbreviate_path_str(&removed.raw),
                 removed.action.config_str(),
             );
-            print_affected_entries(&affected, &config.paths);
+            print_affected_entries(&affected, &config.paths, &map);
         }
     } else {
         config.save_to_file(&CONFIG_PATH)?;
@@ -1097,16 +1142,12 @@ fn pattern_to_json(p: &ProtectPattern) -> serde_json::Value {
 }
 
 fn print_pattern(p: &ProtectPattern, width: usize) {
-    let note = match pattern_note(p) {
-        Some(n) => format!("  ({})", n),
-        None => String::new(),
-    };
     println!(
         "{:<width$}  {:<4}  {}{}",
         p.raw,
         pattern_kind_str(p),
         pattern_status_to_str(&p.status),
-        note,
+        note_suffix(pattern_note(p), "  "),
         width = width
     );
 }
