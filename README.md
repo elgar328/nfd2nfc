@@ -107,7 +107,9 @@ The Logs tab lets you browse past watcher logs and follow new entries in real ti
 
 The Browser tab lets you inspect files and directories for their Unicode normalization form and convert them directly. The watcher also converts existing names in watched directories when it starts, so use this tab for places it does not watch or to convert names to NFD.
 
-Folder conversions skip items that match protect patterns while **Protect** is on. Press `p` to turn it off and convert protected items as well. It turns back on when you leave the tab.
+Folder conversions skip items that match protect patterns while **Protect** is on. Press `p` to turn it off and convert protected items as well. It turns back on when you leave the tab. If the config file cannot be read, folder conversions with Protect on are refused instead of falling back to the default patterns: fix the file, or turn Protect off (`--no-protect` in the CLI).
+
+Names that mix composed and decomposed characters are shown as **Mixed** and convert to NFC.
 
 Folder conversions (here and in the CLI) also skip iCloud folders whose contents are not downloaded, so they are not downloaded just to be converted, and report how many were skipped.
 
@@ -203,7 +205,7 @@ brew install nfd2nfc
 brew upgrade nfd2nfc
 ```
 
-When you upgrade from 3.0 or later, a running watcher restarts itself on the new version.
+When you upgrade from 3.0 or later, a running watcher restarts itself with the new version.
 
 If you have granted Full Disk Access, you must reconfigure it after upgrading. Then run `nfd2nfc watcher restart`, so that the startup scan covers the folders it could not read before.
 
