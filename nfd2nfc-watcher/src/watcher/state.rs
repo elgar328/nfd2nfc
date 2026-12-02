@@ -187,11 +187,19 @@ pub(super) struct Active {
     pub(super) dirty: Arc<AtomicBool>,
     /// The last attempt to point the stream at the watched folders failed.
     pub(super) stream_failed: bool,
-    /// Number of the newest config read handled (see `Background::Reloaded`).
-    pub(super) reload_seq: u64,
+    /// Config reads started so far; numbers them (see `Background::Reloaded`).
+    pub(super) reads_issued: u64,
+    /// Number of the newest config read handled.
+    pub(super) newest_read: u64,
 }
 
 impl Active {
+    /// Number a config read about to start.
+    pub(super) fn next_read(&mut self) -> u64 {
+        self.reads_issued += 1;
+        self.reads_issued
+    }
+
     /// The resume point of the current stream.
     pub(super) fn latest_id(&self) -> u64 {
         self.stream
@@ -207,11 +215,20 @@ type RootInodes = Vec<(ActiveEntry, u64)>;
 /// Results of work done off the event loop, with the inodes of the config's entry
 /// folders and the epoch they started from.
 pub(super) enum Background {
-    /// The config file was read again, with the number of that read: reads may finish
-    /// out of order, and one older than a read already handled holds older text.
-    Reloaded(Loaded, RootInodes, u64, u64),
+    /// The config file was read again. Reads may finish out of order, and one older
+    /// than a read already handled holds older text: `read` numbers them.
+    Reloaded {
+        loaded: Loaded,
+        inodes: RootInodes,
+        epoch: u64,
+        read: u64,
+    },
     /// The applied config with its paths checked again on disk.
-    Revalidated(Config, RootInodes, u64),
+    Revalidated {
+        config: Config,
+        inodes: RootInodes,
+        epoch: u64,
+    },
 }
 
 /// Shared handles the background results are applied with.
@@ -225,14 +242,19 @@ pub(super) struct Apply<'a> {
 
 pub(super) fn handle_background(active: &mut Active, result: Background, ctx: &Apply) {
     match result {
-        Background::Reloaded(_, _, _, seq) if seq <= active.reload_seq => {}
-        Background::Reloaded(_, _, epoch, seq) if epoch != active.epoch => {
-            active.reload_seq = seq;
+        Background::Reloaded { read, .. } if read <= active.newest_read => {}
+        Background::Reloaded { epoch, read, .. } if epoch != active.epoch => {
+            active.newest_read = read;
             // Read while another config was being applied: read the file again.
             ctx.config_changed.notify_one();
         }
-        Background::Reloaded(loaded, inodes, _, seq) => {
-            active.reload_seq = seq;
+        Background::Reloaded {
+            loaded,
+            inodes,
+            read,
+            ..
+        } => {
+            active.newest_read = read;
             if (&loaded.text, &loaded.hash) == (&active.seen.0, &active.seen.1) {
                 return;
             }
@@ -254,8 +276,8 @@ pub(super) fn handle_background(active: &mut Active, result: Background, ctx: &A
             }
         }
         // Checked against a config that has been replaced since: drop it.
-        Background::Revalidated(_, _, epoch) if epoch != active.epoch => {}
-        Background::Revalidated(config, inodes, _) => {
+        Background::Revalidated { epoch, .. } if epoch != active.epoch => {}
+        Background::Revalidated { config, inodes, .. } => {
             // Without a rule change, a watch folder may still have been replaced.
             rescan_replaced_folders(active, &inodes, ctx.queue);
             active.root_inodes = inodes.clone();
@@ -617,7 +639,8 @@ mod tests {
             last_full_scan: 0,
             dirty: Arc::new(AtomicBool::new(false)),
             stream_failed: false,
-            reload_seq: 0,
+            reads_issued: 0,
+            newest_read: 0,
         }
     }
 
@@ -699,7 +722,11 @@ mod tests {
         // Started before the last apply (epoch 2): ignored.
         handle_background(
             &mut active,
-            Background::Revalidated(watching.clone(), Vec::new(), 2),
+            Background::Revalidated {
+                config: watching.clone(),
+                inodes: Vec::new(),
+                epoch: 2,
+            },
             &ctx,
         );
         assert!(active.entries.is_empty());
@@ -708,7 +735,11 @@ mod tests {
         // Current: applied, and the epoch moves on.
         handle_background(
             &mut active,
-            Background::Revalidated(watching, Vec::new(), 3),
+            Background::Revalidated {
+                config: watching,
+                inodes: Vec::new(),
+                epoch: 3,
+            },
             &ctx,
         );
         assert_eq!(active.entries.len(), 1);
@@ -807,7 +838,11 @@ mod tests {
         let epoch = active.epoch;
         handle_background(
             &mut active,
-            Background::Revalidated(config.clone(), inodes.clone(), epoch),
+            Background::Revalidated {
+                config: config.clone(),
+                inodes: inodes.clone(),
+                epoch,
+            },
             &ctx,
         );
         assert_ne!(active.root_inodes, old);
@@ -825,7 +860,11 @@ mod tests {
         };
         handle_background(
             &mut active,
-            Background::Revalidated(config, inodes, epoch),
+            Background::Revalidated {
+                config,
+                inodes,
+                epoch,
+            },
             &ctx,
         );
         assert!(queue.pending_jobs().is_empty());
@@ -864,7 +903,12 @@ mod tests {
         };
         handle_background(
             &mut active,
-            Background::Reloaded(unreadable, Vec::new(), epoch, 1),
+            Background::Reloaded {
+                loaded: unreadable,
+                inodes: Vec::new(),
+                epoch,
+                read: 1,
+            },
             &ctx,
         );
         assert_eq!(active.entries.len(), 1);
@@ -877,7 +921,12 @@ mod tests {
         };
         handle_background(
             &mut active,
-            Background::Reloaded(missing, Vec::new(), epoch, 2),
+            Background::Reloaded {
+                loaded: missing,
+                inodes: Vec::new(),
+                epoch,
+                read: 2,
+            },
             &ctx,
         );
         assert!(active.entries.is_empty());
@@ -909,7 +958,12 @@ mod tests {
         let watching = config_of(&[(dir.as_path(), PathAction::Watch)], &[]);
         handle_background(
             &mut active,
-            Background::Reloaded(read(watching, "now"), Vec::new(), 0, 2),
+            Background::Reloaded {
+                loaded: read(watching, "now"),
+                inodes: Vec::new(),
+                epoch: 0,
+                read: 2,
+            },
             &ctx,
         );
         assert_eq!(active.entries.len(), 1);
@@ -918,7 +972,12 @@ mod tests {
         let epoch = active.epoch;
         handle_background(
             &mut active,
-            Background::Reloaded(read(Config::default(), "before"), Vec::new(), epoch, 1),
+            Background::Reloaded {
+                loaded: read(Config::default(), "before"),
+                inodes: Vec::new(),
+                epoch,
+                read: 1,
+            },
             &ctx,
         );
         assert_eq!(active.entries.len(), 1);

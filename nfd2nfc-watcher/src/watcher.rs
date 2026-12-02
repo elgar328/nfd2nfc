@@ -240,7 +240,8 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         last_full_scan: 0,
         dirty: Arc::new(AtomicBool::new(false)),
         stream_failed: false,
-        reload_seq: 0,
+        reads_issued: 0,
+        newest_read: 0,
     };
     if let Some(e) = stream_error {
         error!(
@@ -271,8 +272,6 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // One revalidation at a time; a request made while one runs is done right after.
     let revalidating = Arc::new(AtomicBool::new(false));
     let mut revalidate_again = false;
-    // Numbers the config reads, so a slow one never lands after a newer one.
-    let mut reload_seq: u64 = 0;
 
     let handling = Handling {
         queue: queue.clone(),
@@ -314,8 +313,8 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             _ = config_changed.notified() => {
                 let tx = bg_tx.clone();
                 let epoch = active.epoch;
-                reload_seq += 1;
-                let seq = reload_seq;
+                // Numbered, so a slow read never lands after a newer one.
+                let read = active.next_read();
                 let known = active.roots.clone();
                 spawn_counted(&handling, move || {
                     let loaded = load_config_file(&CONFIG_PATH);
@@ -325,7 +324,12 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                         access::probe(&watch_roots(&entries), &known, false);
                     }
                     let inodes = with_inodes(&entries);
-                    let _ = tx.blocking_send(Background::Reloaded(loaded, inodes, epoch, seq));
+                    let _ = tx.blocking_send(Background::Reloaded {
+                        loaded,
+                        inodes,
+                        epoch,
+                        read,
+                    });
                 });
             }
             _ = revalidate_timer.tick() => {
@@ -347,12 +351,16 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                         // Cleared before the result is sent, so the next one can start
                         // as soon as this result is seen.
                         drop(busy);
-                        let _ = tx.blocking_send(Background::Revalidated(config, inodes, epoch));
+                        let _ = tx.blocking_send(Background::Revalidated {
+                            config,
+                            inodes,
+                            epoch,
+                        });
                     });
                 }
             }
             Some(result) = bg_rx.recv() => {
-                if matches!(result, Background::Revalidated(..))
+                if matches!(result, Background::Revalidated { .. })
                     && std::mem::take(&mut revalidate_again)
                 {
                     revalidate_timer.reset_immediately();
