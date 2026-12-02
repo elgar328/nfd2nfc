@@ -129,7 +129,7 @@ pub fn confirm_watcher_started() -> Result<(), String> {
         }
     }
 
-    Err("Watcher started but heartbeat not detected".to_string())
+    Err("The watcher service was loaded, but no heartbeat was detected".to_string())
 }
 
 /// Stop the service and disable auto-start, then wait until it has stopped. Auto-start
@@ -311,9 +311,10 @@ fn migrate_legacy_plist() -> Result<bool, String> {
         return Ok(false);
     }
 
-    // The new plist first: without a watcher binary to run, the legacy service is
-    // left as it is rather than removed with nothing to replace it.
-    let content = plist_content()?;
+    // The new plist (another file) first: if there is no watcher binary to run or the
+    // plist cannot be written, the legacy service is left as it is rather than
+    // removed with nothing to replace it.
+    write_plist(&plist_content()?)?;
 
     // Unload the legacy service (ignore errors — it may not be loaded).
     let _ = bootout_service("homebrew.mxcl.nfd2nfc");
@@ -321,7 +322,6 @@ fn migrate_legacy_plist() -> Result<bool, String> {
     // Delete the legacy plist file.
     let _ = std::fs::remove_file(&*LEGACY_PLIST_PATH);
 
-    write_plist(&content)?;
     load_service("load migrated service")?;
 
     Ok(true)
