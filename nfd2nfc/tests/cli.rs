@@ -479,6 +479,25 @@ fn protect_patterns() {
     );
     let list = home.json(&["config", "protect", "list", "--json"]);
     assert_eq!(list, reset["patterns"]);
+
+    // A path that leads to the root folder is refused like "/".
+    for pattern in ["/", "/Users/.."] {
+        let err = home.fails(&["config", "protect", "add", pattern, "--json"]);
+        assert!(err.contains("Cannot protect the root folder"), "{err}");
+    }
+    assert_eq!(home.json(&["config", "protect", "list", "--json"]), list);
+    // Written into the file by hand: listed as invalid, without a type.
+    fs::write(
+        home.config_file(),
+        "config_version = 3\nprotect_patterns = [\"/Users/..\", \"/\"]\n",
+    )
+    .unwrap();
+    let list = home.json(&["config", "protect", "list", "--json"]);
+    for p in list.as_array().unwrap() {
+        assert_eq!(p["status"], "invalid", "{p}");
+        assert!(p["type"].is_null(), "{p}");
+        assert_eq!(p["note"], "Cannot protect the root folder", "{p}");
+    }
 }
 
 #[test]

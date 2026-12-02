@@ -9,7 +9,7 @@ use serde_json::json;
 use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
 use nfd2nfc_core::constants::{CONFIG_PATH, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
-use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules, validate_pattern};
+use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules};
 use nfd2nfc_core::utils::{
     AccessWait, CONFIG_HASH_INVALID, abbreviate_home_path, count, current_config_hash, expand_tilde,
 };
@@ -1133,13 +1133,13 @@ fn pattern_note(p: &ProtectPattern) -> Option<String> {
 }
 
 fn pattern_kind_str(p: &ProtectPattern) -> &'static str {
-    p.kind.map(|k| k.as_str()).unwrap_or("-")
+    p.valid_kind().map(|k| k.as_str()).unwrap_or("-")
 }
 
 fn pattern_to_json(p: &ProtectPattern) -> serde_json::Value {
     json!({
         "pattern": p.raw,
-        "type": p.kind.map(|k| k.as_str()),
+        "type": p.valid_kind().map(|k| k.as_str()),
         "status": pattern_status_to_str(&p.status),
         "note": pattern_note(p),
     })
@@ -1185,14 +1185,17 @@ fn cmd_protect_add(
     dry_run: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    validate_pattern(pattern)
-        .map_err(|e| format!("Invalid pattern '{}': {}", pattern.trim(), e))?;
+    // Resolved, so a path that leads to the root folder ("/Users/..") is refused too.
+    let candidate = ProtectPattern::new(pattern);
+    if let PatternStatus::Invalid(e) = candidate.status {
+        return Err(format!("Invalid pattern '{}': {}", pattern.trim(), e).into());
+    }
     let mut config = load_config_for_edit()?;
     if let Some(i) = config.find_pattern(pattern, None) {
         return Err(format!("Pattern already exists: {}", config.protect[i].raw).into());
     }
 
-    config.protect.push(ProtectPattern::new(pattern));
+    config.protect.push(candidate);
     config.refresh_statuses();
     let added = config
         .find_pattern(pattern, None)

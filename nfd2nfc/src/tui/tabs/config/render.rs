@@ -375,7 +375,7 @@ fn render_protect(state: &mut ConfigState, f: &mut Frame, inner: Rect) {
             };
             Row::new(vec![
                 Cell::from(Line::from(Span::styled(p.raw.clone(), pattern_style))),
-                Cell::from(p.kind.map(|k| k.label()).unwrap_or("-")),
+                Cell::from(p.valid_kind().map(|k| k.label()).unwrap_or("-")),
                 Cell::from(format!("{} {}", p.status.symbol(), p.status.as_str()))
                     .style(status_style),
             ])

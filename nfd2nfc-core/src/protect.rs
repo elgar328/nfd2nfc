@@ -243,7 +243,8 @@ fn wildcard_match(pat: &[char], name: &[char]) -> bool {
 pub struct ProtectPattern {
     /// Pattern as written by the user (whitespace-trimmed).
     pub raw: String,
-    /// None if the pattern is invalid.
+    /// None if the text is not a valid pattern. A path pattern that leads to the root
+    /// folder keeps its kind and has status `Invalid(RootPath)` (see [`Self::valid_kind`]).
     pub kind: Option<PatternKind>,
     pub status: PatternStatus,
     /// Normalized comparison key: one element for names, path components for paths.
@@ -300,7 +301,11 @@ impl ProtectPattern {
                 let (resolved, exists) = resolve_path(&expand_tilde(&cleaned));
                 self.key = path_key(&resolved);
                 self.resolved = Some(resolved);
-                self.status = if exists {
+                self.status = if self.key.is_empty() {
+                    // Leads to the root folder ("/Users/.."): patterns apply only
+                    // below a root, so it would protect nothing. Rejected like "/".
+                    PatternStatus::Invalid(PatternError::RootPath)
+                } else if exists {
                     PatternStatus::Active
                 } else {
                     PatternStatus::NotFound
@@ -310,9 +315,18 @@ impl ProtectPattern {
         }
     }
 
+    /// The kind, or `None` while the pattern is invalid (also a path pattern that
+    /// leads to the root folder).
+    pub fn valid_kind(&self) -> Option<PatternKind> {
+        match self.status {
+            PatternStatus::Invalid(_) => None,
+            _ => self.kind,
+        }
+    }
+
     /// Whether two patterns protect the same thing (falls back to raw text when invalid).
     pub fn same_as(&self, other: &ProtectPattern) -> bool {
-        match (self.kind, other.kind) {
+        match (self.valid_kind(), other.valid_kind()) {
             (Some(a), Some(b)) => a == b && self.key == other.key,
             (None, None) => self.raw == other.raw,
             _ => false,
@@ -345,7 +359,7 @@ pub fn refresh_pattern_statuses(patterns: &mut [ProtectPattern]) {
         p.refresh();
     }
     for i in 0..patterns.len() {
-        if patterns[i].kind.is_none() {
+        if patterns[i].valid_kind().is_none() {
             continue;
         }
         let is_dup = (0..i).any(|j| {
@@ -646,6 +660,21 @@ mod tests {
         assert_eq!(validate_pattern("."), Err(PatternError::DotName));
         assert_eq!(validate_pattern(".."), Err(PatternError::DotName));
         assert_eq!(validate_pattern("/"), Err(PatternError::RootPath));
+    }
+
+    #[test]
+    fn pattern_leading_to_root_is_invalid() {
+        let mut ps = vec![ProtectPattern::new("/Users/.."), ProtectPattern::new("/..")];
+        refresh_pattern_statuses(&mut ps);
+        for p in &ps {
+            assert_eq!(p.status, PatternStatus::Invalid(PatternError::RootPath));
+            assert_eq!(p.kind, Some(PatternKind::Path));
+            assert_eq!(p.valid_kind(), None);
+        }
+        // Told apart by their text, like other invalid patterns.
+        assert!(!ps[0].same_as(&ps[1]));
+        assert!(ps[0].same_as(&ProtectPattern::new("/Users/..")));
+        assert!(ProtectRules::new(&ps).is_empty());
     }
 
     #[test]
