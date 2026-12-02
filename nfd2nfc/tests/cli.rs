@@ -604,6 +604,36 @@ fn convert_name_mode() {
     fs::write(home.path.join(nfd("파일.txt")), "").unwrap();
     let typed = format!("~/{}", nfc("파일.txt"));
 
+    // A dry run lists the item by its real path and stored name, as a conversion
+    // and folder modes do, not as typed (here relative, in NFC).
+    fs::create_dir(home.join("sub")).unwrap();
+    let relative = format!("../{}", nfc("파일.txt"));
+    let out = home.run_in(
+        &home.join("sub"),
+        &["convert", &relative, "--dry-run", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let preview: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        keys(&preview),
+        [
+            "count",
+            "errors",
+            "not_downloaded",
+            "skipped",
+            "target",
+            "would_convert"
+        ]
+    );
+    assert_eq!(
+        strings(&preview["would_convert"]),
+        [format!("~/{}", nfd("파일.txt"))]
+    );
+
     let done = home.json(&["convert", &typed, "--json"]);
     assert_eq!(
         keys(&done),

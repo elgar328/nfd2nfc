@@ -1290,11 +1290,83 @@ fn cmd_convert(
         }
     };
 
-    if dry_run {
-        cmd_convert_dry_run(&path_val, mode_val, target_val, &rules, json)
+    let outcome = run_conversion(&path_val, mode_val, target_val, &rules, dry_run)?;
+    if json {
+        let key = if dry_run {
+            "would_convert"
+        } else {
+            "converted"
+        };
+        println!(
+            "{}",
+            json!({
+                "target": target_val.to_string().to_lowercase(),
+                key: outcome.items,
+                "count": outcome.items.len(),
+                "errors": json_errors(&outcome.errors),
+                "skipped": outcome.skipped,
+                "not_downloaded": outcome.not_downloaded,
+            })
+        );
     } else {
-        cmd_convert_execute(&path_val, mode_val, target_val, &rules, json)
+        print_report(target_val, &outcome.items, &outcome.errors, dry_run);
+        print_skipped(&outcome.skipped, &outcome.not_downloaded);
     }
+    conversion_result(outcome.errors.len(), dry_run)
+}
+
+/// What a conversion did, or what its dry run would do.
+struct Outcome {
+    /// Converted items as they are named now, or for a dry run, the items that would
+    /// be converted as they are named now (both by their real path).
+    items: Vec<String>,
+    errors: Vec<normalizer::ConversionError>,
+    /// Protected items left out.
+    skipped: Vec<String>,
+    /// Folders left out because their contents are not downloaded.
+    not_downloaded: Vec<String>,
+}
+
+/// Convert `path` (or with `dry_run`, find what would be converted: folder modes walk
+/// exactly as the conversion does, without renaming).
+fn run_conversion(
+    path: &Path,
+    mode: ConvertMode,
+    target: NormalizationTarget,
+    rules: &ProtectRules,
+    dry_run: bool,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let shown = |r: &normalizer::ConversionResult| {
+        abbreviate_home_path(if dry_run { &r.from } else { &r.to })
+    };
+    let recursive = match mode {
+        ConvertMode::Name => {
+            let result = if dry_run {
+                normalizer::preview_single_file(path, target)
+            } else {
+                normalizer::normalize_single_file(path, target)
+            };
+            let (items, errors) = match result {
+                Ok(result) => (result.iter().map(shown).collect(), Vec::new()),
+                Err(e) => (Vec::new(), vec![single_error(path, e)]),
+            };
+            return Ok(Outcome {
+                items,
+                errors,
+                skipped: Vec::new(),
+                not_downloaded: Vec::new(),
+            });
+        }
+        ConvertMode::TopLevel => false,
+        ConvertMode::Recursive => true,
+    };
+    let result = normalizer::normalize_directory(path, recursive, target, rules, dry_run)?;
+    Ok(Outcome {
+        items: result.converted.iter().map(shown).collect(),
+        errors: result.errors,
+        skipped: display_paths(&result.skipped),
+        not_downloaded: display_paths(&result.not_downloaded),
+    })
 }
 
 fn print_skipped(skipped: &[String], not_downloaded: &[String]) {
@@ -1384,126 +1456,6 @@ fn conversion_result(errors: usize, dry_run: bool) -> Result<(), Box<dyn std::er
     }
     let verb = if dry_run { "cannot" } else { "could not" };
     Err(format!("{} {verb} be converted", count(errors, "item")).into())
-}
-
-fn cmd_convert_dry_run(
-    path: &Path,
-    mode: ConvertMode,
-    target: NormalizationTarget,
-    rules: &ProtectRules,
-    json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Folder modes walk exactly as the conversion does, without renaming.
-    let (would_convert, errors, skipped, not_downloaded) = match mode {
-        ConvertMode::Name => {
-            let (would_convert, errors) = match normalizer::preview_single_file(path, target) {
-                Ok(Some(_)) => (vec![abbreviate_home_path(path)], Vec::new()),
-                Ok(None) => (Vec::new(), Vec::new()),
-                Err(e) => (Vec::new(), vec![single_error(path, e)]),
-            };
-            (would_convert, errors, Vec::new(), Vec::new())
-        }
-        ConvertMode::TopLevel | ConvertMode::Recursive => {
-            let recursive = matches!(mode, ConvertMode::Recursive);
-            let result = normalizer::normalize_directory(path, recursive, target, rules, true)?;
-            let would_convert = result
-                .converted
-                .iter()
-                .map(|r| abbreviate_home_path(&r.from))
-                .collect();
-            (
-                would_convert,
-                result.errors,
-                display_paths(&result.skipped),
-                display_paths(&result.not_downloaded),
-            )
-        }
-    };
-
-    if json {
-        println!(
-            "{}",
-            json!({
-                "target": target.to_string().to_lowercase(),
-                "would_convert": would_convert,
-                "count": would_convert.len(),
-                "errors": json_errors(&errors),
-                "skipped": skipped,
-                "not_downloaded": not_downloaded,
-            })
-        );
-    } else {
-        print_report(target, &would_convert, &errors, true);
-        print_skipped(&skipped, &not_downloaded);
-    }
-
-    conversion_result(errors.len(), true)
-}
-
-fn cmd_convert_execute(
-    path: &Path,
-    mode: ConvertMode,
-    target: NormalizationTarget,
-    rules: &ProtectRules,
-    json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match mode {
-        ConvertMode::Name => {
-            let (result, errors) = match normalizer::normalize_single_file(path, target) {
-                Ok(result) => (result, Vec::new()),
-                Err(e) => (None, vec![single_error(path, e)]),
-            };
-            let converted: Vec<String> =
-                result.iter().map(|r| abbreviate_home_path(&r.to)).collect();
-            if json {
-                println!(
-                    "{}",
-                    json!({
-                        "target": target.to_string().to_lowercase(),
-                        "converted": converted,
-                        "errors": json_errors(&errors),
-                        "count": converted.len(),
-                        "skipped": [],
-                        "not_downloaded": [],
-                    })
-                );
-            } else {
-                print_report(target, &converted, &errors, false);
-            }
-            conversion_result(errors.len(), false)?;
-        }
-        ConvertMode::TopLevel | ConvertMode::Recursive => {
-            let recursive = matches!(mode, ConvertMode::Recursive);
-            let result = normalizer::normalize_directory(path, recursive, target, rules, false)?;
-            let skipped = display_paths(&result.skipped);
-            let not_downloaded = display_paths(&result.not_downloaded);
-            let converted: Vec<String> = result
-                .converted
-                .iter()
-                .map(|r| abbreviate_home_path(&r.to))
-                .collect();
-
-            if json {
-                println!(
-                    "{}",
-                    json!({
-                        "target": target.to_string().to_lowercase(),
-                        "converted": converted,
-                        "errors": json_errors(&result.errors),
-                        "count": result.converted.len(),
-                        "skipped": skipped,
-                        "not_downloaded": not_downloaded,
-                    })
-                );
-            } else {
-                print_report(target, &converted, &result.errors, false);
-                print_skipped(&skipped, &not_downloaded);
-            }
-            conversion_result(result.errors.len(), false)?;
-        }
-    }
-
-    Ok(())
 }
 
 // === Log ===
