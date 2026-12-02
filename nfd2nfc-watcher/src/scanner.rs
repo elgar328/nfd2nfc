@@ -141,8 +141,11 @@ struct Inner {
     fast_waiting: AtomicUsize,
     /// A scan failed or hit errors during this run.
     dirty: AtomicBool,
-    on_startup_done: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_startup_done: Mutex<Option<StartupDone>>,
 }
+
+/// Called once the startup jobs are done (see `ScanQueue::on_startup_done`).
+type StartupDone = Box<dyn FnOnce() + Send>;
 
 /// Handle to the scan queue. Cheap to clone.
 #[derive(Clone)]
@@ -223,7 +226,11 @@ impl ScanQueue {
                 rescan: kind == Kind::Rescan,
             },
         );
-        self.after_change(&mut state, &rules);
+        let startup_done = self.after_change(&mut state, &rules);
+        drop(state);
+        if let Some(f) = startup_done {
+            f();
+        }
     }
 
     /// Queue a scan of a folder that appeared. A folder reported again as created
@@ -296,8 +303,8 @@ impl ScanQueue {
     }
 
     /// Whether the startup jobs registered with `on_startup_done` are not done yet.
-    /// The slow lane is checked as well: jobs dropped by `compact` leave it empty
-    /// without a `finish` that would run the callback.
+    /// The slow lane is checked as well: a callback still stored while the lane is
+    /// idle has been taken already and is about to run.
     pub fn startup_pending(&self) -> bool {
         let state = self.lock();
         let slow = &state.lanes[SLOW];
@@ -310,7 +317,11 @@ impl ScanQueue {
             .is_some()
     }
 
-    fn after_change(&self, state: &mut State, rules: &ScanRules) {
+    /// Merge an overfull lane, publish the change and wake the threads. Returns the
+    /// startup callback when the slow lane has nothing left to do; the caller runs it
+    /// once the state is unlocked.
+    #[must_use]
+    fn after_change(&self, state: &mut State, rules: &ScanRules) -> Option<StartupDone> {
         for lane in [FAST, SLOW] {
             if state.lanes[lane].pending.len() > LANE_CAP {
                 compact(state, lane, rules);
@@ -321,6 +332,19 @@ impl ScanQueue {
             .store(state.lanes[FAST].pending.len(), Ordering::Release);
         for w in &self.inner.wake {
             w.notify_one();
+        }
+        // Taken while the state is locked: a callback registered after this point
+        // belongs to jobs requested after it. Checked after `compact`, which may have
+        // emptied the lane without a `finish` that would report it.
+        let slow = &state.lanes[SLOW];
+        if slow.running.is_none() && slow.pending.is_empty() {
+            self.inner
+                .on_startup_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        } else {
+            None
         }
     }
 
@@ -426,21 +450,7 @@ impl ScanQueue {
                 }
             }
         }
-        // Taken while the state is locked: a callback registered after this point
-        // belongs to jobs requested after it.
-        let mut startup_done = None;
-        if lane == SLOW {
-            let slow = &state.lanes[SLOW];
-            if slow.running.is_none() && slow.pending.is_empty() {
-                startup_done = self
-                    .inner
-                    .on_startup_done
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-            }
-        }
-        self.after_change(&mut state, &rules);
+        let startup_done = self.after_change(&mut state, &rules);
         drop(state);
         if let Some(f) = startup_done {
             f();
@@ -955,6 +965,26 @@ mod tests {
         assert!(q.startup_pending());
         let dir = job.dir().to_path_buf();
         q.finish(SLOW, kind, rescan, &dir, Ok(scan::RunResult::default()));
+        assert!(done.load(Ordering::Acquire));
+        assert!(!q.startup_pending());
+    }
+
+    #[test]
+    fn startup_done_when_compaction_empties_the_slow_lane() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request(tree("/w"), Kind::Startup);
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        q.on_startup_done(move || d.store(true, Ordering::Release));
+        assert!(q.startup_pending());
+        // No entry governs any waiting job any more: merging them drops them all.
+        q.rules()
+            .replace(ScanRules::from_parts(Vec::new(), ProtectRules::empty()));
+        // With the startup job, the last request makes the lane overfull.
+        for i in 0..LANE_CAP {
+            q.request(tree(&format!("/x/{i}")), Kind::Rescan);
+        }
+        assert!(pending_dirs(&q, SLOW).is_empty());
         assert!(done.load(Ordering::Acquire));
         assert!(!q.startup_pending());
     }
