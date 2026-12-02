@@ -150,12 +150,9 @@ impl LineCache {
     }
 
     fn remove_padding(&mut self) {
-        // Padding lines have empty text, is_first=false, at the end
-        while self
-            .lines
-            .back()
-            .is_some_and(|l| l.text.is_empty() && !l.is_first)
-        {
+        // The padding lines are always last (pushed after every rebuild and append),
+        // and an entry may end with empty lines of its own.
+        for _ in 0..BOTTOM_PADDING_LINES {
             self.lines.pop_back();
         }
     }
@@ -439,5 +436,15 @@ mod tests {
         let texts: Vec<&str> = cache.lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts[..3], ["ab", "cd", "ef"]);
         assert_eq!(cache.total_lines(), 3 + BOTTOM_PADDING_LINES);
+    }
+
+    #[test]
+    fn a_message_with_line_breaks_keeps_its_empty_lines() {
+        let entries: VecDeque<LogEntry> = ["a\n\nb"].into_iter().map(entry).collect();
+        let mut cache = LineCache::new();
+        cache.rebuild(&entries, 10, 0);
+        cache.append_entry(&entry("c"), 1, 10);
+        let texts: Vec<&str> = cache.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts[..4], ["a", "", "b", "c"]);
     }
 }

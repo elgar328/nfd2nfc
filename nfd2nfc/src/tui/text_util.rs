@@ -12,13 +12,28 @@ pub fn wrapped_height(text: &str, width: u16, trim: bool) -> u16 {
     u16::try_from(lines).unwrap_or(u16::MAX).max(1)
 }
 
-/// Wrap text to fit within max_width, respecting Unicode character boundaries.
+/// Wrap text to fit within max_width, respecting Unicode character boundaries. Line
+/// breaks in the text start a new line (trailing ones are dropped). At least one
+/// line.
 pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 {
-        return vec![text.to_string()];
-    }
-
     let mut lines = Vec::new();
+    for line in text.trim_end_matches(['\n', '\r']).split('\n') {
+        wrap_line(
+            line.strip_suffix('\r').unwrap_or(line),
+            max_width,
+            &mut lines,
+        );
+    }
+    lines
+}
+
+/// Wrap one line of text into `lines`: at least one line, all of it at width 0.
+fn wrap_line(text: &str, max_width: usize, lines: &mut Vec<String>) {
+    if max_width == 0 {
+        lines.push(text.to_string());
+        return;
+    }
+    let start = lines.len();
     let mut current_line = String::new();
     let mut current_width = 0;
 
@@ -35,15 +50,9 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
         current_width += char_width;
     }
 
-    if !current_line.is_empty() {
+    if !current_line.is_empty() || lines.len() == start {
         lines.push(current_line);
     }
-
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-
-    lines
 }
 
 /// Keep the end of `text` within `max_width` columns, with "…" in front when cut.
@@ -111,6 +120,15 @@ mod tests {
         assert_eq!(truncate_end("abc", 5), "abc");
         assert_eq!(truncate_end("가나", 3), "가");
         assert_eq!(truncate_end("x", 0), "");
+    }
+
+    #[test]
+    fn wrap_text_breaks_at_newlines() {
+        assert_eq!(wrap_text("one\ntwo", 10), ["one", "two"]);
+        assert_eq!(wrap_text("one\n\ntwo\n", 10), ["one", "", "two"]);
+        assert_eq!(wrap_text("abcdef\r\ngh", 4), ["abcd", "ef", "gh"]);
+        assert_eq!(wrap_text("", 4), [""]);
+        assert_eq!(wrap_text("a\nb", 0), ["a", "b"]);
     }
 
     #[test]
