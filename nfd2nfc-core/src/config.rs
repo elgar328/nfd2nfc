@@ -818,7 +818,7 @@ fn write_atomic(
     path: &Path,
     text: &str,
     backup: Option<(&str, &[u8])>,
-) -> Result<Option<PathBuf>, ConfigError> {
+) -> std::io::Result<Option<PathBuf>> {
     let (target, via_link) = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
             Ok(target) => (target, true),
@@ -842,13 +842,13 @@ fn write_atomic(
         .unwrap_or_else(|| "config".to_string());
     let meta = fs::metadata(&target).ok();
     if meta.as_ref().is_some_and(|m| !may_replace(&target, m)) {
-        return Err(ConfigError::Io(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
                 "{} is not writable (read-only, owned by another user, or refused by an ACL, a file flag or a read-only volume); fix its owner or permissions",
                 target.display()
             ),
-        )));
+        ));
     }
     let permissions = meta.map(|m| m.permissions());
 
@@ -876,9 +876,17 @@ fn write_atomic(
         if let Some(b) = &saved {
             let _ = fs::remove_file(b);
         }
-        return Err(ConfigError::Io(e));
+        return Err(e);
     }
     Ok(saved)
+}
+
+/// Replace (or create) the file at `path` with `text` atomically: readers see the old
+/// or the new contents, never a part. Same rules as config saves (`write_atomic`): a
+/// symlink is kept (its target is replaced), permissions are kept, and a file this
+/// user may not replace is refused. Used for the launchd plist.
+pub fn write_file_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    write_atomic(path, text, None).map(|_| ())
 }
 
 /// Whether this user may replace the existing file at `path`: it is not read-only,
@@ -2034,6 +2042,53 @@ action = "exclude"
 
         fs::write(&path, "config_version = 99\n").unwrap();
         assert!(migrate_config_at(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // Created, with its folder.
+        let new = dir.join("a/b/file.plist");
+        write_file_atomic(&new, "one").unwrap();
+        assert_eq!(fs::read_to_string(&new).unwrap(), "one");
+
+        // Replaced, keeping its permissions.
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o600)).unwrap();
+        write_file_atomic(&new, "two").unwrap();
+        assert_eq!(fs::read_to_string(&new).unwrap(), "two");
+        assert_eq!(mode(&new), 0o600);
+
+        // A symlink stays a symlink; its target is replaced.
+        let link = dir.join("link.plist");
+        std::os::unix::fs::symlink(&new, &link).unwrap();
+        write_file_atomic(&link, "three").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&new).unwrap(), "three");
+
+        // A read-only file is refused and left as it is.
+        let ro = dir.join("ro.plist");
+        fs::write(&ro, "old").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = write_file_atomic(&ro, "new").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&ro).unwrap(), "old");
+
+        // No temporary files are left behind.
+        for d in [dir.to_path_buf(), dir.join("a/b")] {
+            for e in fs::read_dir(&d).unwrap() {
+                let name = e.unwrap().file_name();
+                assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+            }
+        }
     }
 
     /// Manual folder conversions get the saved patterns, the defaults without a file,

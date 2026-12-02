@@ -298,7 +298,8 @@ fn write_plist(plist_content: &str) -> Result<(), String> {
             .map_err(|e| format!("Failed to create LaunchAgents directory: {e}"))?;
     }
 
-    std::fs::write(&*PLIST_PATH, plist_content)
+    // Atomically: launchd (at login) or `plist_watcher_path` never reads a partial file.
+    nfd2nfc_core::config::write_file_atomic(&PLIST_PATH, plist_content)
         .map_err(|e| format!("Failed to write plist: {e}"))?;
 
     Ok(())
