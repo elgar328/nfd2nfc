@@ -248,7 +248,8 @@ pub struct ProtectPattern {
     key: Vec<String>,
     /// The path a path pattern stands for (existing part resolved).
     resolved: Option<PathBuf>,
-    /// Stable display order key (independent of filesystem state).
+    /// Stable display order key (independent of filesystem state, so it is set when
+    /// the pattern is parsed).
     sort_key: String,
 }
 
@@ -256,21 +257,33 @@ impl ProtectPattern {
     /// Build a pattern from user or file input. Never fails: invalid input is kept
     /// with an `Invalid` status so it can be shown and fixed.
     pub fn new(raw: &str) -> Self {
+        let mut pattern = Self::parse(raw);
+        pattern.refresh();
+        pattern
+    }
+
+    /// [`Self::new`] without looking at the file system: a path pattern has no key
+    /// yet and matches nothing until [`refresh_pattern_statuses`] has run on it.
+    pub(crate) fn parse(raw: &str) -> Self {
         let raw = raw.trim().to_string();
+        let cleaned = clean_input(&raw);
         let (kind, status) = match validate_pattern(&raw) {
             Ok(kind) => (Some(kind), PatternStatus::Active),
             Err(e) => (None, PatternStatus::Invalid(e)),
         };
-        let mut pattern = Self {
-            sort_key: norm(&raw),
+        let sort_key = match kind {
+            Some(PatternKind::Name) => norm(cleaned),
+            Some(PatternKind::Path) => norm(&expand_tilde(cleaned).to_string_lossy()),
+            None => norm(&raw),
+        };
+        Self {
+            sort_key,
             raw,
             kind,
             status,
             key: Vec::new(),
             resolved: None,
-        };
-        pattern.refresh();
-        pattern
+        }
     }
 
     /// Recompute the comparison key and existence status from the filesystem.
@@ -279,15 +292,12 @@ impl ProtectPattern {
         match self.kind {
             Some(PatternKind::Name) => {
                 self.key = vec![norm(&cleaned)];
-                self.sort_key = norm(&cleaned);
                 self.status = PatternStatus::Active;
             }
             Some(PatternKind::Path) => {
-                let expanded = expand_tilde(&cleaned);
-                let (resolved, exists) = resolve_path(&expanded);
+                let (resolved, exists) = resolve_path(&expand_tilde(&cleaned));
                 self.key = path_key(&resolved);
                 self.resolved = Some(resolved);
-                self.sort_key = norm(&expanded.to_string_lossy());
                 self.status = if exists {
                     PatternStatus::Active
                 } else {
@@ -320,10 +330,10 @@ impl ProtectPattern {
 pub fn default_patterns() -> Vec<ProtectPattern> {
     let mut patterns: Vec<ProtectPattern> = DEFAULT_PROTECT_PATTERNS
         .iter()
-        .map(|p| ProtectPattern::new(p))
+        .map(|p| ProtectPattern::parse(p))
         .collect();
-    refresh_pattern_statuses(&mut patterns);
     sort_patterns(&mut patterns);
+    refresh_pattern_statuses(&mut patterns);
     patterns
 }
 

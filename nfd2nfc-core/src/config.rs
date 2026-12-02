@@ -123,22 +123,40 @@ impl PathEntry {
     }
 
     fn from_raw(raw: String, action: PathAction) -> Self {
+        let mut entry = Self::unvalidated(raw, action);
+        entry.revalidate();
+        entry
+    }
+
+    /// An entry not checked against the file system yet; [`Self::revalidate`] (or
+    /// [`Config::refresh_statuses`]) must follow before it is used.
+    fn unvalidated(raw: String, action: PathAction) -> Self {
+        Self {
+            raw,
+            action,
+            canonical: None,
+            dev: None,
+            status: PathStatus::NotFound,
+            overrides: None,
+            other_volume_in: None,
+            missing_path: None,
+        }
+    }
+
+    /// Check the path against the file system again. Statuses that depend on other
+    /// entries are reset; [`compute_statuses`] sets them.
+    fn revalidate(&mut self) {
         let Validated {
             canonical,
             status,
             dev,
-        } = validate_path(&raw);
-        let missing_path = missing_path(&raw, canonical.as_deref());
-        Self {
-            raw,
-            action,
-            canonical,
-            dev,
-            status,
-            overrides: None,
-            other_volume_in: None,
-            missing_path,
-        }
+        } = validate_path(&self.raw);
+        self.missing_path = missing_path(&self.raw, canonical.as_deref());
+        self.canonical = canonical;
+        self.dev = dev;
+        self.status = status;
+        self.overrides = None;
+        self.other_volume_in = None;
     }
 }
 
@@ -618,13 +636,17 @@ fn config_from_file(file: versions::Current) -> Config {
                 Action::WatchTopLevel => PathAction::WatchTopLevel,
                 Action::Exclude => PathAction::Exclude,
             };
-            PathEntry::from_raw(e.path, action)
+            PathEntry::unvalidated(e.path, action)
         })
         .collect();
     let protect = match file.protect_patterns {
-        Some(list) => list.iter().map(|p| ProtectPattern::new(p)).collect(),
-        None => protect::default_patterns(),
+        Some(list) => list.iter().map(|p| ProtectPattern::parse(p)).collect(),
+        None => protect::DEFAULT_PROTECT_PATTERNS
+            .iter()
+            .map(|p| ProtectPattern::parse(p))
+            .collect(),
     };
+    // Paths and patterns are checked against the file system here, once.
     let mut config = Config { paths, protect };
     config.refresh_statuses();
     config
@@ -918,17 +940,7 @@ impl Config {
         let rules = ProtectRules::new(&self.protect);
 
         for entry in &mut self.paths {
-            let Validated {
-                canonical,
-                status,
-                dev,
-            } = validate_path(&entry.raw);
-            entry.missing_path = missing_path(&entry.raw, canonical.as_deref());
-            entry.canonical = canonical;
-            entry.dev = dev;
-            entry.status = status;
-            entry.overrides = None;
-            entry.other_volume_in = None;
+            entry.revalidate();
         }
         sort_paths(&mut self.paths);
         compute_statuses(&mut self.paths, &rules);
@@ -1646,6 +1658,41 @@ action = "watch_top_level"
         assert_eq!(config.protect.len(), DEFAULT_PROTECT_PATTERNS.len());
         let (config, _) = parse_config_text("protect_patterns = []").unwrap();
         assert!(config.protect.is_empty());
+    }
+
+    #[test]
+    fn loading_validates_like_a_refresh() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(dir.join("Sub")).unwrap();
+        let d = dir.display();
+        let text = format!(
+            "protect_patterns = [\"*.APP\", \"{d}/sub\", \"{d}/Sub/\", \"/nonexistent/p\", \"~/Library\", \"a/b\", \".*\"]\n\
+             [[paths]]\npath = \"{d}/Sub\"\naction = \"watch\"\n\
+             [[paths]]\npath = \"{d}\"\naction = \"watch\"\n\
+             [[paths]]\npath = \"/nonexistent/x\"\naction = \"exclude\"\n"
+        );
+        let summary = |c: &Config| {
+            let paths: Vec<String> = c.paths.iter().map(|e| format!("{e:?}")).collect();
+            let patterns: Vec<String> = c
+                .protect
+                .iter()
+                .map(|p| format!("{} {:?} {:?}", p.raw, p.kind, p.status))
+                .collect();
+            (paths, patterns, c.watch_protect_rules().keys())
+        };
+        for text in [
+            text.as_str(),
+            "[[paths]]\npath = \"/tmp\"\naction = \"watch\"\n",
+        ] {
+            let (loaded, _) = parse_config_text(text).unwrap();
+            let mut refreshed = loaded.clone();
+            refreshed.refresh_statuses();
+            assert_eq!(summary(&loaded), summary(&refreshed));
+        }
+        let (defaults, _) = parse_config_text("").unwrap();
+        let fresh = Config::default();
+        assert_eq!(summary(&defaults), summary(&fresh));
     }
 
     #[test]
