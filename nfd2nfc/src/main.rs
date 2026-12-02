@@ -67,8 +67,9 @@ enum Command {
 enum LogAction {
     /// Show past logs for a time period (default if no subcommand)
     Show {
-        /// Time range (e.g., 5m, 1h, 30m)
-        #[arg(long, default_value = cli::DEFAULT_LAST)]
+        /// Time range: a number with s, m, h or d (seconds if none; e.g. 5m, 1h), or
+        /// "boot" (since the last boot)
+        #[arg(long, default_value = cli::DEFAULT_LAST, value_parser = cli::parse_last)]
         last: String,
         /// Output as JSON
         #[arg(long)]
@@ -116,6 +117,8 @@ enum ConfigAction {
     },
     /// Remove a path by index (1-based)
     Remove {
+        /// The entry's number in 'nfd2nfc config list'
+        #[arg(value_parser = cli::parse_index)]
         index: usize,
         /// Preview the effect without saving
         #[arg(long)]

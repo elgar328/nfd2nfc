@@ -1,7 +1,8 @@
 //! CLI tests: run the built `nfd2nfc` binary against a temporary home folder and
 //! check the JSON it prints, which scripts and agents rely on.
 //!
-//! Only `config` and `convert` are run. Without a command the binary starts the TUI,
+//! Only `config` and `convert` are run, and `log` with option values that the argument
+//! parser rejects before anything runs. Without a command the binary starts the TUI,
 //! which registers the real launchd service; `status`, `watcher` and `log` talk to
 //! launchd, the network or the system log.
 
@@ -58,6 +59,12 @@ impl Home {
             matches!(args.first(), Some(&"config") | Some(&"convert")),
             "only config and convert commands are run here: {args:?}"
         );
+        self.spawn(dir, args)
+    }
+
+    /// Run `nfd2nfc <args>` with this home, from the folder `dir`, without checking
+    /// which command it is.
+    fn spawn(&self, dir: &Path, args: &[&str]) -> Output {
         if let Ok(real) = std::env::var("HOME") {
             assert_ne!(Path::new(&real), self.path.as_path());
         }
@@ -106,8 +113,16 @@ impl Home {
     }
 
     /// Run a command that clap must reject (exit status 2); returns its error output.
+    /// `log` is allowed here too: the parser stops before it reads the system log.
     fn usage_error(&self, args: &[&str]) -> String {
-        let out = self.run(args);
+        assert!(
+            matches!(
+                args.first(),
+                Some(&"config") | Some(&"convert") | Some(&"log")
+            ),
+            "only config, convert and rejected log commands are run here: {args:?}"
+        );
+        let out = self.spawn(&self.path, args);
         assert_eq!(out.status.code(), Some(2), "{args:?} should be rejected");
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
@@ -940,6 +955,14 @@ fn invalid_option_values() {
     }
     let err = home.usage_error(&["config", "add", "~/w", "--action", "Watch"]);
     assert!(err.contains("invalid value 'Watch'"), "{err}");
+    let err = home.usage_error(&["config", "remove", "0"]);
+    assert!(err.contains("invalid value '0'"), "{err}");
+    assert!(err.contains("1 or greater"), "{err}");
+    for last in ["bogus", "1x"] {
+        let err = home.usage_error(&["log", "show", "--last", last]);
+        assert!(err.contains(&format!("invalid value '{last}'")), "{err}");
+        assert!(err.contains("'boot'"), "{err}");
+    }
     let out = home.json(&[
         "convert",
         "~/w",

@@ -1025,16 +1025,21 @@ fn cmd_config_add(
     Ok(())
 }
 
+/// `config remove <INDEX>`: an entry number as `config list` shows it (from 1).
+pub(crate) fn parse_index(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err("expected an entry number from 'nfd2nfc config list' (1 or greater)".to_string()),
+    }
+}
+
 fn cmd_config_remove(
     index: usize,
     dry_run: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if index == 0 {
-        return Err("Index must be 1 or greater.".into());
-    }
-
     let mut config = load_config_for_edit()?;
+    // At least 1 (`parse_index`).
     let idx = index - 1;
 
     if idx >= config.paths.len() {
@@ -1529,6 +1534,17 @@ fn conversion_result(errors: usize, dry_run: bool) -> Result<(), Box<dyn std::er
 /// The period `log show` covers when none is given.
 pub(crate) const DEFAULT_LAST: &str = "30m";
 
+/// `log show --last`: what `log show --last` takes, a number with an optional unit
+/// (`s`, `m`, `h`, `d`; seconds without one) or `boot`.
+pub(crate) fn parse_last(s: &str) -> Result<String, String> {
+    let digits = s.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(s);
+    if s == "boot" || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
+        Ok(s.to_string())
+    } else {
+        Err("expected a number with s, m, h or d (e.g. 30m, 2h), or 'boot'".to_string())
+    }
+}
+
 fn cmd_log(action: Option<LogAction>) -> Result<(), Box<dyn std::error::Error>> {
     let action = action.unwrap_or(LogAction::Show {
         last: DEFAULT_LAST.to_string(),
@@ -1839,6 +1855,25 @@ Update:           up to date
         assert_eq!(status("9"), Some("unknown"));
         assert_eq!(status("11"), Some("unknown"));
         assert_eq!(status("x"), None);
+    }
+
+    #[test]
+    fn log_periods() {
+        for ok in ["30m", "2h", "7d", "45s", "120", "boot"] {
+            assert_eq!(parse_last(ok).as_deref(), Ok(ok));
+        }
+        for bad in ["", "m", "1x", "-5m", "1.5h", "30mm", "Boot", " 5m"] {
+            assert!(parse_last(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn entry_numbers() {
+        assert_eq!(parse_index("1"), Ok(1));
+        assert_eq!(parse_index("12"), Ok(12));
+        for bad in ["0", "-1", "x", ""] {
+            assert!(parse_index(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
