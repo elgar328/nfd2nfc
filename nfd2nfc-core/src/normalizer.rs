@@ -3,13 +3,13 @@ use crate::protect::ProtectRules;
 use log::warn;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc, is_nfd};
 
@@ -707,8 +707,41 @@ fn rename_onto_itself(
     rename_nofollow(c_from, c_to, 0).map_err(Refused::Io)
 }
 
-/// Where the kernel cannot refuse an existing target itself: check it, then rename
-/// (a small window remains).
+/// Devices on which a `rename_after_check` is between its check and its rename, so
+/// that two renames in this process (a folder conversion's parallel items, the
+/// watcher's concurrent events and its scan) cannot both find a new name free and the
+/// second replace the first. Per device, so a stalled network volume does not hold up
+/// renames elsewhere. Other processes are not covered.
+static CHECKED_RENAMES: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static CHECKED_RENAME_DONE: Condvar = Condvar::new();
+
+/// The turn of one device in `CHECKED_RENAMES`, given back on drop.
+struct DeviceTurn(u64);
+
+impl DeviceTurn {
+    fn wait_for(dev: u64) -> Self {
+        let mut busy = CHECKED_RENAMES.lock().unwrap_or_else(|e| e.into_inner());
+        while !busy.insert(dev) {
+            busy = CHECKED_RENAME_DONE
+                .wait(busy)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        DeviceTurn(dev)
+    }
+}
+
+impl Drop for DeviceTurn {
+    fn drop(&mut self) {
+        CHECKED_RENAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+        CHECKED_RENAME_DONE.notify_all();
+    }
+}
+
+/// Where the kernel cannot refuse an existing target itself: check it, then rename,
+/// one at a time per device in this process (other processes can still race it).
 fn rename_after_check(
     from: &Path,
     to: &Path,
@@ -717,6 +750,7 @@ fn rename_after_check(
     c_from: &CStr,
     c_to: &CStr,
 ) -> Result<(), Refused> {
+    let _turn = DeviceTurn::wait_for(source.dev());
     match fs::symlink_metadata(to) {
         Ok(t) if same_item(&t, source) => rename_onto_itself(from, to, source, apfs, c_from, c_to),
         Ok(_) => Err(Refused::TargetExists),
@@ -1467,6 +1501,44 @@ mod tests {
             predict_rename(&dir, &file, "안.txt"),
             RenameOutcome::Renamed(_)
         ));
+    }
+
+    /// Renames that check the target themselves never replace each other.
+    #[test]
+    fn checked_renames_never_replace_each_other() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        let target = dir.join("t");
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let sources: Vec<PathBuf> = (0..8).map(|i| dir.join(format!("s{i}"))).collect();
+        for (i, s) in sources.iter().enumerate() {
+            fs::write(s, i.to_string()).unwrap();
+        }
+        let barrier = std::sync::Barrier::new(sources.len());
+        let renamed = std::thread::scope(|scope| {
+            let handles: Vec<_> = sources
+                .iter()
+                .map(|s| {
+                    let (barrier, target) = (&barrier, &target);
+                    scope.spawn(move || {
+                        let meta = fs::symlink_metadata(s).unwrap();
+                        barrier.wait();
+                        match rename_after_check(s, target, &meta, true, &c(s), &c(target)) {
+                            Ok(()) => true,
+                            Err(Refused::TargetExists) => false,
+                            Err(Refused::Io(e)) => panic!("{e}"),
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&ok| ok)
+                .count()
+        });
+        assert_eq!(renamed, 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), sources.len());
     }
 
     #[test]
