@@ -167,12 +167,7 @@ fn split_with_description(inner: Rect, description: Option<&str>) -> (Rect, Opti
     let Some(desc_text) = description else {
         return (inner, None);
     };
-    let inner_width = inner.width.saturating_sub(2).max(1) as usize;
-    let line_count = desc_text
-        .lines()
-        .map(|line| text_util::wrapped_line_count(line, inner_width).max(1) as u16)
-        .sum::<u16>()
-        .max(1);
+    let line_count = text_util::wrapped_height(desc_text, inner.width.saturating_sub(2), false);
     let box_height = (line_count + 2).min(inner.height.saturating_sub(3));
 
     if box_height >= 3 && inner.height > box_height + 2 {
@@ -471,7 +466,11 @@ mod tests {
     }
 
     fn draw(state: &mut ConfigState) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        draw_at(state, 80, 24)
+    }
+
+    fn draw_at(state: &mut ConfigState, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut mouse = MouseState::default();
         terminal
             .draw(|f| render(state, f, f.area(), &shared(), &mut mouse))
@@ -552,5 +551,17 @@ mod tests {
         // The first data row is item 0.
         handle_mouse_click(&mut state, rows.x + 1, rows.y);
         assert_eq!(state.protect_table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn description_box_fits_its_wrapped_text() {
+        let mut state = ConfigState::from_config(Config::default());
+        state.switch_view(ConfigView::Protect);
+        let idx = state.config.protect.iter().position(|p| p.raw == "*.app");
+        state.protect_table_state.select(idx);
+        // At this width the text needs one line more than its length suggests; the
+        // last word ("on.") is on that line.
+        let out = draw_at(&mut state, 82, 24);
+        assert!(out.contains("on."), "{out}");
     }
 }

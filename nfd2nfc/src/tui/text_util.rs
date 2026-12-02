@@ -1,16 +1,15 @@
 use ratatui::layout::{Position, Rect};
+use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Calculate the number of wrapped lines for a message given inner width (unicode-aware).
-pub fn wrapped_line_count(text: &str, width: usize) -> usize {
-    if width == 0 {
-        return 1;
-    }
-    let text_width = UnicodeWidthStr::width(text);
-    if text_width == 0 {
-        return 1;
-    }
-    text_width.div_ceil(width)
+/// Number of lines `text` takes in a `Paragraph` wrapped (`Wrap { trim }`) to
+/// `width` columns: the count of ratatui's own word wrapping, so a box sized by it
+/// fits what is drawn. At least 1.
+pub fn wrapped_height(text: &str, width: u16, trim: bool) -> u16 {
+    let lines = Paragraph::new(text)
+        .wrap(Wrap { trim })
+        .line_count(width.max(1));
+    u16::try_from(lines).unwrap_or(u16::MAX).max(1)
 }
 
 /// Wrap text to fit within max_width, respecting Unicode character boundaries.
@@ -109,5 +108,16 @@ mod tests {
         // The scroll offset is added; rows past the last item are empty.
         assert_eq!(clicked_list_index(at(3, 6), rows, 4, 10), Some(5));
         assert_eq!(clicked_list_index(at(3, 7), rows, 0, 2), None);
+    }
+
+    #[test]
+    fn wrapped_height_counts_word_wrapping() {
+        // 3 lines by characters (67 / 30), but 4 when wrapped at word boundaries.
+        let word = "x".repeat(16);
+        let text = [word.as_str(); 4].join(" ");
+        assert_eq!(wrapped_height(&text, 30, false), 4);
+        assert_eq!(wrapped_height("one\ntwo", 30, false), 2);
+        assert_eq!(wrapped_height("", 30, true), 1);
+        assert_eq!(wrapped_height("abc", 0, true), 3);
     }
 }

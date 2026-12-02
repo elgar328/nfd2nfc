@@ -68,9 +68,8 @@ pub fn render(
 
     // Calculate dynamic path height based on text width and available inner width
     // inner.width - 2 accounts for the Path block's left/right borders
-    let path_inner_width = inner.width.saturating_sub(2).max(1) as usize;
     let path_lines =
-        (text_util::wrapped_line_count(&path_text, path_inner_width) as u16).clamp(1, 3);
+        text_util::wrapped_height(&path_text, inner.width.saturating_sub(2), false).clamp(1, 3);
     let path_height = path_lines + 2; // +2 for top/bottom borders
 
     let chunks = Layout::vertical([

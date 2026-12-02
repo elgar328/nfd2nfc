@@ -5,7 +5,6 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Style},
-    text::Line,
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 
@@ -105,9 +104,9 @@ impl ToastState {
         let mut current_y = content_area.y + 2;
 
         for toast in &self.toasts {
-            // Calculate wrapped line count using unicode width
-            let line_count = text_util::wrapped_line_count(&toast.message, inner_width as usize);
-            let toast_height = 2 + line_count as u16; // top border + content lines + bottom border
+            // Lines as wrapped when drawn
+            let line_count = text_util::wrapped_height(&toast.message, inner_width, true);
+            let toast_height = line_count.saturating_add(2); // + top and bottom border
 
             // Stop if toast would exceed content area
             if current_y + toast_height > content_area.y + content_area.height {
@@ -152,7 +151,7 @@ impl ToastState {
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(color));
 
-            let paragraph = Paragraph::new(Line::from(toast.message.as_str()))
+            let paragraph = Paragraph::new(toast.message.as_str())
                 .style(Style::default().fg(color).bg(Color::Black))
                 .block(block)
                 .wrap(Wrap { trim: true });
@@ -167,4 +166,34 @@ impl ToastState {
 
 fn slide_offset(started_at: Instant) -> u16 {
     (started_at.elapsed().as_secs_f64() * SLIDE_PX_PER_SEC) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn toast_fits_its_wrapped_text() {
+        let mut toasts = ToastState::new();
+        toasts.push(
+            "Converted 12, 3 failed (2 protected items skipped): some/long/path/name — \
+             Operation not permitted (os error 1)"
+                .to_string(),
+            ToastLevel::Error,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(116, 30)).unwrap();
+        terminal.draw(|f| toasts.render(f, f.area())).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let out: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        // The last line ("1)") is drawn too.
+        assert!(out.contains("1)"), "{out}");
+    }
 }
