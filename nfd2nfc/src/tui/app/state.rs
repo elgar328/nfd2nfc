@@ -8,6 +8,7 @@ use crate::tui::app::events::MouseState;
 use crate::tui::app::events::process_action;
 use crate::tui::component::{SharedState, TabComponent};
 use crate::tui::tabs::{BrowserState, ConfigState, HomeState, LogsState, Tab};
+use crate::tui::terminal;
 use crate::tui::tick_timer::TickTimer;
 use crate::tui::toast::{ToastLevel, ToastState};
 
@@ -129,9 +130,10 @@ impl App {
             let result = match op.result_rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("the operation ended unexpectedly".to_string()))
-                }
+                Err(TryRecvError::Disconnected) => Some(Err(format!(
+                    "the operation ended unexpectedly{}",
+                    terminal::worker_panic_note()
+                ))),
             };
             if let Some(result) = result {
                 let kind = op.kind;

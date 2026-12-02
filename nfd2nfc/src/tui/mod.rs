@@ -4,16 +4,15 @@ pub mod dir_browser;
 pub mod shortcuts;
 pub mod styles;
 pub mod tabs;
+pub mod terminal;
 pub mod text_input;
 pub mod text_util;
 pub mod tick_timer;
 pub mod toast;
 
-use std::io;
 use std::time::Duration;
 
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture, EventStream};
-use crossterm::execute;
+use crossterm::event::EventStream;
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 
@@ -27,21 +26,14 @@ pub fn run(startup_note: Option<(String, bool)>) -> Result<(), Box<dyn std::erro
     daemon_controller::ensure_plist_up_to_date()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
-    // Setup terminal
-    let mut terminal = ratatui::init();
-    execute!(io::stdout(), EnableMouseCapture)?;
+    // The guard restores the terminal when this returns, also on an error.
+    let (mut terminal, _guard) = terminal::setup()?;
 
     // Create app state
     let mut app = App::new(startup_note);
 
     // Run the main loop
-    let result = tokio::runtime::Runtime::new()?.block_on(run_app(&mut terminal, &mut app));
-
-    // Restore terminal
-    execute!(io::stdout(), DisableMouseCapture)?;
-    ratatui::restore();
-
-    result
+    tokio::runtime::Runtime::new()?.block_on(run_app(&mut terminal, &mut app))
 }
 
 async fn run_app(

@@ -10,6 +10,7 @@ use nfd2nfc_core::protect::ProtectRules;
 use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
+use crate::tui::terminal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserAction {
@@ -226,6 +227,7 @@ impl BrowserState {
             },
         };
         let name = entry.name.clone();
+        terminal::clear_worker_panic();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(run_conversion(&request));
@@ -246,7 +248,10 @@ impl BrowserState {
         let result = match job.rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("the conversion ended unexpectedly".into()),
+            Err(TryRecvError::Disconnected) => Err(format!(
+                "the conversion ended unexpectedly{}",
+                terminal::worker_panic_note()
+            )),
         };
         let job = self.converting.take()?;
         self.dir_browser.refresh();

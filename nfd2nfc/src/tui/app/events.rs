@@ -11,6 +11,7 @@ use crate::daemon_controller;
 use crate::tui::app::state::{App, PendingWatcherOperation};
 use crate::tui::component::{Action, ScrollDirection, TabComponent};
 use crate::tui::tabs::Tab;
+use crate::tui::terminal;
 
 pub enum ClickResult {
     DoubleClick,
@@ -250,6 +251,7 @@ fn dispatch_scroll(app: &mut App, direction: ScrollDirection) {
 // ─────────────────────────────────────────────────────────────
 
 fn spawn_watcher_op(app: &mut App, op: PendingWatcherOperation, f: fn() -> Result<(), String>) {
+    terminal::clear_worker_panic();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
