@@ -414,6 +414,18 @@ pub(super) fn stream_down(active: &mut Active, reason: &str) {
     set_stream_down(true);
 }
 
+/// Rescan each of `roots` that is not among the `watched` ones.
+fn rescan_unwatched_roots(roots: &[Root], watched: &[Root], queue: &ScanQueue) {
+    for root in roots.iter().filter(|r| !watched.contains(r)) {
+        let job = if root.recursive {
+            ScanJob::Tree(root.path.clone())
+        } else {
+            ScanJob::Children(root.path.clone())
+        };
+        queue.request(job, Kind::Rescan);
+    }
+}
+
 /// Point the event stream at `roots`. Returns `None` if the new stream could not be
 /// started (the old one keeps running), else whether a history replay was cut short
 /// (the caller then aborts it).
@@ -422,10 +434,18 @@ pub(super) fn stream_down(active: &mut Active, reason: &str) {
 /// (see `EventStream::start_replacement`). The old one is flushed and stopped before
 /// this returns, so none of its events arrive later; until then they may come between
 /// the new stream's, which does no harm (events are merged per path, and each is
-/// checked against the disk). Only during
-/// a replay is the old stream abandoned instead, since it may still hold a long
-/// history; the replay is then given up.
-fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<bool> {
+/// checked against the disk). Only during a replay is the old stream abandoned
+/// instead, since it may still hold a long history; the replay is then given up.
+///
+/// After a failure (no stream, or one on older folders), the folders watched only now
+/// are rescanned, whoever calls: changes made there while they were not watched were
+/// never reported.
+fn replace_stream(
+    active: &mut Active,
+    roots: Vec<Root>,
+    sink: &Sink,
+    queue: &ScanQueue,
+) -> Option<bool> {
     // New folders were opened beforehand (`access::probe`); should creating the stream
     // still wait for one, the heartbeat goes on and shows it.
     let started = {
@@ -444,11 +464,12 @@ fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<
             } else {
                 drop(old);
             }
-            active.roots = roots;
-            set_stream_down(false);
             if std::mem::take(&mut active.stream_failed) {
                 info!("The file system event stream follows the watch paths again.");
+                rescan_unwatched_roots(&roots, &active.roots, queue);
             }
+            active.roots = roots;
+            set_stream_down(false);
             Some(replay_cut)
         }
         Err(e) => {
@@ -465,8 +486,7 @@ fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<
 }
 
 /// After a failed stream update, try again to watch the applied paths. Folders that
-/// get watched only now are rescanned (changes since the config was applied were not
-/// reported).
+/// get watched only now are rescanned (see `replace_stream`).
 pub(super) fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
     if !active.stream_failed {
         return;
@@ -479,18 +499,9 @@ pub(super) fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) 
         set_stream_down(false);
         return;
     }
-    let before = active.roots.clone();
-    let Some(replay_cut) = replace_stream(active, roots, sink) else {
+    let Some(replay_cut) = replace_stream(active, roots, sink, queue) else {
         return;
     };
-    for root in active.roots.iter().filter(|r| !before.contains(r)) {
-        let job = if root.recursive {
-            ScanJob::Tree(root.path.clone())
-        } else {
-            ScanJob::Children(root.path.clone())
-        };
-        queue.request(job, Kind::Rescan);
-    }
     if replay_cut {
         abort_replay(active, queue, sink, "the watched folders changed", false);
     }
@@ -512,7 +523,7 @@ fn apply_config(
     let roots = watch_roots(&entries);
     let mut replay_cut = false;
     if roots != active.roots {
-        replay_cut = replace_stream(active, roots, sink).unwrap_or(false);
+        replay_cut = replace_stream(active, roots, sink, queue).unwrap_or(false);
     }
 
     let old: HashSet<&ActiveEntry> = active.entries.iter().collect();
@@ -800,6 +811,44 @@ mod tests {
             queue.pending_jobs(),
             vec![format!("{:?}", ScanJob::Tree(dir.clone()))]
         );
+    }
+
+    #[test]
+    fn a_config_change_that_brings_the_stream_back_rescans_what_was_unwatched() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let sink = test_sink();
+        let only_a = config_of(&[(a.as_path(), PathAction::Watch)], &[]);
+        let both = config_of(
+            &[
+                (a.as_path(), PathAction::Watch),
+                (b.as_path(), PathAction::Watch),
+            ],
+            &[],
+        );
+        let tree_a = format!("{:?}", ScanJob::Tree(a.clone()));
+        let tree_b = format!("{:?}", ScanJob::Tree(b.clone()));
+
+        // A normal change rescans only the new entry.
+        let mut active = empty_active(0);
+        jobs_after_apply(&mut active, only_a.clone(), &sink);
+        let jobs = jobs_after_apply(&mut active, both.clone(), &sink);
+        assert!(jobs.contains(&tree_b), "{jobs:?}");
+        assert!(!jobs.contains(&tree_a), "{jobs:?}");
+
+        // The stream went down, then the config changed before the retry: the folder
+        // that was not watched meanwhile is rescanned too.
+        let mut active = empty_active(0);
+        jobs_after_apply(&mut active, only_a, &sink);
+        stream_down(&mut active, "test");
+        let jobs = jobs_after_apply(&mut active, both, &sink);
+        assert!(jobs.contains(&tree_a), "{jobs:?}");
+        assert!(jobs.contains(&tree_b), "{jobs:?}");
+        assert!(!active.stream_failed);
+        assert!(active.stream.is_some());
     }
 
     #[test]
