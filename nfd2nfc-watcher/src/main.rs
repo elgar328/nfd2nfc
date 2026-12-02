@@ -241,6 +241,11 @@ mod tests {
     #[test]
     fn fda_probe_reports_a_denied_folder() {
         use std::os::unix::fs::PermissionsExt;
+        // Permission bits do not deny root anything.
+        // SAFETY: plain call without arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let temp = tempfile::TempDir::new().unwrap();
         let containers = temp.path().join("Containers");
         let stocks = containers.join("stocks");
