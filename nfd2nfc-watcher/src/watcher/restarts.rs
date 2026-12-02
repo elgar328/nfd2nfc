@@ -2,7 +2,8 @@
 //! error; a watcher that keeps failing right away would be started over and over.
 //! A run that ends without a clean stop leaves its `running` marker behind; the next
 //! start records it, and after `MAX_UNCLEAN` of them within `WINDOW` the watcher stops
-//! for good (exit 0) until it is started on purpose (which clears the record).
+//! for good (exit 0) until the service is loaded again (`load_service` in nfd2nfc
+//! clears the record).
 
 use crate::exit_code;
 use crate::resume::unix_now;

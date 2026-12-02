@@ -528,6 +528,7 @@ fn watch_path_on_a_volume_inside_another() {
     let out = home.run(&["config", "check", "/dev/null"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("on a different volume from #1"), "{text}");
+    assert!(text.contains("add a folder on that volume"), "{text}");
 }
 
 #[test]
@@ -1107,6 +1108,7 @@ fn invalid_option_values() {
     for last in ["bogus", "1x"] {
         let err = home.usage_error(&["log", "show", "--last", last]);
         assert!(err.contains(&format!("invalid value '{last}'")), "{err}");
+        assert!(err.contains("optional unit"), "{err}");
         assert!(err.contains("'boot'"), "{err}");
     }
     let out = home.json(&[

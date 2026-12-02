@@ -757,7 +757,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                     entry_label(&config, *entry)
                 ),
                 Decision::OtherVolume { entry } => format!(
-                    "not converted: on a different volume from {}; add that volume's folder as its own entry to convert it",
+                    "not converted: on a different volume from {}; add a folder on that volume (e.g. where it is mounted) as its own watch entry to convert it",
                     entry_label(&config, *entry)
                 ),
                 Decision::NotWatched => "not watched".to_string(),
@@ -1017,10 +1017,11 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// `path` (absolute) without `.` and `..` components and without a trailing `/`, so
-/// the entry keeps naming the same folder when one it passed through is removed.
-/// `..` is resolved by dropping the component before it, which is what the file
-/// system does unless that is (or lies under) a symlink: then `path` is returned
-/// as it is.
+/// the entry still names the same folder after a folder the typed path passes
+/// through before a `..` is removed. A `..` drops the component before it, even one
+/// that does not exist or is not a folder (where the file system would fail). Only a
+/// symlink on the way to a `..` (the file system would go to the parent of its
+/// target) keeps `path` as it is.
 fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -1445,6 +1446,15 @@ impl From<TargetArg> for NormalizationTarget {
     }
 }
 
+/// The error for a path `convert` cannot read, naming it as typed.
+fn path_error(path: &str, e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        // Gone, or a file where a folder was expected on the way.
+        Some(libc::ENOENT | libc::ENOTDIR) => format!("Path does not exist: {path}"),
+        _ => format!("Cannot access {path}: {e}"),
+    }
+}
+
 fn cmd_convert(
     path: &str,
     mode_val: ConvertMode,
@@ -1461,11 +1471,7 @@ fn cmd_convert(
         ConvertMode::Name => fs::symlink_metadata(&expanded),
         ConvertMode::TopLevel | ConvertMode::Recursive => fs::metadata(&expanded),
     }
-    .map_err(|e| match e.raw_os_error() {
-        // Gone, or a file where a folder was expected on the way.
-        Some(libc::ENOENT | libc::ENOTDIR) => format!("Path does not exist: {path}"),
-        _ => format!("Cannot access {path}: {e}"),
-    })?;
+    .map_err(|e| path_error(path, &e))?;
     if !matches!(mode_val, ConvertMode::Name) && !meta.is_dir() {
         return Err(
             format!("Not a directory: {path}; use --mode name to convert its own name").into(),
@@ -1481,7 +1487,10 @@ fn cmd_convert(
             } else {
                 protect_rules_for_convert()?
             };
-            (fs::canonicalize(&expanded)?, rules)
+            (
+                fs::canonicalize(&expanded).map_err(|e| path_error(path, &e))?,
+                rules,
+            )
         }
     };
 
@@ -1665,7 +1674,10 @@ pub(crate) fn parse_last(s: &str) -> Result<String, String> {
     if s == "boot" || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
         Ok(s.to_string())
     } else {
-        Err("expected a number with s, m, h or d (e.g. 30m, 2h), or 'boot'".to_string())
+        Err(
+            "expected a number with an optional unit s, m, h or d (e.g. 30m, 2h), or 'boot'"
+                .to_string(),
+        )
     }
 }
 
@@ -2051,6 +2063,19 @@ Update:           up to date
         assert_eq!(status("9"), Some(FdaStatus::Unknown));
         assert_eq!(status("11"), Some(FdaStatus::Unknown));
         assert_eq!(status("x"), None);
+    }
+
+    #[test]
+    fn convert_access_errors_name_the_path() {
+        let gone = std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert_eq!(path_error("~/x", &gone), "Path does not exist: ~/x");
+        let not_dir = std::io::Error::from_raw_os_error(libc::ENOTDIR);
+        assert_eq!(path_error("~/x", &not_dir), "Path does not exist: ~/x");
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert_eq!(
+            path_error("~/x", &denied),
+            "Cannot access ~/x: Permission denied (os error 13)"
+        );
     }
 
     #[test]

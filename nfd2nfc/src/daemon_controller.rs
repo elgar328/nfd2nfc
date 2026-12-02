@@ -105,8 +105,9 @@ fn set_service_enabled(enabled: bool) {
 
 /// Clean stale registration, enable, and bootstrap the service. The old watcher is
 /// gone after the bootout; its heartbeat file is removed so that only the new
-/// watcher's heartbeat confirms the start. A start on purpose also clears the record
-/// of failed runs, so a watcher that stopped after repeated failures starts again.
+/// watcher's heartbeat confirms the start. Every load (a start, a restart, a reload of
+/// a changed plist, the legacy migration) also clears the record of failed runs, so a
+/// watcher that stopped after repeated failures can start again.
 fn load_service(action_desc: &str) -> Result<(), String> {
     bootout_service(NFD2NFC_SERVICE_LABEL)?;
     let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
