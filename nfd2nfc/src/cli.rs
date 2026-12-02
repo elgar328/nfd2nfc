@@ -11,7 +11,8 @@ use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules};
 use nfd2nfc_core::utils::{
-    AccessWait, CONFIG_HASH_INVALID, abbreviate_home_path, count, current_config_hash, expand_tilde,
+    AccessWait, CONFIG_HASH_INVALID, HeartbeatInfo, abbreviate_home_path, count,
+    current_config_hash, expand_tilde,
 };
 
 use crate::daemon_controller;
@@ -163,12 +164,15 @@ struct StatusReport {
 
 impl StatusReport {
     fn gather() -> StatusReport {
+        // First, so that it runs while the rest (the FDA check above all) is gathered.
+        let update = start_update_check();
         let watcher_running = daemon_controller::check_watcher_status();
-        let waiting = watcher_running
-            .then(daemon_controller::watcher_waiting)
+        // One read for everything the heartbeat reports.
+        let heartbeat = watcher_running
+            .then(daemon_controller::read_heartbeat_info)
             .flatten();
-        let stream_down =
-            watcher_running && waiting.is_none() && daemon_controller::watcher_stream_down();
+        let waiting = heartbeat.as_ref().and_then(|info| info.waiting.clone());
+        let stream_down = waiting.is_none() && heartbeat.as_ref().is_some_and(|i| i.stream_down);
         let binary = std::env::current_exe()
             .ok()
             .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
@@ -195,7 +199,9 @@ impl StatusReport {
             mismatch_exe_dir,
             config_path: abbreviate_home_path(&CONFIG_PATH),
             config_exists: CONFIG_PATH.exists(),
-            config_applied: config_applied_status(watcher_running),
+            config_applied: config_applied_status(heartbeat.as_ref(), || {
+                current_config_hash(&CONFIG_PATH)
+            }),
             summary: config_error.is_none().then(|| ConfigSummary::of(&config)),
             config_error: config_error
                 .map(|e| (e.user_message(), format!("{} ({})", e.user_message(), e))),
@@ -203,7 +209,7 @@ impl StatusReport {
             plist_exists: PLIST_PATH.exists(),
             // FDA check (use raw path for spawning)
             fda: check_fda_via_watcher(&watcher_binary_raw),
-            update: check_update_status_with_timeout(),
+            update: update(),
         }
     }
 
@@ -340,16 +346,23 @@ fn plist_mismatch(plist_raw: Option<&str>) -> Option<String> {
 /// Whether the running watcher has applied the config file as it is now:
 /// `yes`, `no` (not read yet, or kept the previous config because the file is
 /// invalid), or `unknown` (watcher stopped, or a build that does not report it).
-fn config_applied_status(watcher_running: bool) -> &'static str {
-    if !watcher_running {
+/// `info` is the running watcher's heartbeat (`None` when none runs or it writes an
+/// empty one); `current_hash` hashes the config file as it is now.
+fn config_applied_status(
+    info: Option<&HeartbeatInfo>,
+    current_hash: impl FnOnce() -> String,
+) -> &'static str {
+    let Some(info) = info else {
         return "unknown";
+    };
+    // An unreadable file hashes like an invalid one, but the watcher did not apply it.
+    if info.config_hash == CONFIG_HASH_INVALID {
+        return "no";
     }
-    match daemon_controller::read_heartbeat_info() {
-        // An unreadable file hashes like an invalid one, but the watcher did not apply it.
-        Some(info) if info.config_hash == CONFIG_HASH_INVALID => "no",
-        Some(info) if info.config_hash == current_config_hash(&CONFIG_PATH) => "yes",
-        Some(_) => "no",
-        None => "unknown",
+    if info.config_hash == current_hash() {
+        "yes"
+    } else {
+        "no"
     }
 }
 
@@ -359,12 +372,15 @@ enum UpdateStatus {
     Unknown,
 }
 
-fn check_update_status_with_timeout() -> UpdateStatus {
+/// Start the update check; the returned function waits for its result, up to
+/// `RELEASE_CHECK_TIMEOUT` from now (a backstop: the check itself gives up by then).
+fn start_update_check() -> impl FnOnce() -> UpdateStatus {
     let (tx, rx) = std::sync::mpsc::channel();
+    let deadline = std::time::Instant::now() + version::RELEASE_CHECK_TIMEOUT;
     std::thread::spawn(move || {
         let _ = tx.send(version::latest_release());
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+    move || match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
         Ok(Some(latest)) if version::is_newer_than_current(&latest) => {
             UpdateStatus::Available(latest)
         }
@@ -1952,6 +1968,35 @@ Update:           up to date
         assert_eq!(
             normalize_lexically(&root.join("real/inner/..")),
             root.join("real")
+        );
+    }
+
+    #[test]
+    fn config_applied_from_heartbeat() {
+        let info = |hash: &str| HeartbeatInfo {
+            version: "3.0.0".to_string(),
+            config_hash: hash.to_string(),
+            waiting: None,
+            stream_down: false,
+        };
+        // No watcher (or an empty heartbeat): the file is not even read.
+        assert_eq!(
+            config_applied_status(None, || panic!("not needed")),
+            "unknown"
+        );
+        assert_eq!(
+            config_applied_status(Some(&info(CONFIG_HASH_INVALID)), || {
+                CONFIG_HASH_INVALID.to_string()
+            }),
+            "no"
+        );
+        assert_eq!(
+            config_applied_status(Some(&info("abc")), || "abc".to_string()),
+            "yes"
+        );
+        assert_eq!(
+            config_applied_status(Some(&info("abc")), || "def".to_string()),
+            "no"
         );
     }
 

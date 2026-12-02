@@ -142,7 +142,8 @@ fn unload_watcher_service() -> Result<(), String> {
 }
 
 /// Read what the running watcher reports in its heartbeat file. `None` for watchers
-/// that write an empty heartbeat (before automatic config reload existed).
+/// that write an empty heartbeat (before automatic config reload existed). Call only
+/// while a watcher runs: it waits a moment when there is no heartbeat file.
 pub fn read_heartbeat_info() -> Option<HeartbeatInfo> {
     let read = || std::fs::read_to_string(&*HEARTBEAT_PATH).ok();
     // The watcher replaces the file atomically; retry once in case it was mid-write
@@ -166,19 +167,6 @@ pub fn heartbeat_lacks_config_hash() -> bool {
 
 fn lacks_config_hash(heartbeat: Option<&str>) -> bool {
     heartbeat.is_some_and(|text| HeartbeatInfo::parse(text).is_none())
-}
-
-/// The watch folder a running watcher has been waiting to open for a while (macOS
-/// may be asking the user for access), if any. Call only while it is running:
-/// `read_heartbeat_info` waits a moment when there is no heartbeat file.
-pub fn watcher_waiting() -> Option<AccessWait> {
-    read_heartbeat_info()?.waiting
-}
-
-/// Whether a running watcher reports that it has no working event stream (it
-/// retries; nothing is watched meanwhile). Call only while it is running.
-pub fn watcher_stream_down() -> bool {
-    read_heartbeat_info().is_some_and(|info| info.stream_down)
 }
 
 /// How a wait is shown: the folder, or "the watch folders" when not known which.
