@@ -153,7 +153,7 @@ pub fn render_centered_options(
         .map(|s| s.content.width() as u16)
         .sum();
     let x_start = area.x + (area.width.saturating_sub(total_width)) / 2;
-    let spans = mouse.add_shortcuts(items, x_start, area.y);
+    let spans = mouse.add_shortcuts_within(items, x_start, area.y, area);
     let para = Paragraph::new(Line::from(spans));
     f.render_widget(
         para,
@@ -175,6 +175,26 @@ pub fn gap() -> (Vec<Span<'static>>, Option<KeyCode>) {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn centered_option_areas_stay_in_their_area() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();
+        let mut mouse = MouseState::default();
+        terminal
+            .draw(|f| {
+                let items = vec![
+                    (vec![Span::raw("ab")], None),
+                    (vec![Span::raw("cdefgh")], Some(KeyCode::Char('m'))),
+                ];
+                render_centered_options(items, Rect::new(5, 0, 4, 1), f, &mut mouse);
+            })
+            .unwrap();
+        // "cdefgh" starts at 7; only 7 and 8 are within the area.
+        let keys: Vec<_> = (0..20).map(|x| mouse.key_at(x, 0)).collect();
+        let m = Some(KeyCode::Char('m'));
+        assert_eq!(keys.iter().filter(|k| **k == m).count(), 2);
+        assert_eq!((keys[7], keys[8], keys[9]), (m, m, None));
+    }
 
     #[test]
     fn centered_options_stay_in_their_area() {

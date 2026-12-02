@@ -105,12 +105,27 @@ impl MouseState {
         start_x: u16,
         y: u16,
     ) -> Vec<Span<'a>> {
+        self.add_shortcuts_within(items, start_x, y, Rect::new(0, 0, u16::MAX, u16::MAX))
+    }
+
+    /// [`Self::add_shortcuts`] for items drawn only within `clip`: the areas are cut
+    /// to it, so nothing outside what is drawn reacts to a click.
+    pub fn add_shortcuts_within<'a>(
+        &mut self,
+        items: Vec<(Vec<Span<'a>>, Option<KeyCode>)>,
+        start_x: u16,
+        y: u16,
+        clip: Rect,
+    ) -> Vec<Span<'a>> {
         let mut x = start_x;
         let mut all_spans = Vec::new();
         for (spans, key) in items {
             let width: u16 = spans.iter().map(|s| s.content.width() as u16).sum();
-            if let Some(key) = key {
-                self.add(Rect::new(x, y, width, 1), key);
+            let rect = Rect::new(x, y, width, 1).intersection(clip);
+            if let Some(key) = key
+                && !rect.is_empty()
+            {
+                self.add(rect, key);
             }
             x += width;
             all_spans.extend(spans);
