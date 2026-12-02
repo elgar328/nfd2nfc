@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nfd2nfc_core::config::{ConfigError, load_protect_rules_from};
 use nfd2nfc_core::constants::CONFIG_PATH;
@@ -11,7 +11,9 @@ use nfd2nfc_core::protect::ProtectRules;
 use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
+use crate::tui::file_stamp::FileStamp;
 use crate::tui::terminal;
+use crate::tui::tick_timer::TickTimer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserAction {
@@ -80,6 +82,10 @@ pub struct BrowserState {
     pub rules: Result<ProtectRules, String>,
     /// The config file the rules are read from.
     pub config_path: PathBuf,
+    /// The config file's stamp when the rules were read.
+    rules_stamp: Option<FileStamp>,
+    /// How often the config file is looked at while the tab is shown.
+    rules_timer: TickTimer,
     /// Whether the Browser tab was active on the previous tick.
     pub was_active: bool,
     /// The conversion running in the background, if any.
@@ -106,6 +112,9 @@ pub struct ConversionRequest {
     pub rules: ProtectRules,
 }
 
+/// How often the config file is looked at for changed protect patterns.
+const RULES_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 /// Maximum characters of a pattern shown in a notice line.
 const NOTICE_PATTERN_MAX: usize = 24;
 
@@ -131,21 +140,42 @@ impl std::fmt::Debug for BrowserState {
 
 impl BrowserState {
     pub fn new() -> Self {
-        Self {
+        let mut state = Self {
             dir_browser: DirBrowser::new(),
             action: BrowserAction::Convert,
             mode: BrowserMode::NameOnly,
             protect: true,
-            rules: load_rules(&CONFIG_PATH),
+            rules: Ok(ProtectRules::empty()),
             config_path: CONFIG_PATH.clone(),
+            rules_stamp: None,
+            rules_timer: TickTimer::new(RULES_CHECK_INTERVAL),
             was_active: false,
             converting: None,
-        }
+        };
+        state.reload_rules();
+        state
     }
 
     /// Reload protect patterns from the saved config.
     pub fn reload_rules(&mut self) {
+        // Taken before reading, so that a change during the read is seen next time.
+        self.rules_stamp = FileStamp::of(&self.config_path);
         self.rules = load_rules(&self.config_path);
+    }
+
+    /// Reload protect patterns if the config file changed since they were read.
+    pub fn reload_rules_if_changed(&mut self) {
+        if FileStamp::of(&self.config_path) != self.rules_stamp {
+            self.reload_rules();
+        }
+    }
+
+    /// While the tab is shown: keep the protect notice in step with the saved
+    /// config (checked every `RULES_CHECK_INTERVAL`).
+    pub fn tick_rules(&mut self) {
+        if self.rules_timer.ready() {
+            self.reload_rules_if_changed();
+        }
     }
 
     /// Protection applies to folder conversions (Top level only / Recursive).
@@ -410,6 +440,22 @@ mod tests {
             target: NormalizationTarget::NFC,
             rules: ProtectRules::empty(),
         }
+    }
+
+    #[test]
+    fn protect_rules_follow_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = dir.path().join("config.toml");
+        std::fs::write(&state.config_path, "protect_patterns = []\n").unwrap();
+        state.reload_rules();
+        assert!(state.rules.is_ok());
+        std::fs::write(&state.config_path, "not valid toml [").unwrap();
+        state.reload_rules_if_changed();
+        assert!(state.rules.is_err());
+        std::fs::write(&state.config_path, "protect_patterns = [\"*.x\"]\n").unwrap();
+        state.reload_rules_if_changed();
+        assert!(state.rules.is_ok());
     }
 
     #[test]

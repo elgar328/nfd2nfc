@@ -50,6 +50,9 @@ impl TabComponent for BrowserState {
         if active && !self.was_active {
             // Pick up protect patterns saved in the Config tab.
             self.reload_rules();
+        } else if active {
+            // Or changed in the file meanwhile.
+            self.tick_rules();
         }
         if !active {
             // Protect always turns back on when leaving the tab.
