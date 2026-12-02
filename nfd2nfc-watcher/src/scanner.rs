@@ -16,7 +16,7 @@ use nfd2nfc_core::config::PathAction;
 use nfd2nfc_core::scan::{
     self, RulesCell, ScanJob, ScanOptions, ScanRules, ScanStats, WalkControl,
 };
-use nfd2nfc_core::utils::{abbreviate_home_path, prefer_firmlink_path};
+use nfd2nfc_core::utils::{abbreviate_home_path, count, prefer_firmlink_path};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -764,8 +764,9 @@ fn log_result(kind: Kind, dir: &Path, stats: &ScanStats) {
     }
     if stats.skipped_dataless > 0 {
         debug!(
-            "Skipped {} folders in {} that are not downloaded yet",
-            stats.skipped_dataless, where_
+            "Skipped {} not downloaded yet (scan of {})",
+            count(stats.skipped_dataless as usize, "folder"),
+            where_
         );
     }
     if let Some((path, err)) = &stats.first_error {

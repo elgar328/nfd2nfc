@@ -1,8 +1,8 @@
 //! Lightweight background scanner used by the watcher.
 //!
 //! The scanner walks watched folders and converts NFD names with the same decisions
-//! as event handling (`config::should_convert`). It is built to stay cheap on large
-//! trees:
+//! as event handling (`config::should_convert`, and `should_convert_on_disk` right
+//! before a rename). It is built to stay cheap on large trees:
 //! - one thread, depth-first, no parallelism;
 //! - a file whose name is already NFC costs nothing beyond reading the directory
 //!   (its type comes from readdir), and most names are ASCII;
@@ -262,9 +262,14 @@ struct Start {
 }
 
 /// Check, under `rules`, whether the items inside `dir` may be converted.
+///
+/// A dataless folder passes: `read_dir_checked` tells it before opening anything,
+/// and it is counted then (`skipped_dataless`). Nothing here reads its contents, so
+/// this does not rely on the process I/O policy (`--scan-benchmark` runs before it is
+/// set).
 fn check_start(dir: &Path, rules: &ScanRules, want_recursive: bool) -> Option<Start> {
     let meta = fs::symlink_metadata(dir).ok()?;
-    if !meta.file_type().is_dir() || meta.st_flags() & SF_DATALESS != 0 {
+    if !meta.file_type().is_dir() {
         return None;
     }
     let entry = rules.governing(dir)?;
@@ -563,10 +568,17 @@ fn recheck(frame: &mut Frame, state: &WalkState, rules: &ScanRules, generation: 
     }
 }
 
-/// Whether the rules in effect right now allow renaming `path`.
+/// Whether the rules in effect right now allow renaming `path`, on the volume of the
+/// entry that decides it (one lstat): rules swapped while the folder was read may give
+/// it to an entry on another volume, which does not reach in here. The walk's own
+/// device check runs only when a frame is taken from the stack.
+///
+/// When an entry folder is replaced by one on another volume, its `dev` in the rules
+/// is updated only by the watcher's revalidation (every 5 s): until then renames
+/// below it pause here, and the rescan that follows catches up.
 fn allowed_now(path: &Path, cell: &RulesCell) -> bool {
     let (_, rules) = cell.snapshot();
-    crate::config::should_convert(path, &rules.entries, &rules.protect)
+    crate::config::should_convert_on_disk(path, &rules.entries, &rules.protect)
 }
 
 /// Read a folder and keep only folders and items whose names need conversion.
@@ -727,6 +739,25 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(left, expected);
+    }
+
+    /// Rules swapped while a folder is read may give its items to an outer entry on
+    /// another volume, which does not reach in here: nothing is renamed.
+    #[test]
+    fn rules_swapped_to_an_entry_on_another_volume() {
+        let (_t, root) = temp_root();
+        let inner = mkdir(&root.join("inner"));
+        touch(&inner, &nfd("안.txt"));
+        let cell = Arc::new(rules(&[(&inner, Watch)], &[]));
+        let (swap, root2) = (cell.clone(), root.clone());
+        on_first_read(move |_| {
+            let mut outer = entries(&[(&root2, Watch)]);
+            // On another volume, as far as the rules know.
+            outer[0].dev += 1;
+            swap.replace(ScanRules::from_parts(outer, ProtectRules::empty()));
+        });
+        run_all(ScanJob::Tree(inner.clone()), &cell, ScanOptions::default());
+        assert_eq!(nfd_names(&inner), vec![nfd("안.txt")]);
     }
 
     #[test]
