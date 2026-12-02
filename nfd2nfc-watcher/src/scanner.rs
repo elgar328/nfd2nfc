@@ -17,7 +17,7 @@ use nfd2nfc_core::scan::{
     self, RulesCell, ScanJob, ScanOptions, ScanRules, ScanStats, WalkControl,
 };
 use nfd2nfc_core::utils::{abbreviate_home_path, prefer_firmlink_path};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -98,6 +98,10 @@ struct Pending {
     cooldown: Option<Instant>,
     /// A rescan (or a job that absorbed one): its folder starts a cooldown when done.
     rescan: bool,
+    /// Order in which jobs were queued (a merged job keeps the older number, the rest
+    /// of a walk the number of its walk). A folder's own name waits only for jobs
+    /// queued before it (see `held_names`).
+    seq: u64,
 }
 
 /// Merge `other` into `into`: the result is as urgent as the more urgent of the
@@ -111,6 +115,7 @@ fn absorb(into: &mut Pending, other: Pending) {
     into.ready_at = into.ready_at.max(other.ready_at).min(into.deadline);
     into.cooldown = into.cooldown.max(other.cooldown);
     into.rescan |= other.rescan;
+    into.seq = into.seq.min(other.seq);
     if into.kind == Kind::Rescan
         && let Some(cooldown) = into.cooldown
     {
@@ -121,7 +126,8 @@ fn absorb(into: &mut Pending, other: Pending) {
 #[derive(Default)]
 struct Lane {
     pending: Vec<Pending>,
-    running: Option<(PathBuf, Kind)>,
+    /// The running job's folder, kind and `seq`.
+    running: Option<(PathBuf, Kind, u64)>,
 }
 
 #[derive(Default)]
@@ -131,6 +137,15 @@ struct State {
     recent_rescans: HashMap<PathBuf, Instant>,
     /// Folders scanned as arrivals: (path, inode, rules generation) → when.
     recent_created: HashMap<(PathBuf, u64, u64), Instant>,
+    /// Last `Pending::seq` given out.
+    last_seq: u64,
+}
+
+impl State {
+    fn next_seq(&mut self) -> u64 {
+        self.last_seq += 1;
+        self.last_seq
+    }
 }
 
 struct Inner {
@@ -214,6 +229,7 @@ impl ScanQueue {
         } else {
             ready_at
         };
+        let seq = state.next_seq();
         insert(
             &mut state,
             &rules,
@@ -224,12 +240,26 @@ impl ScanQueue {
                 deadline,
                 cooldown,
                 rescan: kind == Kind::Rescan,
+                seq,
             },
         );
         let startup_done = self.after_change(&mut state, &rules);
         drop(state);
         if let Some(f) = startup_done {
             f();
+        }
+    }
+
+    /// Queue several jobs of one kind: folder names last, the deepest first, so each
+    /// name waits for the other jobs among them in and below its folder (a name waits
+    /// only for jobs queued before it, see `held_names`).
+    pub fn request_all(&self, jobs: impl IntoIterator<Item = ScanJob>, kind: Kind) {
+        let (mut names, others): (Vec<ScanJob>, Vec<ScanJob>) = jobs
+            .into_iter()
+            .partition(|j| matches!(j, ScanJob::Name(_)));
+        names.sort_by_key(|j| std::cmp::Reverse(j.dir().components().count()));
+        for job in others.into_iter().chain(names) {
+            self.request(job, kind);
         }
     }
 
@@ -377,7 +407,7 @@ impl ScanQueue {
             let lane_state = &mut state.lanes[lane];
             if let Some(i) = pick(lane_state, now) {
                 let p = lane_state.pending.swap_remove(i);
-                lane_state.running = Some((p.job.dir().to_path_buf(), p.kind));
+                lane_state.running = Some((p.job.dir().to_path_buf(), p.kind, p.seq));
                 return (p.job, p.kind, p.rescan);
             }
             let wait = next_wait(lane_state, now);
@@ -413,7 +443,10 @@ impl ScanQueue {
             Err(_) => error!("Scan of {} failed unexpectedly", abbreviate_home_path(dir)),
         }
         let mut state = self.lock();
-        state.lanes[lane].running = None;
+        let walk_seq = match state.lanes[lane].running.take() {
+            Some((_, _, seq)) => seq,
+            None => state.next_seq(),
+        };
         let now = Instant::now();
         match outcome {
             Ok(result) => {
@@ -422,13 +455,14 @@ impl ScanQueue {
                 }
                 let finished = result.resume.is_none();
                 for job in result.follow_ups {
-                    insert(&mut state, &rules, pending_now(job, kind, rescan, now));
+                    let seq = state.next_seq();
+                    insert(&mut state, &rules, pending_now(job, kind, rescan, now, seq));
                 }
                 if let Some(rest) = result.resume {
                     insert(
                         &mut state,
                         &rules,
-                        pending_now(ScanJob::Resume(rest), kind, rescan, now),
+                        pending_now(ScanJob::Resume(rest), kind, rescan, now, walk_seq),
                     );
                 }
                 if finished && rescan {
@@ -445,10 +479,11 @@ impl ScanQueue {
                 if lane == FAST
                     && let Some(root) = rules.governing(dir).map(|e| e.canonical.clone())
                 {
+                    let seq = state.next_seq();
                     insert(
                         &mut state,
                         &rules,
-                        pending_now(ScanJob::Tree(root), Kind::Rescan, true, now),
+                        pending_now(ScanJob::Tree(root), Kind::Rescan, true, now, seq),
                     );
                 }
             }
@@ -501,7 +536,7 @@ impl ScanQueue {
     }
 }
 
-fn pending_now(job: ScanJob, kind: Kind, rescan: bool, now: Instant) -> Pending {
+fn pending_now(job: ScanJob, kind: Kind, rescan: bool, now: Instant, seq: u64) -> Pending {
     Pending {
         job,
         kind,
@@ -509,6 +544,7 @@ fn pending_now(job: ScanJob, kind: Kind, rescan: bool, now: Instant) -> Pending 
         deadline: now,
         cooldown: None,
         rescan,
+        seq,
     }
 }
 
@@ -549,40 +585,48 @@ fn is_name(p: &Pending) -> bool {
     matches!(p.job, ScanJob::Name(_))
 }
 
-/// Folders whose own name has to wait in `lane`. A `Name` job runs only after the
-/// Tree, Children and Resume jobs of its lane at or below its folder (renamed first,
-/// the folder would leave their paths stale on a volume that tells Unicode forms
-/// apart), and after the names of folders inside it (the deepest name goes first, for
-/// the same reason). Jobs of the other lane are not waited for: an arrival lane that
-/// keeps getting work could hold a name back for long.
-fn held_names(lane: &Lane) -> HashSet<&Path> {
-    // Every folder is added with all its ancestors, so the walk up can stop at the
-    // first one already there.
-    fn hold<'a>(held: &mut HashSet<&'a Path>, from: Option<&'a Path>) {
+/// Folders whose own name has to wait in `lane`, each with the oldest `seq` among
+/// the jobs it waits for. A `Name` job runs only after the Tree, Children and Resume
+/// jobs of its lane at or below its folder (renamed first, the folder would leave their
+/// paths stale on a volume that tells Unicode forms apart), and after the names of
+/// folders inside it (the deepest name goes first, for the same reason), but only
+/// those queued before it: a folder below that keeps changing would otherwise hold
+/// its name back for good. The running job is always waited for. Jobs of the other
+/// lane are not: an arrival lane that keeps getting work could hold a name back too.
+fn held_names(lane: &Lane) -> HashMap<&Path, u64> {
+    // Every folder holds its ancestors with the smallest number of the jobs at or
+    // below it, so the walk up can stop at a folder that holds with that number
+    // or an older one.
+    fn hold<'a>(held: &mut HashMap<&'a Path, u64>, from: Option<&'a Path>, seq: u64) {
         for a in from.into_iter().flat_map(Path::ancestors) {
-            if !held.insert(a) {
-                break;
+            match held.get_mut(a) {
+                Some(oldest) if *oldest <= seq => break,
+                Some(oldest) => *oldest = seq,
+                None => {
+                    held.insert(a, seq);
+                }
             }
         }
     }
-    let mut held = HashSet::new();
+    let mut held = HashMap::new();
     if !lane.pending.iter().any(is_name) {
         return held;
     }
     for p in &lane.pending {
         match &p.job {
-            ScanJob::Name(n) => hold(&mut held, n.parent()),
-            other => hold(&mut held, Some(other.dir())),
+            ScanJob::Name(n) => hold(&mut held, n.parent(), p.seq),
+            other => hold(&mut held, Some(other.dir()), p.seq),
         }
     }
-    if let Some((dir, _)) = &lane.running {
-        hold(&mut held, Some(dir));
+    if let Some((dir, _, _)) = &lane.running {
+        // Queued before everything: numbers start at 1.
+        hold(&mut held, Some(dir), 0);
     }
     held
 }
 
-fn is_held(p: &Pending, held: &HashSet<&Path>) -> bool {
-    matches!(&p.job, ScanJob::Name(n) if held.contains(n.as_path()))
+fn is_held(p: &Pending, held: &HashMap<&Path, u64>) -> bool {
+    matches!(&p.job, ScanJob::Name(n) if held.get(n.as_path()).is_some_and(|&oldest| oldest < p.seq))
 }
 
 /// The job `next_job` takes now in `lane`: the most urgent ready one, a folder's own
@@ -598,7 +642,8 @@ fn pick(lane: &Lane, now: Instant) -> Option<usize> {
 }
 
 /// How long `next_job` waits when nothing can be picked: until the next job that is
-/// not held becomes ready. A held name always waits for a job that is not held.
+/// not held becomes ready. The oldest waiting job is never held, since nothing runs
+/// in the lane meanwhile.
 fn next_wait(lane: &Lane, now: Instant) -> Duration {
     let held = held_names(lane);
     lane.pending
@@ -1049,7 +1094,7 @@ mod tests {
             let now = Instant::now();
             s.lanes[SLOW]
                 .pending
-                .push(pending_now(tree("/w/x"), Kind::Config, false, now));
+                .push(pending_now(tree("/w/x"), Kind::Config, false, now, 1));
         }
         assert!(q.urgent_waiting(Kind::Startup));
         assert!(!q.urgent_waiting(Kind::Config));
@@ -1061,9 +1106,11 @@ mod tests {
 
     /// Put a job into `lane` as it is, ready at `ready_at`.
     fn push(q: &ScanQueue, lane: usize, job: ScanJob, kind: Kind, ready_at: Instant) {
-        q.lock().lanes[lane]
+        let mut state = q.lock();
+        let seq = state.next_seq();
+        state.lanes[lane]
             .pending
-            .push(pending_now(job, kind, false, ready_at));
+            .push(pending_now(job, kind, false, ready_at, seq));
     }
 
     /// The job `next_job` would take now in `lane`, as `Debug` text.
@@ -1076,7 +1123,8 @@ mod tests {
     #[test]
     fn a_name_runs_after_the_tree_of_its_folder() {
         let q = queue(rules(&[("/w", PathAction::Watch)]));
-        // Requested first, so it would win a tie by its place in the list.
+        // Requested first, so it would win a tie by its place in the list (and it is
+        // not held: the tree was queued after it).
         q.request(name("/w/d"), Kind::Rescan);
         q.request(tree("/w/d"), Kind::Rescan);
         let (job, kind, rescan) = q.next_job_now(SLOW).expect("ready");
@@ -1113,8 +1161,8 @@ mod tests {
     fn a_name_waits_for_jobs_below_its_folder() {
         let q = queue(rules(&[("/w", PathAction::Watch)]));
         let now = Instant::now();
-        push(&q, SLOW, name("/w/a"), Kind::Config, now);
         push(&q, SLOW, tree("/w/a/b"), Kind::Rescan, now);
+        push(&q, SLOW, name("/w/a"), Kind::Config, now);
         assert_eq!(picked(&q, SLOW, now), Some(format!("{:?}", tree("/w/a/b"))));
 
         // Unrelated folders do not hold it.
@@ -1129,14 +1177,7 @@ mod tests {
     fn the_deepest_name_goes_first() {
         let q = queue(rules(&[("/w", PathAction::Watch)]));
         let now = Instant::now();
-        push(&q, SLOW, name("/w/a"), Kind::Config, now);
-        push(
-            &q,
-            SLOW,
-            name("/w/a/b"),
-            Kind::Config,
-            now + Duration::from_secs(60),
-        );
+        // Queued deepest first, as `request_all` does.
         push(
             &q,
             SLOW,
@@ -1144,6 +1185,14 @@ mod tests {
             Kind::Config,
             now + Duration::from_secs(30),
         );
+        push(
+            &q,
+            SLOW,
+            name("/w/a/b"),
+            Kind::Config,
+            now + Duration::from_secs(60),
+        );
+        push(&q, SLOW, name("/w/a"), Kind::Config, now);
         // Only the deepest may run; the wait is for it, not for the held ones.
         assert_eq!(picked(&q, SLOW, now), None);
         let wait = next_wait(&q.lock().lanes[SLOW], now);
@@ -1163,10 +1212,59 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_not_held_by_jobs_queued_after_it() {
+        // A folder below keeps changing: each rescan of it is requested again (and
+        // cools down) while the name of the folder above waits.
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request(name("/w/d"), Kind::Rescan);
+        q.request(tree("/w/d/build"), Kind::Rescan);
+        for _ in 0..3 {
+            let (job, kind, rescan) = q.next_job_now(SLOW).expect("ready");
+            assert_eq!(format!("{job:?}"), format!("{:?}", tree("/w/d/build")));
+            q.request(tree("/w/d/build"), Kind::Rescan);
+            let dir = job.dir().to_path_buf();
+            q.finish(SLOW, kind, rescan, &dir, Ok(scan::RunResult::default()));
+            // The name is ready and only a later rescan is waiting.
+            let now = Instant::now() + Duration::from_secs(2);
+            if picked(&q, SLOW, now) == Some(format!("{:?}", name("/w/d"))) {
+                return;
+            }
+        }
+        panic!("the folder's name never ran");
+    }
+
+    #[test]
+    fn a_batch_queues_names_last_and_deepest_first() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        q.request_all([name("/w/a"), tree("/w/a/b"), name("/w/a/b")], Kind::Config);
+        for expected in [tree("/w/a/b"), name("/w/a/b"), name("/w/a")] {
+            let (job, kind, rescan) = q.next_job_now(SLOW).expect("ready");
+            assert_eq!(format!("{job:?}"), format!("{expected:?}"));
+            let dir = job.dir().to_path_buf();
+            q.finish(SLOW, kind, rescan, &dir, Ok(scan::RunResult::default()));
+        }
+    }
+
+    #[test]
+    fn a_later_deeper_name_does_not_hold_an_older_one() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        let now = Instant::now();
+        push(&q, SLOW, name("/w/a"), Kind::Config, now);
+        push(
+            &q,
+            SLOW,
+            name("/w/a/b"),
+            Kind::Config,
+            now + Duration::from_secs(5),
+        );
+        assert_eq!(picked(&q, SLOW, now), Some(format!("{:?}", name("/w/a"))));
+    }
+
+    #[test]
     fn a_held_name_does_not_make_a_walk_yield() {
         let q = queue(rules(&[("/w", PathAction::Watch)]));
         let now = Instant::now();
-        q.lock().lanes[SLOW].running = Some((PathBuf::from("/w/d"), Kind::Startup));
+        q.lock().lanes[SLOW].running = Some((PathBuf::from("/w/d"), Kind::Startup, 0));
         push(&q, SLOW, name("/w/d"), Kind::Config, now);
         assert!(!q.urgent_waiting(Kind::Startup));
         push(&q, SLOW, name("/w/x"), Kind::Config, now);

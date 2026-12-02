@@ -307,9 +307,7 @@ pub(super) fn spawn_rescans(merged: Merged, h: &Handling) {
                     .chain(&merged.overflowed)
                     .flat_map(|p| rescan_jobs(Some(p), &rules)),
             );
-        for job in jobs {
-            queue.request(job, Kind::Rescan);
-        }
+        queue.request_all(jobs, Kind::Rescan);
     });
 }
 

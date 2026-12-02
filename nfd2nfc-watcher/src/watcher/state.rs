@@ -561,24 +561,26 @@ fn apply_config(
         .rules()
         .replace(ScanRules::from_parts(entries.clone(), protect.clone()));
     let (_, rules) = queue.rules().snapshot();
+    let mut jobs = Vec::new();
     for dir in &changed {
-        queue.request(ScanJob::Tree(dir.clone()), Kind::Config);
-        queue.request(ScanJob::Name(dir.clone()), Kind::Config);
+        jobs.push(ScanJob::Tree(dir.clone()));
+        jobs.push(ScanJob::Name(dir.clone()));
         // Folders on the way were kept as they were while they held an entry.
-        for a in ancestors_below_root(dir, &rules) {
-            queue.request(ScanJob::Name(a), Kind::Config);
-        }
+        jobs.extend(
+            ancestors_below_root(dir, &rules)
+                .into_iter()
+                .map(ScanJob::Name),
+        );
     }
     if unprotected_names {
-        for job in rules.startup_jobs() {
-            queue.request(job, Kind::Config);
-        }
+        jobs.extend(rules.startup_jobs());
     } else {
         for dir in unprotected_paths {
-            queue.request(ScanJob::Tree(dir.clone()), Kind::Config);
-            queue.request(ScanJob::Name(dir), Kind::Config);
+            jobs.push(ScanJob::Tree(dir.clone()));
+            jobs.push(ScanJob::Name(dir));
         }
     }
+    queue.request_all(jobs, Kind::Config);
 
     log_watch_summary(event, &entries);
     rescan_replaced_folders(active, &root_inodes, queue);
