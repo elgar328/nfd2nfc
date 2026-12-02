@@ -148,17 +148,12 @@ pub fn validate_pattern(raw: &str) -> Result<PatternKind, PatternError> {
 }
 
 /// Normalize a name or path component for comparison (NFC + lowercase).
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     if s.is_ascii() {
         s.to_ascii_lowercase()
     } else {
         s.nfc().collect::<String>().to_lowercase()
     }
-}
-
-/// Normalize one name the way patterns are compared.
-pub(crate) fn norm_name(name: &str) -> String {
-    norm(name)
 }
 
 /// Canonicalize the longest existing ancestor of `path` and append the remaining
@@ -565,7 +560,7 @@ mod tests {
                 let mut found = None;
                 for comp in Path::new(rel).components() {
                     let name = comp.as_os_str().to_string_lossy();
-                    key.push(norm_name(&name));
+                    key.push(norm(&name));
                     found = r
                         .name_match(&name)
                         .or_else(|| r.path_match_exact(&root_key, &key));

@@ -111,8 +111,9 @@ pub struct PathEntry {
     /// Index of the watch entry this one lies in while it is on another volume: the
     /// outer entry does not reach into it, so this one stays Active as its own root.
     pub other_volume_in: Option<usize>,
-    /// Absolute path the entry stands for while it has no canonical path (its folder
-    /// does not exist), resolved as far as it exists.
+    /// For an exclude entry without a canonical path (its folder does not exist, or
+    /// cannot be used): the absolute path it stands for, resolved as far as it exists.
+    /// It still applies as a path rule ([`Config::watch_protect_rules`]).
     pub missing_path: Option<PathBuf>,
 }
 
@@ -151,7 +152,11 @@ impl PathEntry {
             status,
             dev,
         } = validate_path(&self.raw);
-        self.missing_path = missing_path(&self.raw, canonical.as_deref());
+        self.missing_path = if self.action == PathAction::Exclude {
+            missing_path(&self.raw, canonical.as_deref())
+        } else {
+            None
+        };
         self.canonical = canonical;
         self.dev = dev;
         self.status = status;
@@ -436,10 +441,17 @@ fn covers(entry: &ActiveEntry, path: &Path) -> bool {
 
 /// The most specific active entry whose rule applies to `path`.
 pub fn effective_entry<'a>(path: &Path, entries: &'a [ActiveEntry]) -> Option<&'a ActiveEntry> {
+    effective_index(path, entries).map(|i| &entries[i])
+}
+
+/// Position in `entries` of [`effective_entry`].
+fn effective_index(path: &Path, entries: &[ActiveEntry]) -> Option<usize> {
     entries
         .iter()
-        .filter(|e| covers(e, path))
-        .max_by_key(|e| e.canonical.as_os_str().len())
+        .enumerate()
+        .filter(|(_, e)| covers(e, path))
+        .max_by_key(|(_, e)| e.canonical.as_os_str().len())
+        .map(|(i, _)| i)
 }
 
 /// The most specific active entry whose rule applies to the items directly inside `dir`.
@@ -550,25 +562,21 @@ pub enum Decision {
 /// is the device of the item, or of its nearest existing folder ([`nearest_device`]);
 /// `None` skips the volume check.
 pub fn explain(path: &Path, config: &Config, dev: Option<u64>) -> Decision {
-    let indexed = config.active_entries_indexed();
-    let entries: Vec<ActiveEntry> = indexed.iter().map(|(_, e)| e.clone()).collect();
-    let index_of = |e: &ActiveEntry| {
-        indexed
-            .iter()
-            .find(|(_, x)| x == e)
-            .map(|(i, _)| *i)
-            .unwrap_or_default()
-    };
+    // `index[i]` is the position in `config.paths` of `entries[i]`.
+    let (index, entries): (Vec<usize>, Vec<ActiveEntry>) =
+        config.active_entries_indexed().into_iter().unzip();
     // The nearest entry folder at or below `path`, if any.
     let contained = entries
         .iter()
-        .filter(|e| e.canonical.starts_with(path))
-        .min_by_key(|e| e.canonical.as_os_str().len());
+        .enumerate()
+        .filter(|(_, e)| e.canonical.starts_with(path))
+        .min_by_key(|(_, e)| e.canonical.as_os_str().len())
+        .map(|(i, _)| index[i]);
 
-    let decided = effective_entry(path, &entries);
+    let decided = effective_index(path, &entries).map(|i| (index[i], &entries[i]));
     let decision = match decided {
-        Some(e) if e.action == PathAction::Exclude => Decision::Excluded { entry: index_of(e) },
-        Some(e) => {
+        Some((entry, e)) if e.action == PathAction::Exclude => Decision::Excluded { entry },
+        Some((entry, e)) => {
             if let Some(pattern) = config.watch_protect_rules().check(&e.canonical, path) {
                 let missing = config
                     .missing_excludes()
@@ -577,23 +585,23 @@ pub fn explain(path: &Path, config: &Config, dev: Option<u64>) -> Decision {
                 match missing {
                     Some(i) => Decision::Excluded { entry: i },
                     None => Decision::Protected {
-                        entry: index_of(e),
+                        entry,
                         pattern: pattern.to_string(),
                     },
                 }
             } else if let Some(c) = contained {
-                Decision::ContainsWatchPath { entry: index_of(c) }
+                Decision::ContainsWatchPath { entry: c }
             } else {
-                Decision::Convert { entry: index_of(e) }
+                Decision::Convert { entry }
             }
         }
         None => match contained {
-            Some(c) => Decision::ContainsWatchPath { entry: index_of(c) },
+            Some(c) => Decision::ContainsWatchPath { entry: c },
             None => Decision::NotWatched,
         },
     };
     match (decision, decided) {
-        (Decision::Convert { entry } | Decision::Protected { entry, .. }, Some(e))
+        (Decision::Convert { entry } | Decision::Protected { entry, .. }, Some((_, e)))
             if dev.is_some_and(|d| d != e.dev) =>
         {
             Decision::OtherVolume { entry }
@@ -1566,6 +1574,33 @@ mod tests {
         assert_eq!(
             explain(&ex.join("x"), &config, other),
             Decision::Excluded { entry: idx(&ex) }
+        );
+    }
+
+    #[test]
+    fn explain_numbers_entries_as_listed() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(dir.join("a")).unwrap();
+        fs::create_dir(dir.join("b")).unwrap();
+        let mut config = Config {
+            paths: vec![
+                PathEntry::new(dir.join("b"), Watch),
+                PathEntry::new(dir.join("a"), Watch),
+                // Not active, and listed first: active entries are numbered as listed.
+                PathEntry::from_raw("/nonexistent/0".into(), Watch),
+            ],
+            protect: Vec::new(),
+        };
+        config.refresh_statuses();
+        assert_eq!(config.paths[0].raw, "/nonexistent/0");
+        assert_eq!(
+            explain(&dir.join("b/x"), &config, None),
+            Decision::Convert { entry: 2 }
+        );
+        assert_eq!(
+            explain(&dir, &config, None),
+            Decision::ContainsWatchPath { entry: 1 }
         );
     }
 

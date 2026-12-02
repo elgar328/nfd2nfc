@@ -15,7 +15,7 @@
 use crate::config::{ActiveEntry, Config, PathAction, contains_entry, entry_for_children};
 use crate::dirread::{DirItem, DirRead, SF_DATALESS, read_dir_checked};
 use crate::normalizer::{NormalizationTarget, RenameOutcome, rename_checked, stored_path};
-use crate::protect::{ProtectRules, norm_name, path_key};
+use crate::protect::{ProtectRules, norm, path_key};
 use crate::utils::abbreviate_home_path;
 use log::info;
 use std::collections::HashSet;
@@ -463,7 +463,7 @@ fn walk(
             let child_key = match (&frame.key, &root_key) {
                 (Some(key), Some(root_key)) => {
                     let mut k = key.clone();
-                    k.push(norm_name(&lossy));
+                    k.push(norm(&lossy));
                     if rules.protect.path_match_exact(root_key, &k).is_some() {
                         continue;
                     }
