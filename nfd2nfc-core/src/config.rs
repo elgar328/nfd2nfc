@@ -236,10 +236,32 @@ impl ConfigError {
         }
     }
 
-    /// `"<user message> (<details>)"`: how a load error is shown, e.g. when a folder
-    /// conversion is refused (see `load_protect_rules`) in the CLI and the TUI.
+    /// `"<user message> (<details>)"` on one line: how a load error is shown, e.g. when
+    /// a folder conversion is refused (see `load_protect_rules`) in the CLI and the TUI.
     pub fn describe(&self) -> String {
-        format!("{} ({self})", self.user_message())
+        match self {
+            // toml's own text quotes the offending line under a caret: keep only where
+            // the error is and what it is.
+            ConfigError::Parse(e) => {
+                let display = e.to_string();
+                let at = display
+                    .lines()
+                    .next()
+                    .and_then(|l| l.strip_prefix("TOML parse error at "));
+                let message = e
+                    .message()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                match at {
+                    Some(at) => format!("{} (Parse error at {at}: {message})", self.user_message()),
+                    None => format!("{} (Parse error: {message})", self.user_message()),
+                }
+            }
+            _ => format!("{} ({self})", self.user_message()),
+        }
     }
 }
 
@@ -2114,12 +2136,14 @@ action = "exclude"
         fs::write(&path, "garbage = [").unwrap();
         let err = load_protect_rules_from(&path).unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
-        assert!(
-            err.describe()
-                .starts_with("Config file format is invalid (Parse error"),
-            "{}",
-            err.describe()
+        // One line, with where the error is.
+        assert_eq!(
+            err.describe(),
+            "Config file format is invalid (Parse error at line 1, column 12: unclosed array, expected `]`)"
         );
+        fs::write(&path, "[[paths]]\npath = 3\naction = \"watch\"\n").unwrap();
+        let err = load_protect_rules_from(&path).unwrap_err();
+        assert!(!err.describe().contains('\n'), "{}", err.describe());
 
         fs::write(&path, "config_version = 99\n").unwrap();
         assert!(matches!(
