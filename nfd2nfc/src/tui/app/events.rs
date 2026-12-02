@@ -310,9 +310,11 @@ pub fn process_action(app: &mut App, action: Action) {
             app.show_toast(format!("{message}{note}"), is_error);
         }
         Action::CancelConfigChanges => {
-            app.config.cancel_current_view();
             let label = app.config.view.label();
-            app.show_toast(format!("{label}: changes cancelled"), false);
+            match app.config.cancel_current_view() {
+                Ok(()) => app.show_toast(format!("{label}: changes cancelled"), false),
+                Err(e) => app.show_toast(format!("Cannot cancel: {e}"), true),
+            }
         }
     }
 }

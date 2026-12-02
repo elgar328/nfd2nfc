@@ -293,14 +293,20 @@ impl ConfigState {
     }
 
     /// Discard unsaved changes in the current view only.
-    pub fn cancel_current_view(&mut self) {
-        self.cancel_current_view_at(&CONFIG_PATH);
+    pub fn cancel_current_view(&mut self) -> Result<(), String> {
+        self.cancel_current_view_at(&CONFIG_PATH)
     }
 
-    fn cancel_current_view_at(&mut self, path: &Path) {
-        let (file, _) = load_config_from(path);
+    /// Nothing changes if the file cannot be read: what it holds is unknown, so the
+    /// list stays unsaved.
+    fn cancel_current_view_at(&mut self, path: &Path) -> Result<(), String> {
+        let (file, err) = load_config_from(path);
+        if let Some(e) = err {
+            return Err(e.user_message().to_string());
+        }
         let view = self.view;
         self.replace_lists(file, view == ConfigView::Paths, view == ConfigView::Protect);
+        Ok(())
     }
 
     /// Pick up external edits to the file for lists without unsaved changes.
@@ -430,12 +436,26 @@ mod tests {
         edit_both(&mut state);
 
         state.switch_view(ConfigView::Protect);
-        state.cancel_current_view_at(&path);
+        state.cancel_current_view_at(&path).unwrap();
 
         assert!(!state.protect_changed);
         assert_eq!(state.config.protect.len(), 1);
         assert!(state.paths_changed);
         assert_eq!(state.config.paths[0].action, PathAction::WatchTopLevel);
+    }
+
+    #[test]
+    fn cancel_keeps_unsaved_lists_when_the_file_cannot_be_read() {
+        let (_dir, path, mut state) = setup();
+        state.add_pattern("*.bundle");
+        std::fs::write(&path, "not valid toml [").unwrap();
+        state.mark_load_error();
+
+        state.switch_view(ConfigView::Protect);
+        assert!(state.cancel_current_view_at(&path).is_err());
+        assert!(state.paths_changed && state.protect_changed);
+        assert!(state.config.protect.iter().any(|p| p.raw == "*.bundle"));
+        assert_eq!(state.config.paths.len(), 1);
     }
 
     #[test]
