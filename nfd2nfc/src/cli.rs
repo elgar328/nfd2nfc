@@ -1687,6 +1687,15 @@ fn log_entry_json(e: &log_service::LogEntry) -> serde_json::Value {
     })
 }
 
+/// What `log show` prints when the period has no entries.
+fn no_logs_message(last: &str) -> String {
+    if last == "boot" {
+        "No logs found since the last boot.".to_string()
+    } else {
+        format!("No logs found for the last {last}.")
+    }
+}
+
 fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let entries =
         log_service::get_log_history(last).map_err(|e| format!("Failed to get logs: {}", e))?;
@@ -1695,7 +1704,7 @@ fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>
         let items: Vec<serde_json::Value> = entries.iter().map(log_entry_json).collect();
         println!("{}", json!(items));
     } else if entries.is_empty() {
-        println!("No logs found for the last {}.", last);
+        println!("{}", no_logs_message(last));
     } else {
         for entry in &entries {
             println!("{} {}", entry.display_time, entry.message);
@@ -1706,7 +1715,7 @@ fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>
 }
 
 fn cmd_log_stream(json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let (_stream, entries) = log_service::LogStream::start()?;
+    let (_stream, entries) = log_service::LogStream::start(Stdio::inherit())?;
     for entry in entries {
         if json {
             println!("{}", log_entry_json(&entry));
@@ -2047,6 +2056,15 @@ Update:           up to date
         for bad in ["", "m", "1x", "-5m", "1.5h", "30mm", "Boot", " 5m"] {
             assert!(parse_last(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn no_logs_messages() {
+        assert_eq!(
+            no_logs_message("boot"),
+            "No logs found since the last boot."
+        );
+        assert_eq!(no_logs_message("30m"), "No logs found for the last 30m.");
     }
 
     #[test]

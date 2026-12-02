@@ -136,13 +136,18 @@ pub struct LogStream {
 
 impl LogStream {
     /// Start streaming. The entries arrive through the returned iterator, which
-    /// ends once the stream is dropped.
-    pub fn start() -> Result<(LogStream, impl Iterator<Item = LogEntry> + Send + 'static), String> {
+    /// ends once the stream is dropped. `stderr` is where `log`'s own messages go:
+    /// `Stdio::null()` in the TUI (they would garble the screen), inherited by the
+    /// CLI (its user should see why the stream ended).
+    pub fn start(
+        stderr: Stdio,
+    ) -> Result<(LogStream, impl Iterator<Item = LogEntry> + Send + 'static), String> {
         let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
         let mut child = Command::new("log")
             .args(["stream", "--predicate", &predicate, "--style", "ndjson"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .map_err(|e| format!("Failed to start log stream: {e}"))?;
         let stdout = child.stdout.take();

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::log_service::{self, LogEntry, LogEvent, LogStream};
@@ -227,7 +228,7 @@ impl LogsState {
         });
 
         // Streaming thread: it ends when the stream is dropped with this state.
-        let log_stream = match LogStream::start() {
+        let log_stream = match LogStream::start(Stdio::null()) {
             Ok((stream, entries)) => {
                 let stream_tx = event_tx;
                 std::thread::spawn(move || {
