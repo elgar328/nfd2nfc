@@ -28,7 +28,7 @@ pub struct CachedLine {
 }
 
 pub struct LineCache {
-    pub lines: Vec<CachedLine>,
+    pub lines: VecDeque<CachedLine>,
     width: usize,
     dirty: bool,
 }
@@ -36,7 +36,7 @@ pub struct LineCache {
 impl LineCache {
     pub fn new() -> Self {
         Self {
-            lines: Vec::new(),
+            lines: VecDeque::new(),
             width: 0,
             dirty: true,
         }
@@ -110,6 +110,7 @@ impl LineCache {
             .take_while(|l| l.entry_index == oldest_index)
             .count();
 
+        // From the front of a VecDeque: the other lines are not moved.
         self.lines.drain(..count);
         count
     }
@@ -134,7 +135,7 @@ impl LineCache {
         entry_index: usize,
     ) {
         for (j, text) in wrapped.into_iter().enumerate() {
-            self.lines.push(CachedLine {
+            self.lines.push_back(CachedLine {
                 text,
                 style,
                 is_first: j == 0,
@@ -152,16 +153,16 @@ impl LineCache {
         // Padding lines have empty text, is_first=false, at the end
         while self
             .lines
-            .last()
+            .back()
             .is_some_and(|l| l.text.is_empty() && !l.is_first)
         {
-            self.lines.pop();
+            self.lines.pop_back();
         }
     }
 
     fn push_padding(&mut self, padding_index: usize) {
         for _ in 0..BOTTOM_PADDING_LINES {
-            self.lines.push(CachedLine {
+            self.lines.push_back(CachedLine {
                 text: String::new(),
                 style: Style::default(),
                 is_first: false,
@@ -187,7 +188,9 @@ fn entry_style(entry: &LogEntry) -> Style {
 
 pub struct LogsState {
     pub entries: VecDeque<LogEntry>,
+    /// The first line shown while not following the end (see `top_line`).
     pub scroll_offset: usize,
+    /// Follow the end: new lines scroll into view.
     pub auto_scroll: bool,
     pub line_cache: LineCache,
 
@@ -304,10 +307,6 @@ impl LogsState {
 
                     // Evict oldest entries if over capacity
                     self.evict_overflow();
-
-                    if self.auto_scroll {
-                        self.scroll_offset = usize::MAX;
-                    }
                 }
                 Ok(LogEvent::HistoryChunk { entries }) => {
                     self.merge_initial(entries);
@@ -337,8 +336,8 @@ impl LogsState {
         }
 
         self.next_entry_index = self.entries.len();
+        // Following the end (or not) stays as it is.
         self.line_cache.mark_dirty();
-        self.scroll_offset = usize::MAX;
     }
 
     /// Evict oldest entries when over MAX_LOG_ENTRIES.
@@ -369,21 +368,33 @@ impl LogsState {
     }
 
     pub fn go_to_bottom(&mut self) {
-        self.scroll_offset = usize::MAX;
         self.auto_scroll = true;
     }
 
+    /// The largest first line: the end of the logs at the bottom.
+    pub fn max_offset(&self) -> usize {
+        self.line_cache
+            .total_lines()
+            .saturating_sub(self.visible_height)
+    }
+
+    /// The first line shown.
+    pub fn top_line(&self) -> usize {
+        if self.auto_scroll {
+            self.max_offset()
+        } else {
+            self.scroll_offset.min(self.max_offset())
+        }
+    }
+
     pub fn scroll_up(&mut self, amount: usize) {
-        self.scroll_offset = self.scroll_offset.saturating_sub(amount);
+        self.scroll_offset = self.top_line().saturating_sub(amount);
         self.auto_scroll = false;
     }
 
     pub fn scroll_down(&mut self, amount: usize) {
-        let max = self
-            .line_cache
-            .total_lines()
-            .saturating_sub(self.visible_height);
-        self.scroll_offset = self.scroll_offset.saturating_add(amount).min(max);
+        let max = self.max_offset();
+        self.scroll_offset = self.top_line().saturating_add(amount).min(max);
         if self.scroll_offset >= max {
             self.auto_scroll = true;
         }
@@ -400,4 +411,33 @@ impl LogsState {
 
 fn load_all_logs() -> Vec<LogEntry> {
     log_service::get_log_history("365d").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(message: &str) -> LogEntry {
+        LogEntry {
+            display_time: "12-02 10:00:00".to_string(),
+            full_timestamp: "2026-12-02 10:00:00.000000+0900".to_string(),
+            message: message.to_string(),
+            level: "Default".to_string(),
+        }
+    }
+
+    #[test]
+    fn evicting_an_entry_removes_all_its_lines() {
+        let entries: VecDeque<LogEntry> = ["abcdefgh", "ab", "cd"].into_iter().map(entry).collect();
+        let mut cache = LineCache::new();
+        cache.rebuild(&entries, 5, 0);
+        // "abcde", "fgh", "ab", "cd" and the padding.
+        assert_eq!(cache.total_lines(), 4 + BOTTOM_PADDING_LINES);
+        assert_eq!(cache.remove_oldest_entry(), 2);
+        assert_eq!(cache.lines.front().map(|l| l.text.as_str()), Some("ab"));
+        cache.append_entry(&entry("ef"), 3, 5);
+        let texts: Vec<&str> = cache.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts[..3], ["ab", "cd", "ef"]);
+        assert_eq!(cache.total_lines(), 3 + BOTTOM_PADDING_LINES);
+    }
 }

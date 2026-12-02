@@ -31,26 +31,6 @@ fn format_count(n: usize) -> String {
     result
 }
 
-fn format_unit(n: usize, threshold: usize, frac_divisor: usize, suffix: &str) -> String {
-    let whole = n / threshold;
-    let frac = (n % threshold) / frac_divisor;
-    if frac == 0 {
-        format!("{}{}", whole, suffix)
-    } else {
-        format!("{}.{}{}", whole, frac, suffix)
-    }
-}
-
-fn format_compact(n: usize) -> String {
-    if n >= 1_000_000 {
-        format_unit(n, 1_000_000, 100_000, "M")
-    } else if n >= 1_000 {
-        format_unit(n, 1_000, 100, "K")
-    } else {
-        format_count(n)
-    }
-}
-
 pub fn render(
     state: &mut LogsState,
     f: &mut Frame,
@@ -97,9 +77,9 @@ pub fn render(
     ];
 
     let count_label = format!(
-        "{}/{} ",
+        "{}/{}K ",
         format_count(state.entries.len()),
-        format_compact(MAX_LOG_ENTRIES)
+        MAX_LOG_ENTRIES / 1_000
     );
     let title = Line::from(vec![
         Span::raw(" Logs "),
@@ -158,20 +138,20 @@ pub fn render(
         // Restore scroll position from anchor
         if let Some(entry_idx) = anchor_entry {
             state.scroll_offset = state.line_cache.first_line_of_entry(entry_idx);
-        } else if state.auto_scroll {
-            state.scroll_offset = usize::MAX;
         }
     }
 
-    // Clamp scroll_offset
+    // The end while following it, else where the user scrolled to (in range).
     let total = state.line_cache.total_lines();
-    let max_offset = total.saturating_sub(state.visible_height);
-    state.scroll_offset = state.scroll_offset.min(max_offset);
+    let max_offset = state.max_offset();
+    state.scroll_offset = state.top_line();
 
     // Render only the visible slice
     let end = (state.scroll_offset + state.visible_height).min(total);
-    let visible_lines: Vec<Line> = state.line_cache.lines[state.scroll_offset..end]
-        .iter()
+    let visible_lines: Vec<Line> = state
+        .line_cache
+        .lines
+        .range(state.scroll_offset..end)
         .map(|cached| {
             if cached.is_first {
                 Line::from(vec![
