@@ -44,6 +44,8 @@ impl TabComponent for BrowserState {
     }
 
     fn tick(&mut self, shared: &SharedState) -> Option<Action> {
+        // Whatever the tab: the toast is shown anywhere.
+        let finished = self.poll_conversion();
         let active = shared.current_tab == Tab::Browser;
         if active && !self.was_active {
             // Pick up protect patterns saved in the Config tab.
@@ -57,6 +59,6 @@ impl TabComponent for BrowserState {
         self.dir_browser.tick(active);
         // Also after the list was read again.
         self.auto_adjust_mode();
-        None
+        finished.map(|(message, is_error)| Action::ConversionFinished { message, is_error })
     }
 }

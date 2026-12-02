@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Instant;
 
 use nfd2nfc_core::config::load_config;
 use nfd2nfc_core::normalizer::{
     ConversionError, NormalizationTarget, normalize_directory, normalize_single_file,
 };
 use nfd2nfc_core::protect::ProtectRules;
+use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
 
@@ -77,6 +80,28 @@ pub struct BrowserState {
     /// list may have moved under the pointer since (the path box grows with a long
     /// path).
     pub clicked: Option<PathBuf>,
+    /// The conversion running in the background, if any.
+    pub converting: Option<ConvertJob>,
+}
+
+/// A conversion running on a worker thread.
+pub struct ConvertJob {
+    /// Name of the item being converted, as shown.
+    pub name: String,
+    /// The folder shown when it started; error paths are shown relative to it.
+    base: PathBuf,
+    pub started: Instant,
+    rx: Receiver<Result<ConvertSummary, String>>,
+}
+
+/// Everything a conversion needs, taken when it starts: changing the settings or
+/// the selection meanwhile does not affect it.
+pub struct ConversionRequest {
+    pub path: PathBuf,
+    pub mode: BrowserMode,
+    pub target: NormalizationTarget,
+    /// The protect rules, or none while Protect is off.
+    pub rules: ProtectRules,
 }
 
 /// Maximum characters of a pattern shown in a notice line.
@@ -112,6 +137,7 @@ impl BrowserState {
             rules: load_config().0.protect_rules(),
             was_active: false,
             clicked: None,
+            converting: None,
         }
     }
 
@@ -179,40 +205,123 @@ impl BrowserState {
         }
     }
 
-    /// Convert the selected item with `action`. The list is read again afterwards
-    /// (the selection follows the item by its NFC name).
-    pub fn convert_selected(&mut self, action: BrowserAction) -> Result<ConvertSummary, String> {
-        let entry = match self.dir_browser.selected_entry().cloned() {
-            Some(e) => e,
-            None => return Err("No item selected".to_string()),
+    /// Start converting the selected item with `action` on a worker thread; its
+    /// result is picked up by `poll_conversion`.
+    pub fn start_conversion(&mut self, action: BrowserAction) -> Result<(), String> {
+        if self.converting.is_some() {
+            return Err("A conversion is still running".to_string());
+        }
+        let entry = self
+            .dir_browser
+            .selected_entry()
+            .ok_or_else(|| "No item selected".to_string())?;
+        let request = ConversionRequest {
+            path: entry.path.clone(),
+            mode: self.mode,
+            target: action.to_target(),
+            rules: if self.protect {
+                self.rules.clone()
+            } else {
+                ProtectRules::empty()
+            },
         };
-
-        let target = action.to_target();
-        let path = &entry.path;
-
-        let summary = if self.mode == BrowserMode::NameOnly || !path.is_dir() {
-            let result = normalize_single_file(path, target).map_err(|e| e.to_string())?;
-            ConvertSummary {
-                converted: usize::from(result.is_some()),
-                ..ConvertSummary::default()
-            }
-        } else {
-            let recursive = self.mode == BrowserMode::Recursive;
-            let empty = ProtectRules::empty();
-            let rules = if self.protect { &self.rules } else { &empty };
-            let result = normalize_directory(path, recursive, target, rules, false)
-                .map_err(|e| e.to_string())?;
-            ConvertSummary {
-                converted: result.converted.len(),
-                errors: result.errors,
-                protected: result.skipped.len(),
-                not_downloaded: result.not_downloaded.len(),
-            }
-        };
-
-        self.dir_browser.refresh();
-        Ok(summary)
+        let name = entry.name.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_conversion(&request));
+        });
+        self.converting = Some(ConvertJob {
+            name,
+            base: self.dir_browser.current_dir.clone(),
+            started: Instant::now(),
+            rx,
+        });
+        Ok(())
     }
+
+    /// The finished conversion's message for a toast, (message, is_error). The list
+    /// is read again (the selection follows the item by its NFC name).
+    pub fn poll_conversion(&mut self) -> Option<(String, bool)> {
+        let job = self.converting.as_ref()?;
+        let result = match job.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("the conversion ended unexpectedly".into()),
+        };
+        let job = self.converting.take()?;
+        self.dir_browser.refresh();
+        self.auto_adjust_mode();
+        Some(match result {
+            Ok(summary) => summary_message(&summary, &job.base),
+            Err(e) => (format!("Conversion failed: {e}"), true),
+        })
+    }
+}
+
+/// Run a conversion (on a worker thread).
+pub fn run_conversion(request: &ConversionRequest) -> Result<ConvertSummary, String> {
+    let path = &request.path;
+    if request.mode == BrowserMode::NameOnly || !path.is_dir() {
+        let result = normalize_single_file(path, request.target).map_err(|e| e.to_string())?;
+        return Ok(ConvertSummary {
+            converted: usize::from(result.is_some()),
+            ..ConvertSummary::default()
+        });
+    }
+    let recursive = request.mode == BrowserMode::Recursive;
+    let result = normalize_directory(path, recursive, request.target, &request.rules, false)
+        .map_err(|e| e.to_string())?;
+    Ok(ConvertSummary {
+        converted: result.converted.len(),
+        errors: result.errors,
+        protected: result.skipped.len(),
+        not_downloaded: result.not_downloaded.len(),
+    })
+}
+
+/// The toast after a conversion, (message, is_error): counts, the first error (its
+/// path relative to `base` where possible), and what was skipped.
+fn summary_message(summary: &ConvertSummary, base: &Path) -> (String, bool) {
+    let mut notes = Vec::new();
+    if summary.protected > 0 {
+        notes.push(format!(
+            "{} skipped",
+            count(summary.protected, "protected item")
+        ));
+    }
+    if summary.not_downloaded > 0 {
+        notes.push(format!(
+            "{} not downloaded skipped",
+            count(summary.not_downloaded, "folder")
+        ));
+    }
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
+    if let Some(first) = summary.errors.first() {
+        let path = first
+            .path
+            .strip_prefix(base)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| abbreviate_home_path(&first.path));
+        return (
+            format!(
+                "Converted {}, {} failed{notes}: {path} — {}",
+                summary.converted,
+                summary.errors.len(),
+                first.error
+            ),
+            true,
+        );
+    }
+    let message = if summary.converted == 0 {
+        format!("Nothing to convert{notes}")
+    } else {
+        format!("Converted {}{notes}", summary.converted)
+    };
+    (message, false)
 }
 
 /// What a Browser conversion did.

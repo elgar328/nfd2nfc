@@ -42,6 +42,11 @@ pub enum Action {
     ConfigSaved(&'static str),
     /// Discard unsaved changes in the current Config view.
     CancelConfigChanges,
+    /// A Browser conversion has finished; carries its toast.
+    ConversionFinished {
+        message: String,
+        is_error: bool,
+    },
     Consumed,
 }
 

@@ -65,8 +65,9 @@ pub struct App {
     pub browser: BrowserState,
     pub toast: ToastState,
     pub async_operation: Option<AsyncOperation>,
-    /// Quit was asked for during a watcher operation: quit once it has succeeded.
-    quit_after_op: bool,
+    /// Quit was asked for while work ran (a watcher operation or a Browser
+    /// conversion): quit once all of it has succeeded.
+    quit_pending: bool,
     pub mouse_state: MouseState,
     heartbeat_timer: TickTimer,
 }
@@ -103,7 +104,7 @@ impl App {
             browser: BrowserState::new(),
             toast,
             async_operation: None,
-            quit_after_op: false,
+            quit_pending: false,
             mouse_state: MouseState::default(),
             heartbeat_timer: TickTimer::new(HEARTBEAT_CHECK_INTERVAL),
         }
@@ -140,17 +141,10 @@ impl App {
                         self.watcher_running = kind.success_state();
                         read_watcher_state(&mut self.home, self.watcher_running);
                         self.show_toast(format!("Watcher {}", kind.past_tense()), false);
-                        if self.quit_after_op {
-                            self.running = false;
-                        }
+                        self.work_done(false);
                     }
                     Err(e) => {
-                        // Stay so that the failure is seen.
-                        let note = if std::mem::take(&mut self.quit_after_op) {
-                            " (quit cancelled)"
-                        } else {
-                            ""
-                        };
+                        let note = self.work_done(true);
                         self.show_toast(format!("Failed to {}: {e}{note}", kind.verb()), true);
                     }
                 }
@@ -199,20 +193,46 @@ impl App {
         });
     }
 
-    /// Quit, but during a watcher operation only once it has succeeded (leaving in
-    /// the middle would hide whether it did). Asking again quits at once.
+    /// What a quit waits for, if anything runs: a watcher operation or a Browser
+    /// conversion.
+    fn busy_text(&self) -> Option<String> {
+        if let Some(op) = &self.async_operation {
+            return Some(format!("the watcher has {}", op.kind.past_tense()));
+        }
+        self.browser
+            .converting
+            .as_ref()
+            .map(|_| "the conversion has finished".to_string())
+    }
+
+    /// Quit, but while a watcher operation or a conversion runs only once it has
+    /// succeeded (leaving in the middle would hide whether it did). Asking again
+    /// quits at once.
     pub fn quit(&mut self) {
-        match &self.async_operation {
-            Some(op) if !self.quit_after_op => {
-                let message = format!(
-                    "Quitting once the watcher has {} (q again: quit now)",
-                    op.kind.past_tense()
-                );
-                self.quit_after_op = true;
-                self.show_toast(message, false);
+        match self.busy_text() {
+            Some(what) if !self.quit_pending => {
+                self.quit_pending = true;
+                self.show_toast(format!("Quitting once {what} (q again: quit now)"), false);
             }
             _ => self.running = false,
         }
+    }
+
+    /// Work that a quit may wait for has ended. After a failure the quit is cancelled
+    /// so that the failure is seen (the returned note goes into its message);
+    /// otherwise it happens once nothing else runs.
+    pub fn work_done(&mut self, failed: bool) -> &'static str {
+        if !self.quit_pending {
+            return "";
+        }
+        if failed {
+            self.quit_pending = false;
+            return " (quit cancelled)";
+        }
+        if self.busy_text().is_none() {
+            self.running = false;
+        }
+        ""
     }
 
     pub fn next_tab(&mut self) {

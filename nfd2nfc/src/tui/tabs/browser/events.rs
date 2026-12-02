@@ -3,10 +3,22 @@ use ratatui::layout::Position;
 
 use crate::tui::component::{Action, ScrollDirection, SharedState};
 use crate::tui::dir_browser::{SelectionKind, UnicodeForm};
-use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState, ConvertSummary};
-use nfd2nfc_core::utils::{abbreviate_home_path, count};
+use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState};
 
 pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState) -> Option<Action> {
+    // While a conversion runs, its settings stay as they were when it started.
+    if state.converting.is_some() {
+        match key {
+            KeyCode::Enter => {
+                return Some(Action::ShowToast {
+                    message: "A conversion is still running".to_string(),
+                    is_error: true,
+                });
+            }
+            KeyCode::Char('t' | 'm' | 'p') => return Some(Action::Consumed),
+            _ => {}
+        }
+    }
     match key {
         KeyCode::Up | KeyCode::Char('k') => {
             state.dir_browser.select_previous();
@@ -42,8 +54,8 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
                     UnicodeForm::ASCII | UnicodeForm::Mixed => return None,
                 };
             }
-            match state.convert_selected(action) {
-                Ok(summary) => Some(summary_toast(state, &summary)),
+            match state.start_conversion(action) {
+                Ok(()) => None,
                 Err(e) => Some(Action::ShowToast {
                     message: format!("Conversion failed: {}", e),
                     is_error: true,
@@ -81,53 +93,6 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
             None
         }
         _ => None,
-    }
-}
-
-/// The toast after a conversion: counts, the first error, and what was skipped.
-fn summary_toast(state: &BrowserState, summary: &ConvertSummary) -> Action {
-    let mut notes = Vec::new();
-    if summary.protected > 0 {
-        notes.push(format!(
-            "{} skipped",
-            count(summary.protected, "protected item")
-        ));
-    }
-    if summary.not_downloaded > 0 {
-        notes.push(format!(
-            "{} not downloaded skipped",
-            count(summary.not_downloaded, "folder")
-        ));
-    }
-    let notes = if notes.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", notes.join(", "))
-    };
-    if let Some(first) = summary.errors.first() {
-        let path = first
-            .path
-            .strip_prefix(&state.dir_browser.current_dir)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| abbreviate_home_path(&first.path));
-        return Action::ShowToast {
-            message: format!(
-                "Converted {}, {} failed{notes}: {path} — {}",
-                summary.converted,
-                summary.errors.len(),
-                first.error
-            ),
-            is_error: true,
-        };
-    }
-    let message = if summary.converted == 0 {
-        format!("Nothing to convert{notes}")
-    } else {
-        format!("Converted {}{notes}", summary.converted)
-    };
-    Action::ShowToast {
-        message,
-        is_error: false,
     }
 }
 
@@ -245,5 +210,51 @@ mod tests {
         );
         handle_double_click(&mut state, x, y);
         assert_eq!(state.dir_browser.current_dir, child.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn converts_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("d");
+        std::fs::create_dir(&folder).unwrap();
+        // "가" decomposed (NFD).
+        std::fs::write(folder.join("\u{1100}\u{1161}.txt"), "").unwrap();
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(dir.path());
+        let idx = state.dir_browser.entries.iter().position(|e| e.name == "d");
+        state.dir_browser.list_state.select(idx);
+        state.mode = BrowserMode::TopLevel;
+        state.action = BrowserAction::Convert;
+
+        assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
+        assert!(state.converting.is_some());
+        // The settings stay while it runs; a second conversion is refused.
+        state.handle_key(KeyCode::Char('m'), &shared());
+        assert_eq!(state.mode, BrowserMode::TopLevel);
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter, &shared()),
+            Some(Action::ShowToast { is_error: true, .. })
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let message = loop {
+            if state.converting.is_some() {
+                let out = draw(&mut state, 80, 24);
+                assert!(out.contains("Converting d"), "{out}");
+            }
+            if let Some(Action::ConversionFinished { message, is_error }) = state.tick(&shared()) {
+                assert!(!is_error, "{message}");
+                break message;
+            }
+            assert!(std::time::Instant::now() < deadline, "no result");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(message, "Converted 1");
+        assert!(state.converting.is_none());
+        let names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["\u{AC00}.txt"]);
     }
 }

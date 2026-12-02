@@ -303,6 +303,10 @@ pub fn process_action(app: &mut App, action: Action) {
                 );
             }
         }
+        Action::ConversionFinished { message, is_error } => {
+            let note = app.work_done(is_error);
+            app.show_toast(format!("{message}{note}"), is_error);
+        }
         Action::CancelConfigChanges => {
             app.config.cancel_current_view();
             let label = app.config.view.label();

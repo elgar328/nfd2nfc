@@ -15,8 +15,8 @@ use crate::tui::shortcuts::{
     ShortcutBlock, gap, nav_arrows, render_centered_options, shortcut, shortcut_bracketed, space,
 };
 use crate::tui::styles::{
-    active_value_style, bold_fg, inactive_italic_style, inactive_style, key_style, label_style,
-    reverse_value_style,
+    active_value_style, bold_fg, dimmed_style, inactive_italic_style, inactive_style, key_style,
+    label_style, reverse_value_style,
 };
 use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState};
 use nfd2nfc_core::utils::abbreviate_home_path;
@@ -32,8 +32,14 @@ pub fn render(
     let kind = state.dir_browser.selection_kind();
     let hide_convert = matches!(kind, SelectionKind::Parent | SelectionKind::FileAscii);
 
+    // While a conversion runs, Convert and the options cannot be used.
+    let busy = state.converting.is_some();
+
     let mut items: Vec<(Vec<Span>, Option<KeyCode>)> = vec![space()];
-    if !hide_convert {
+    if busy {
+        items.push((vec![Span::styled("[↵]Convert", dimmed_style())], None));
+        items.push(gap());
+    } else if !hide_convert {
         items.push(shortcut_bracketed("↵", "Convert", KeyCode::Enter));
         items.push(gap());
     }
@@ -183,9 +189,10 @@ pub fn render(
     };
 
     // Click areas: Action clickable for dirs except DirUnicode+NameOnly; Mode clickable for dirs only
-    let action_clickable = kind.is_dir()
+    let action_clickable = !busy
+        && kind.is_dir()
         && !(kind == SelectionKind::DirUnicode && state.mode == BrowserMode::NameOnly);
-    let mode_clickable = kind.is_dir();
+    let mode_clickable = !busy && kind.is_dir();
 
     // Register click areas for Action and Mode options (centered)
     let options_area = chunks[2];
@@ -208,8 +215,9 @@ pub fn render(
     ];
 
     // Protect: applies to folder conversions only
-    let protect_clickable = state.protect_applicable();
-    let protect_spans = if protect_clickable {
+    let protect_applicable = state.protect_applicable();
+    let protect_clickable = !busy && protect_applicable;
+    let protect_spans = if protect_applicable {
         let (value, value_style) = if state.protect {
             ("On", bold_fg(Color::Green))
         } else {
@@ -256,8 +264,20 @@ pub fn render(
         ),
     ];
 
-    // Row 1: protect notice (if any); row 2: options. The area height stays 2 lines.
-    if let Some((message, danger)) = state.protect_notice() {
+    // Row 1: a running conversion, or the protect notice (if any); row 2: options.
+    // The area height stays 2 lines.
+    let notice = match &state.converting {
+        Some(job) => Some((
+            format!(
+                "◐ Converting {}… {}s",
+                job.name,
+                job.started.elapsed().as_secs()
+            ),
+            false,
+        )),
+        None => state.protect_notice(),
+    };
+    if let Some((message, danger)) = notice {
         let style = if danger {
             bold_fg(Color::Red)
         } else {
