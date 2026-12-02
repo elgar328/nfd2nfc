@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
 use clap::ValueEnum;
@@ -859,6 +859,32 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `path` (absolute) without `.` and `..` components and without a trailing `/`, so
+/// the entry keeps naming the same folder when one it passed through is removed.
+/// `..` is resolved by dropping the component before it, which is what the file
+/// system does unless that is (or lies under) a symlink: then `path` is returned
+/// as it is.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let through_symlink = out.ancestors().any(|prefix| {
+                    fs::symlink_metadata(prefix).is_ok_and(|m| m.file_type().is_symlink())
+                });
+                if through_symlink {
+                    return path.to_path_buf();
+                }
+                // At `/` this does nothing, as `/..` is `/`.
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `config add --action`: what to do with the path (the names used in the config file).
 #[derive(Clone, Copy, ValueEnum)]
 #[value(rename_all = "snake_case")]
@@ -890,8 +916,8 @@ fn cmd_config_add(
         return Err("The path is empty".into());
     }
     // Relative paths are taken from the current directory here; the config keeps
-    // absolute paths only.
-    let expanded = std::path::absolute(expand_tilde(path))?;
+    // absolute paths only, without `.`, `..` or a trailing `/` where it can.
+    let expanded = normalize_lexically(&std::path::absolute(expand_tilde(path))?);
     let raw = expanded.to_string_lossy().to_string();
     if let Some(i) = config.find_path(&raw) {
         return Err(format!(
@@ -1726,6 +1752,33 @@ Update:           up to date
         assert_eq!(summary.paths, [1, 0, 0, 1, 0, 0]);
         assert_eq!(summary.paths_text(), "2 total (1 active, 1 not found)");
         assert_eq!(summary.protect_text(), "2 (1 not found)");
+    }
+
+    #[test]
+    fn paths_are_normalized_lexically() {
+        assert_eq!(
+            normalize_lexically(Path::new("/nonexistent-nfd2nfc/a/b/.././c/")),
+            Path::new("/nonexistent-nfd2nfc/a/c")
+        );
+        assert_eq!(normalize_lexically(Path::new("/..")), Path::new("/"));
+        assert_eq!(
+            normalize_lexically(Path::new("/a/../../b")),
+            Path::new("/b")
+        );
+
+        // `..` after a symlink leads to the parent of the link's target: kept as is.
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("real/inner")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/inner"), root.join("link")).unwrap();
+        let through = root.join("link/../x");
+        assert_eq!(normalize_lexically(&through), through);
+        let below = root.join("link/inner2/..");
+        assert_eq!(normalize_lexically(&below), below);
+        assert_eq!(
+            normalize_lexically(&root.join("real/inner/..")),
+            root.join("real")
+        );
     }
 
     #[test]

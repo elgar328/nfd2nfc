@@ -247,6 +247,46 @@ fn relative_paths_are_stored_absolute() {
     assert!(err.contains("The path is empty"), "{err}");
 }
 
+/// `config add` stores paths without `.`, `..` and a trailing `/`, except where a
+/// `..` follows a symlink (it then leads elsewhere than the text says).
+#[test]
+fn added_paths_are_normalized() {
+    let home = Home::new();
+    fs::create_dir_all(home.join("v/sub")).unwrap();
+    fs::create_dir(home.join("u")).unwrap();
+    fs::create_dir_all(home.join("real/inner")).unwrap();
+    std::os::unix::fs::symlink(home.join("real/inner"), home.join("link")).unwrap();
+
+    let out = home.run_in(&home.join("v/sub"), &["config", "add", "..", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let added: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(added["added"]["path"], "~/v");
+    // Still the same folder once the one it was added from is gone.
+    fs::remove_dir(home.join("v/sub")).unwrap();
+    let list = home.json(&["config", "list", "--json"]);
+    assert_eq!(list[0]["path"], "~/v");
+    assert_eq!(list[0]["status"], "active");
+
+    home.json(&["config", "add", "~/u/", "--json"]);
+    let saved = fs::read_to_string(home.config_file()).unwrap();
+    let u = home.join("u");
+    assert!(
+        saved.contains(&format!("path = \"{}\"\n", u.display())),
+        "{saved}"
+    );
+
+    // `~/link/..` is `~/real`, not `~`: kept as typed.
+    let added = home.json(&["config", "add", "~/link/..", "--json"]);
+    assert_eq!(added["added"]["path"], "~/link/..");
+    assert_eq!(added["added"]["status"], "active");
+    let err = home.fails(&["config", "add", "~/real"]);
+    assert!(err.contains("Path already configured"), "{err}");
+}
+
 #[test]
 fn protect_patterns() {
     let home = Home::new();
