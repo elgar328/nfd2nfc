@@ -473,6 +473,14 @@ fn walk(
             };
 
             let mut path = child;
+            // A mount point's name belongs to the volume mounted there: it is neither
+            // renamed (also not counted in a dry run) nor walked.
+            if c.is_dir
+                && c.new_name.is_some()
+                && fs::symlink_metadata(&path).is_ok_and(|m| m.dev() != state.device)
+            {
+                continue;
+            }
             let kept = c.new_name.is_some() && c.is_dir && contains_entry(&path, &rules.entries);
             if kept && !opts.dry_run {
                 crate::config::note_kept_folder(&path);

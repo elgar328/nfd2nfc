@@ -209,6 +209,12 @@ pub fn stored_path(path: &Path) -> Result<PathBuf, NormalizerError> {
     Ok(crate::utils::prefer_firmlink_path(parent).join(name))
 }
 
+/// Whether `source` (an item in `dir`, not followed) is on another device than the
+/// folder holding it: another volume is mounted there.
+fn is_mount_point(dir: &Path, source: &fs::Metadata) -> bool {
+    fs::metadata(dir).is_ok_and(|d| d.dev() != source.dev())
+}
+
 /// Why a rename was not done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
@@ -223,6 +229,9 @@ pub enum SkipReason {
     /// decomposed on macOS whatever is stored, and other local volumes are found out
     /// when a rename reports success but the old name stays.
     NotKept,
+    /// The item is the folder another volume is mounted on: its name belongs to the
+    /// mount, and the kernel refuses to rename it.
+    MountPoint,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -234,6 +243,9 @@ impl std::fmt::Display for SkipReason {
                 "case-sensitive APFS volumes keep names in the form they were created in"
             }
             SkipReason::NotKept => "the volume does not keep a name changed between NFC and NFD",
+            SkipReason::MountPoint => {
+                "it is a mount point (its name belongs to the volume mounted there)"
+            }
         })
     }
 }
@@ -472,6 +484,9 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
         Err(e) if is_gone(&e) => return RenameOutcome::Gone,
         Err(e) => return RenameOutcome::Failed(e),
     };
+    if is_mount_point(dir, &source) {
+        return RenameOutcome::Skipped(SkipReason::MountPoint);
+    }
     let volume = volume_of(source.dev(), dir);
     if let Some(reason) = volume
         .as_ref()
@@ -518,6 +533,9 @@ fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
         Err(e) if is_gone(&e) => return RenameOutcome::Gone,
         Err(e) => return RenameOutcome::Failed(e),
     };
+    if is_mount_point(dir, &source) {
+        return RenameOutcome::Skipped(SkipReason::MountPoint);
+    }
     if let Some(reason) =
         volume_of(source.dev(), dir).and_then(|v| volume_kind(&v, dir).skip_reason())
     {
@@ -598,8 +616,9 @@ fn rename_no_replace(from: &Path, to: &Path, source: &fs::Metadata) -> Result<()
 
 /// Normalize a single file/folder name to the target normalization form.
 ///
-/// This function uses `get_actual_file_name` to get the real filename from disk,
-/// then renames it if conversion is needed.
+/// The item is found with [`stored_path`] (its folder resolved, its own name as
+/// stored, a symlink at the end not followed), then renamed with [`rename_checked`]
+/// if its name needs conversion.
 pub fn normalize_single_file(
     target_path: &Path,
     target: NormalizationTarget,
@@ -634,7 +653,7 @@ fn single_file(
     } else {
         target_path
     };
-    // A volume's root has no name of its own (getattrlist gives the volume name).
+    // `/` has no name of its own (getattrlist gives the startup volume's name).
     if target_path.parent().is_none() {
         return Ok(None);
     }
@@ -1168,7 +1187,7 @@ mod tests {
         assert!(stored_path(&real.join("missing")).unwrap_err().is_gone());
     }
 
-    /// A volume's root has no name of its own to convert.
+    /// `/` has no name of its own to convert.
     #[test]
     fn name_mode_on_the_root_does_nothing() {
         for p in ["/", "/.."] {
@@ -1184,6 +1203,26 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// A mount point is never renamed (`/dev` is one on macOS), and a dry run says
+    /// so too.
+    #[test]
+    fn mount_points_are_skipped() {
+        assert!(matches!(
+            predict_rename(Path::new("/"), Path::new("/dev"), "dev2"),
+            RenameOutcome::Skipped(SkipReason::MountPoint)
+        ));
+        assert!(matches!(
+            rename_checked(Path::new("/dev"), "dev2"),
+            RenameOutcome::Skipped(SkipReason::MountPoint)
+        ));
+        // An ordinary folder is not one.
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        let sub = dir.join(nfd("폴더"));
+        fs::create_dir(&sub).unwrap();
+        assert!(!is_mount_point(&dir, &fs::symlink_metadata(&sub).unwrap()));
     }
 
     /// A folder on the way that became a file: the item is gone, not an error.
