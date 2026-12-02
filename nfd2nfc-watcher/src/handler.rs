@@ -54,11 +54,12 @@ pub async fn handle_event(path: PathBuf, rules: Arc<RulesCell>) -> Handled {
     }
 
     let nfc_name = target.convert(&actual_name);
+    // The rules are checked on the stored name too: entries are compared byte by
+    // byte, and the event may name the item in another form or letter case.
     let actual_path = path.with_file_name(&actual_name);
-    let event_path = path.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let (_, now) = rules.snapshot();
-        config::should_convert_on_disk(&event_path, now.entries(), now.protect())
+        config::should_convert_on_disk(&actual_path, now.entries(), now.protect())
             .then(|| rename_checked(&actual_path, &nfc_name))
     })
     .await
@@ -82,5 +83,39 @@ pub async fn handle_event(path: PathBuf, rules: Arc<RulesCell>) -> Handled {
             );
             Handled::Unchanged { failed: true }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfd2nfc_core::config::{ActiveEntry, PathAction};
+    use nfd2nfc_core::protect::ProtectRules;
+    use nfd2nfc_core::scan::ScanRules;
+    use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn a_nested_entry_folder_is_kept_whatever_form_the_event_uses() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        // NFD: e + dot below + circumflex.
+        let nested = dir.join("e\u{323}\u{302}");
+        std::fs::create_dir(&nested).unwrap();
+        let dev = std::fs::metadata(&dir).unwrap().dev();
+        let entry = |p: &Path| ActiveEntry {
+            canonical: p.to_path_buf(),
+            action: PathAction::Watch,
+            dev,
+        };
+        let rules = ScanRules::from_parts(vec![entry(&dir), entry(&nested)], ProtectRules::empty());
+        // The same name in a mixed form (neither NFC nor NFD), which APFS resolves.
+        let event = dir.join("\u{1EB9}\u{302}");
+        let handled = handle_event(event, Arc::new(RulesCell::new(rules))).await;
+        assert_eq!(handled, Handled::Unchanged { failed: false });
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![nested.file_name().unwrap().to_os_string()]);
     }
 }
