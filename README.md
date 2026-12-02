@@ -62,6 +62,8 @@ The Config tab has two views: **Watch paths** and **Protect patterns**. Press `w
 
 When entries overlap, the more specific (deeper) one wins. A configured directory's own name, and the names of the folders that contain it, are never changed, so the configured paths keep matching.
 
+A watched directory does not extend into another volume mounted inside it, such as a disk image or a network share mounted there. To convert names on that volume, add its folder as its own entry.
+
 **Protect patterns** are items that are never renamed, by the watcher or by manual conversion while Protect is on. A pattern is either:
 
 - a **name** such as `*.app` or `.*` (`*` and `?` are wildcards), matched against every file and folder name, or
@@ -128,7 +130,7 @@ nfd2nfc log show [--last 30m] [--json]
 nfd2nfc log stream [--json]
 ```
 
-Commands exit with status 1 on an error, including a conversion that leaves some items unconverted (the report, or JSON, is still printed).
+Commands exit with status 1 on an error, including a conversion that leaves some items unconverted (the report, or JSON, is still printed). Invalid arguments or option values exit with status 2.
 
 Example:
 
@@ -167,7 +169,7 @@ Then run it:
 nfd2nfc
 ```
 
-On first launch, the watcher service is automatically registered as a LaunchAgent. After that, you can start and stop it from the TUI or CLI.
+On first launch, the watcher service is automatically registered as a LaunchAgent. After that, you can start and stop it from the TUI or CLI. If the watcher fails, it is started again; after three failures within ten minutes it stays stopped until you start it.
 
 ### Permissions
 
@@ -205,7 +207,7 @@ When you upgrade from 3.0 or later, a running watcher restarts itself on the new
 
 If you have granted Full Disk Access, you must reconfigure it after upgrading. Then run `nfd2nfc watcher restart`, so that the startup scan covers the folders it could not read before.
 
-**Upgrading from 2.x:** a running 2.x watcher stops and unregisters itself during the upgrade. Run `nfd2nfc` (or `nfd2nfc watcher start`) once afterwards to register and start the new one. Version 3.0 also changes the config format. The first time you run `nfd2nfc` after upgrading, your config is converted automatically (`ignore` → `exclude`, `children` → `watch_top_level`) and the default protect patterns are added. The previous file is kept as `~/.config/nfd2nfc/config.toml.v2.bak`. The first time the watcher starts after upgrading, it also converts NFD names that already exist in your watched directories. If you grant Full Disk Access after that, restart the watcher so that this scan runs again.
+**Upgrading from 2.x:** a running 2.x watcher stops and unregisters itself during the upgrade. Run `nfd2nfc` (or `nfd2nfc watcher start`) once afterwards to register and start the new one. Version 3.0 also changes the config format. The first time you run `nfd2nfc` after upgrading, your config is converted automatically (`ignore` → `exclude`, `children` → `watch_top_level`; an `ignore` entry with `children` mode now excludes everything below it) and the default protect patterns are added. The previous file is kept as `~/.config/nfd2nfc/config.toml.v2.bak`. The first time the watcher starts after upgrading, it also converts NFD names that already exist in your watched directories. If you grant Full Disk Access after that, restart the watcher so that this scan runs again.
 
 ## Uninstallation
 
