@@ -18,7 +18,7 @@ use crate::tui::styles::{
     active_value_style, bold_fg, dimmed_style, inactive_italic_style, inactive_style, key_style,
     label_style, reverse_value_style,
 };
-use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState};
+use crate::tui::tabs::browser::state::{BrowserAction, BrowserState};
 use nfd2nfc_core::utils::abbreviate_home_path;
 
 pub fn render(
@@ -158,27 +158,28 @@ pub fn render(
     let active_text = active_value_style();
     let reverse_text = reverse_value_style();
 
-    let (action_key_style, action_label_style, action_text, action_text_style) = match kind {
-        // Inactive N/A
-        _ if kind.is_inactive() => (gray, gray, "N/A", gray_italic),
-        // File: auto-determined (gray)
-        SelectionKind::FileNFD => (gray, gray, "Convert (NFD→NFC)", gray_italic),
-        SelectionKind::FileNFC => (gray, gray, "Reverse (NFC→NFD)", gray_italic),
-        // DirUnicode + NameOnly: auto-determined by dir name (gray)
-        SelectionKind::DirUnicode if state.mode == BrowserMode::NameOnly => match selected_form {
-            Some(UnicodeForm::NFD) => (gray, gray, "Convert (NFD→NFC)", gray_italic),
-            _ => (gray, gray, "Reverse (NFC→NFD)", gray_italic),
-        },
-        // Directory (Recursive/TopLevel): user-selectable (active)
-        _ => match state.action {
-            BrowserAction::Convert => (active_key, active_label, "Convert (NFD→NFC)", active_text),
-            BrowserAction::Reverse => (active_key, active_label, "Reverse (NFC→NFD)", reverse_text),
-        },
+    let current = state.current_action();
+    let name_label = |action| match (action, selected_form) {
+        (BrowserAction::Convert, Some(UnicodeForm::Mixed)) => "Convert (Mixed→NFC)",
+        (BrowserAction::Convert, _) => "Convert (NFD→NFC)",
+        (BrowserAction::Reverse, _) => "Reverse (NFC→NFD)",
+    };
+    let (action_key_style, action_label_style, action_text, action_text_style) = match current {
+        None => (gray, gray, "N/A", gray_italic),
+        // Follows the name (gray)
+        Some((action, false)) => (gray, gray, name_label(action), gray_italic),
+        // A folder conversion: chosen with `t` (active)
+        Some((BrowserAction::Convert, true)) => {
+            (active_key, active_label, "Convert (NFD→NFC)", active_text)
+        }
+        Some((BrowserAction::Reverse, true)) => {
+            (active_key, active_label, "Reverse (NFC→NFD)", reverse_text)
+        }
     };
 
     let (mode_key_style, mode_label_style, mode_text, mode_text_style) = match kind {
         _ if kind.is_inactive() => (gray, gray, "N/A", gray_italic),
-        SelectionKind::FileNFD | SelectionKind::FileNFC => (gray, gray, "Name only", gray_italic),
+        SelectionKind::FileUnicode => (gray, gray, "Name only", gray_italic),
         _ => (
             active_key,
             active_label,
@@ -187,11 +188,9 @@ pub fn render(
         ),
     };
 
-    // Click areas, none while a conversion runs: Action for folders except a
-    // Unicode-named one in Name only mode; Mode for folders; Protect where it applies.
-    let action_clickable = !busy
-        && kind.is_dir()
-        && !(kind == SelectionKind::DirUnicode && state.mode == BrowserMode::NameOnly);
+    // Click areas, none while a conversion runs: Action where `t` changes it (a
+    // folder conversion); Mode for folders; Protect where it applies.
+    let action_clickable = !busy && matches!(current, Some((_, true)));
     let mode_clickable = !busy && kind.is_dir();
 
     // Register click areas for Action and Mode options (centered)

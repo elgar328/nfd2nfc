@@ -64,15 +64,13 @@ impl UnicodeForm {
 pub enum SelectionKind {
     /// ../
     Parent,
-    /// Directory with NFD/NFC name
+    /// Folder whose name changes in NFC or NFD (an NFD, NFC or mixed name)
     DirUnicode,
-    /// Directory with ASCII/Mixed name
+    /// Folder whose name is the same in NFC and NFD (ASCII, also CJK or emoji)
     DirAscii,
-    /// File with NFD name
-    FileNFD,
-    /// File with NFC name
-    FileNFC,
-    /// File with ASCII/Mixed name — no conversion possible
+    /// File whose name changes in NFC or NFD: the action follows the name
+    FileUnicode,
+    /// File whose name is the same in NFC and NFD: nothing to convert
     FileAscii,
     /// No selection
     None,
@@ -285,13 +283,12 @@ impl DirBrowser {
             None => SelectionKind::None,
             Some(e) if e.is_parent => SelectionKind::Parent,
             Some(e) if e.is_dir => match e.form {
-                UnicodeForm::NFD | UnicodeForm::NFC => SelectionKind::DirUnicode,
-                _ => SelectionKind::DirAscii,
+                UnicodeForm::ASCII => SelectionKind::DirAscii,
+                _ => SelectionKind::DirUnicode,
             },
             Some(e) => match e.form {
-                UnicodeForm::NFD => SelectionKind::FileNFD,
-                UnicodeForm::NFC => SelectionKind::FileNFC,
-                _ => SelectionKind::FileAscii,
+                UnicodeForm::ASCII => SelectionKind::FileAscii,
+                _ => SelectionKind::FileUnicode,
             },
         }
     }
@@ -374,7 +371,8 @@ pub fn detect_unicode_form(name: &str) -> UnicodeForm {
     match (nfc, nfd) {
         (true, false) => UnicodeForm::NFC,
         (false, true) => UnicodeForm::NFD,
-        (true, true) => UnicodeForm::ASCII, // Both true means it's ASCII-compatible
+        // The same in both forms (CJK ideographs, emoji, …): nothing to convert.
+        (true, true) => UnicodeForm::ASCII,
         (false, false) => UnicodeForm::Mixed,
     }
 }

@@ -2,8 +2,8 @@ use crossterm::event::KeyCode;
 use ratatui::layout::Position;
 
 use crate::tui::component::{Action, ScrollDirection, SharedState};
-use crate::tui::dir_browser::{SelectionKind, UnicodeForm};
-use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode, BrowserState};
+use crate::tui::dir_browser::SelectionKind;
+use crate::tui::tabs::browser::state::BrowserState;
 
 pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState) -> Option<Action> {
     // While a conversion runs, no second one starts and the settings are not
@@ -38,39 +38,20 @@ pub fn handle_key(state: &mut BrowserState, key: KeyCode, _shared: &SharedState)
             None
         }
         KeyCode::Enter => {
-            let kind = state.dir_browser.selection_kind();
-            if kind.is_inactive() {
-                return None;
-            }
-
-            // Files, and folders in NameOnly mode, take the action from their name's
+            // Files, and folders in Name only mode, take the action from their name's
             // form (as shown); the folder action setting is left as it is.
-            let mut action = state.action;
-            if let Some(entry) = state.dir_browser.selected_entry()
-                && (!entry.is_dir || state.mode == BrowserMode::NameOnly)
-            {
-                action = match entry.form {
-                    UnicodeForm::NFD => BrowserAction::Convert,
-                    UnicodeForm::NFC => BrowserAction::Reverse,
-                    UnicodeForm::ASCII | UnicodeForm::Mixed => return None,
-                };
-            }
+            let (action, _) = state.current_action()?;
             match state.start_conversion(action) {
                 Ok(()) => None,
-                Err(e) => Some(Action::ShowToast {
-                    message: format!("Conversion failed: {}", e),
+                Err(message) => Some(Action::ShowToast {
+                    message,
                     is_error: true,
                 }),
             }
         }
         KeyCode::Char('t') => {
-            let kind = state.dir_browser.selection_kind();
-            if kind.is_dir() {
-                let is_name_only_with_unicode_name =
-                    kind == SelectionKind::DirUnicode && state.mode == BrowserMode::NameOnly;
-                if !is_name_only_with_unicode_name {
-                    state.toggle_action();
-                }
+            if let Some((_, true)) = state.current_action() {
+                state.toggle_action();
             }
             None
         }
@@ -137,6 +118,7 @@ mod tests {
     use crate::tui::app::events::MouseState;
     use crate::tui::component::TabComponent;
     use crate::tui::tabs::Tab;
+    use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode};
     use ratatui::{Terminal, backend::TestBackend};
 
     pub(crate) fn shared() -> SharedState {
@@ -210,6 +192,74 @@ mod tests {
         );
         handle_double_click(&mut state, x, y);
         assert_eq!(state.dir_browser.current_dir, child.canonicalize().unwrap());
+    }
+
+    /// Wait for the running conversion's result.
+    fn finish(state: &mut BrowserState) -> (String, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(Action::ConversionFinished { message, is_error }) = state.tick(&shared()) {
+                return (message, is_error);
+            }
+            assert!(std::time::Instant::now() < deadline, "no result");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn select(state: &mut BrowserState, name: &str) {
+        let idx = state
+            .dir_browser
+            .entries
+            .iter()
+            .position(|e| e.name == name);
+        assert!(idx.is_some(), "{name} not listed");
+        state.dir_browser.list_state.select(idx);
+        state.auto_adjust_mode();
+    }
+
+    #[test]
+    fn mixed_names_convert_to_nfc() {
+        let _lock = crate::tui::terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // "가" composed, then "가" decomposed: neither NFC nor NFD.
+        let mixed = "\u{AC00}\u{1100}\u{1161}";
+        std::fs::create_dir(dir.path().join(mixed)).unwrap();
+        std::fs::write(dir.path().join(format!("{mixed}.txt")), "").unwrap();
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(dir.path());
+
+        // A folder: its own name can be converted, so Name only stays.
+        select(&mut state, mixed);
+        assert_eq!(
+            state.dir_browser.selection_kind(),
+            SelectionKind::DirUnicode
+        );
+        assert_eq!(state.mode, BrowserMode::NameOnly);
+        assert_eq!(
+            state.current_action(),
+            Some((BrowserAction::Convert, false))
+        );
+        let out = draw(&mut state, 80, 24);
+        assert!(out.contains("Convert (Mixed→NFC)"), "{out}");
+
+        // A file: converted to NFC.
+        select(&mut state, &format!("{mixed}.txt"));
+        assert_eq!(
+            state.dir_browser.selection_kind(),
+            SelectionKind::FileUnicode
+        );
+        assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
+        assert_eq!(finish(&mut state), ("Converted 1".to_string(), false));
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.contains(&"\u{AC00}\u{AC00}.txt".to_string()),
+            "{names:?}"
+        );
     }
 
     #[test]

@@ -187,6 +187,18 @@ impl BrowserState {
         ))
     }
 
+    /// The action Enter takes on the selection, and whether `t` may change it: a
+    /// folder conversion uses the Action setting; a file, or a folder in Name only
+    /// mode, follows its name's form (see [`name_action`]). None when nothing can
+    /// be converted.
+    pub fn current_action(&self) -> Option<(BrowserAction, bool)> {
+        let entry = self.dir_browser.selected_entry().filter(|e| !e.is_parent)?;
+        if entry.is_dir && self.mode != BrowserMode::NameOnly {
+            return Some((self.action, true));
+        }
+        name_action(entry.form).map(|a| (a, false))
+    }
+
     pub fn toggle_action(&mut self) {
         self.action = self.action.toggle();
     }
@@ -195,12 +207,13 @@ impl BrowserState {
         self.mode = self.mode.cycle();
     }
 
-    /// Auto-switch from NameOnly to TopLevel when an ASCII/Mixed folder is selected.
+    /// Auto-switch from NameOnly to TopLevel when a folder whose name is the same in
+    /// NFC and NFD is selected (its name cannot be converted).
     pub fn auto_adjust_mode(&mut self) {
         if let Some(entry) = self.dir_browser.selected_entry()
             && entry.is_dir
             && self.mode == BrowserMode::NameOnly
-            && matches!(entry.form, UnicodeForm::ASCII | UnicodeForm::Mixed)
+            && entry.form == UnicodeForm::ASCII
         {
             self.mode = BrowserMode::TopLevel;
         }
@@ -215,7 +228,7 @@ impl BrowserState {
         let entry = self
             .dir_browser
             .selected_entry()
-            .ok_or_else(|| "No item selected".to_string())?;
+            .ok_or_else(|| "Conversion failed: no item selected".to_string())?;
         let request = ConversionRequest {
             path: entry.path.clone(),
             mode: self.mode,
@@ -259,6 +272,17 @@ impl BrowserState {
             Ok(summary) => summary_message(&summary, &job.base),
             Err(e) => (format!("Conversion failed: {e}"), true),
         })
+    }
+}
+
+/// The action for converting an item's own name, from its form: an NFD or mixed
+/// name becomes NFC (as the watcher and `nfd2nfc convert` do), an NFC name NFD.
+/// None for a name that is the same in both forms.
+pub fn name_action(form: UnicodeForm) -> Option<BrowserAction> {
+    match form {
+        UnicodeForm::NFD | UnicodeForm::Mixed => Some(BrowserAction::Convert),
+        UnicodeForm::NFC => Some(BrowserAction::Reverse),
+        UnicodeForm::ASCII => None,
     }
 }
 
