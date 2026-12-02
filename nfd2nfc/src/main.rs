@@ -6,6 +6,8 @@ mod version;
 
 use clap::{Parser, Subcommand};
 
+use cli::{ActionArg, ConvertMode, TargetArg};
+
 #[derive(Parser)]
 #[command(
     version,
@@ -38,12 +40,12 @@ enum Command {
     Convert {
         /// Target file or directory path
         path: String,
-        /// Conversion scope: name, top_level, recursive
-        #[arg(long, default_value = "name")]
-        mode: String,
-        /// Target form: nfc or nfd
-        #[arg(long, default_value = "nfc")]
-        target: String,
+        /// Conversion scope
+        #[arg(long, value_enum, default_value_t = ConvertMode::Name, ignore_case = true)]
+        mode: ConvertMode,
+        /// Target form
+        #[arg(long, value_enum, default_value_t = TargetArg::Nfc, ignore_case = true)]
+        target: TargetArg,
         /// Also convert items matching protect patterns (same as Protect: Off in the TUI)
         #[arg(long)]
         no_protect: bool,
@@ -102,9 +104,9 @@ enum ConfigAction {
     Add {
         /// Target directory path
         path: String,
-        /// watch, watch_top_level, or exclude
-        #[arg(long, default_value = "watch")]
-        action: String,
+        /// What to do with the path
+        #[arg(long, value_enum, default_value_t = ActionArg::Watch)]
+        action: ActionArg,
         /// Preview the effect without saving
         #[arg(long)]
         dry_run: bool,
@@ -213,5 +215,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_consistent() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
     }
 }

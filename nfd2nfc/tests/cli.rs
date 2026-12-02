@@ -104,6 +104,13 @@ impl Home {
         assert_eq!(out.status.code(), Some(1), "{args:?} should fail");
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
+
+    /// Run a command that clap must reject (exit status 2); returns its error output.
+    fn usage_error(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} should be rejected");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
 }
 
 fn nfd(s: &str) -> String {
@@ -684,6 +691,33 @@ fn refuses_to_change_a_broken_config() {
         "garbage = ["
     );
 
-    let err = home.fails(&["config", "add", "~/a", "--action", "bogus"]);
-    assert!(err.contains("Invalid action 'bogus'"), "{err}");
+    let err = home.usage_error(&["config", "add", "~/a", "--action", "bogus"]);
+    assert!(err.contains("invalid value 'bogus'"), "{err}");
+}
+
+/// Option values are checked by clap: exit status 2 and the possible values; mode
+/// and target names are taken in any case.
+#[test]
+fn invalid_option_values() {
+    let home = Home::new();
+    fs::create_dir(home.join("w")).unwrap();
+    for (option, value) in [("--mode", "bogus"), ("--target", "nfkc")] {
+        let err = home.usage_error(&["convert", "~/w", option, value]);
+        assert!(err.contains(&format!("invalid value '{value}'")), "{err}");
+        assert!(err.contains("possible values"), "{err}");
+    }
+    let err = home.usage_error(&["config", "add", "~/w", "--action", "Watch"]);
+    assert!(err.contains("invalid value 'Watch'"), "{err}");
+    let out = home.json(&[
+        "convert",
+        "~/w",
+        "--mode",
+        "Top_Level",
+        "--target",
+        "NFD",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(out["target"], "nfd");
+    assert!(!home.config_file().exists());
 }

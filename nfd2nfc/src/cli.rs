@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
+use clap::ValueEnum;
 use serde_json::json;
 
 use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
@@ -30,7 +31,7 @@ pub fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             no_protect,
             dry_run,
             json,
-        } => cmd_convert(&path, &mode, &target, no_protect, dry_run, json),
+        } => cmd_convert(&path, mode, target.into(), no_protect, dry_run, json),
         Command::Log { action } => cmd_log(action),
     }
 }
@@ -548,7 +549,7 @@ fn cmd_config(action: ConfigAction) -> Result<(), Box<dyn std::error::Error>> {
             action,
             dry_run,
             json,
-        } => cmd_config_add(&path, &action, dry_run, json),
+        } => cmd_config_add(&path, action.into(), dry_run, json),
         ConfigAction::Remove {
             index,
             dry_run,
@@ -858,22 +859,31 @@ fn cmd_config_list(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn parse_action(s: &str) -> Result<PathAction, String> {
-    PathAction::from_config_str(s).ok_or_else(|| {
-        format!(
-            "Invalid action '{}'. Use 'watch', 'watch_top_level', or 'exclude'.",
-            s
-        )
-    })
+/// `config add --action`: what to do with the path (the names used in the config file).
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum ActionArg {
+    Watch,
+    WatchTopLevel,
+    Exclude,
+}
+
+impl From<ActionArg> for PathAction {
+    fn from(a: ActionArg) -> PathAction {
+        match a {
+            ActionArg::Watch => PathAction::Watch,
+            ActionArg::WatchTopLevel => PathAction::WatchTopLevel,
+            ActionArg::Exclude => PathAction::Exclude,
+        }
+    }
 }
 
 fn cmd_config_add(
     path: &str,
-    action: &str,
+    action_val: PathAction,
     dry_run: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let action_val = parse_action(action)?;
     let mut config = load_config_for_edit()?;
 
     if path.is_empty() {
@@ -1214,42 +1224,42 @@ fn cmd_protect_reset(dry_run: bool, json: bool) -> Result<(), Box<dyn std::error
 
 // === Convert ===
 
-enum ConvertMode {
+/// `convert --mode`: what to convert.
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum ConvertMode {
+    /// The item's own name
     Name,
+    /// The names directly inside the folder
     TopLevel,
+    /// All names below the folder
     Recursive,
 }
 
-fn parse_convert_mode(s: &str) -> Result<ConvertMode, String> {
-    match s.to_lowercase().as_str() {
-        "name" => Ok(ConvertMode::Name),
-        "top_level" => Ok(ConvertMode::TopLevel),
-        "recursive" => Ok(ConvertMode::Recursive),
-        _ => Err(format!(
-            "Invalid mode '{}'. Use 'name', 'top_level', or 'recursive'.",
-            s
-        )),
-    }
+/// `convert --target`: the normalization form names are converted to.
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum TargetArg {
+    Nfc,
+    Nfd,
 }
 
-fn parse_target(s: &str) -> Result<NormalizationTarget, String> {
-    match s.to_lowercase().as_str() {
-        "nfc" => Ok(NormalizationTarget::NFC),
-        "nfd" => Ok(NormalizationTarget::NFD),
-        _ => Err(format!("Invalid target '{}'. Use 'nfc' or 'nfd'.", s)),
+impl From<TargetArg> for NormalizationTarget {
+    fn from(t: TargetArg) -> NormalizationTarget {
+        match t {
+            TargetArg::Nfc => NormalizationTarget::NFC,
+            TargetArg::Nfd => NormalizationTarget::NFD,
+        }
     }
 }
 
 fn cmd_convert(
     path: &str,
-    mode: &str,
-    target: &str,
+    mode_val: ConvertMode,
+    target_val: NormalizationTarget,
     no_protect: bool,
     dry_run: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mode_val = parse_convert_mode(mode)?;
-    let target_val = parse_target(target)?;
     let expanded = expand_tilde(path);
 
     // Name mode renames a symlink itself, so a link to a missing item counts too;
