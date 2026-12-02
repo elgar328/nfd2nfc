@@ -9,6 +9,7 @@ use nfd2nfc_core::config;
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR};
 use nfd2nfc_core::logger::init_logger;
 use std::any::Any;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 /// Exit codes of the watcher service. The launchd plist restarts it after a nonzero
@@ -202,8 +203,6 @@ fn check_fda() -> i32 {
     };
 
     // FDA-protected paths to try in order.
-    // If any is accessible → granted. If any exists but denied → not granted.
-    // If none exist → unknown.
     let dir_paths = [
         home.join("Library/Containers/com.apple.stocks"), // macOS 12+
     ];
@@ -212,44 +211,53 @@ fn check_fda() -> i32 {
         home.join("Library/Messages/chat.db"),
         home.join("Library/Suggestions/snippets.db"),
     ];
+    let (verdict, code) = fda_verdict(&dir_paths, &file_paths);
+    println!("{}", verdict);
+    code
+}
 
-    for path in &dir_paths {
-        if path.exists() {
-            match std::fs::read_dir(path) {
-                Ok(_) => {
-                    println!("granted");
-                    return 0;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    println!("not_granted");
-                    return 1;
-                }
-                Err(_) => continue,
-            }
-        }
-    }
-
-    for path in &file_paths {
-        match std::fs::File::open(path) {
-            Ok(_) => {
-                println!("granted");
-                return 0;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                println!("not_granted");
-                return 1;
-            }
-            Err(_) => continue,
-        }
-    }
-
-    println!("unknown");
-    2
+/// The verdict for these probe paths, with its exit code. If any is accessible →
+/// granted. If any is denied → not granted. If none can be told (missing, or another
+/// error) → unknown.
+fn fda_verdict(dir_paths: &[PathBuf], file_paths: &[PathBuf]) -> (&'static str, i32) {
+    let judge = |result: std::io::Result<()>| match result {
+        Ok(()) => Some(("granted", 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(("not_granted", 1)),
+        Err(_) => None,
+    };
+    // Read directly: checking first whether the folder exists would take a denied
+    // folder for a missing one.
+    let dirs = dir_paths.iter().map(|p| std::fs::read_dir(p).map(|_| ()));
+    let files = file_paths
+        .iter()
+        .map(|p| std::fs::File::open(p).map(|_| ()));
+    dirs.chain(files).find_map(judge).unwrap_or(("unknown", 2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fda_probe_reports_a_denied_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let containers = temp.path().join("Containers");
+        let stocks = containers.join("stocks");
+        std::fs::create_dir_all(&stocks).unwrap();
+        let missing = vec![temp.path().join("missing")];
+        assert_eq!(fda_verdict(&missing, &missing), ("unknown", 2));
+        assert_eq!(
+            fda_verdict(std::slice::from_ref(&stocks), &missing),
+            ("granted", 0)
+        );
+        // Its folder cannot be searched: a look at whether it exists says no.
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&containers, mode(0o000)).unwrap();
+        let verdict = fda_verdict(&[stocks], &missing);
+        std::fs::set_permissions(&containers, mode(0o755)).unwrap();
+        assert_eq!(verdict, ("not_granted", 1));
+    }
 
     #[test]
     fn panic_messages_are_text() {
