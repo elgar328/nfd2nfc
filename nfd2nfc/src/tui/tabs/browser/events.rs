@@ -140,21 +140,27 @@ pub fn handle_scroll(state: &mut BrowserState, direction: ScrollDirection) -> Op
 }
 
 pub fn handle_mouse_click(state: &mut BrowserState, x: u16, y: u16) -> Option<Action> {
+    state.clicked = None;
     if let Some(idx) = state.dir_browser.clicked_index(Position { x, y }) {
         state.dir_browser.list_state.select(Some(idx));
+        state.clicked = state.dir_browser.entries.get(idx).map(|e| e.path.clone());
     }
     None
 }
 
-pub fn handle_double_click(state: &mut BrowserState, x: u16, y: u16) -> Option<Action> {
-    if let Some(idx) = state.dir_browser.clicked_index(Position { x, y }) {
-        let entry = &state.dir_browser.entries[idx];
-        if entry.is_parent {
-            state.dir_browser.go_parent();
-        } else if entry.is_dir {
-            let path = entry.path.clone();
-            state.dir_browser.enter_directory(&path);
-        }
+/// Open the entry the first click selected (a double-click is two clicks at the
+/// same place, so the first one was a single click).
+pub fn handle_double_click(state: &mut BrowserState, _x: u16, _y: u16) -> Option<Action> {
+    let clicked = state.clicked.take()?;
+    let entry = state
+        .dir_browser
+        .selected_entry()
+        .filter(|e| e.path == clicked)?;
+    if entry.is_parent {
+        state.dir_browser.go_parent();
+    } else if entry.is_dir {
+        let path = entry.path.clone();
+        state.dir_browser.enter_directory(&path);
     }
     None
 }
@@ -213,5 +219,31 @@ mod tests {
         handle_mouse_click(&mut state, rows.x + 2, rows.y + 1);
         let name = state.dir_browser.selected_entry().map(|e| e.name.clone());
         assert_eq!(name.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn double_click_opens_the_entry_the_first_click_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("p");
+        let child = parent.join("x".repeat(20));
+        std::fs::create_dir_all(&child).unwrap();
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(&parent);
+        // Just wide enough for the folder's path on one line (box borders and the
+        // tab's border take 4 columns); the child's path then needs two.
+        let len = state.dir_browser.current_dir.display().to_string().len() as u16;
+        let width = len + 6;
+        draw(&mut state, width, 24);
+        let rows = state.dir_browser.list_rows;
+        let (x, y) = (rows.x + 2, rows.y + 1);
+
+        handle_mouse_click(&mut state, x, y);
+        draw(&mut state, width, 24);
+        assert!(
+            state.dir_browser.list_rows.y > rows.y,
+            "the list moved down"
+        );
+        handle_double_click(&mut state, x, y);
+        assert_eq!(state.dir_browser.current_dir, child.canonicalize().unwrap());
     }
 }

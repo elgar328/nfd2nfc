@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nfd2nfc_core::config::load_config;
 use nfd2nfc_core::normalizer::{
@@ -73,6 +73,10 @@ pub struct BrowserState {
     pub rules: ProtectRules,
     /// Whether the Browser tab was active on the previous tick.
     pub was_active: bool,
+    /// The entry the last single click selected. A double-click opens this one: the
+    /// list may have moved under the pointer since (the path box grows with a long
+    /// path).
+    pub clicked: Option<PathBuf>,
 }
 
 /// Maximum characters of a pattern shown in a notice line.
@@ -107,6 +111,7 @@ impl BrowserState {
             protect: true,
             rules: load_config().0.protect_rules(),
             was_active: false,
+            clicked: None,
         }
     }
 
