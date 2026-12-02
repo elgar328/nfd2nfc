@@ -69,6 +69,8 @@ async fn main() {
     {
         warn!("Failed to create heartbeat directory: {}", e);
     }
+    // Stops here after repeated failures (see `restarts`).
+    watcher::restarts::check_at_start();
     if let Err(e) = watcher::write_heartbeat(&watcher::heartbeat_text(&loaded.hash)) {
         warn!("Failed to write initial heartbeat file: {}", e);
     }

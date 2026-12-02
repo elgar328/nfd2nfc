@@ -3,6 +3,7 @@
 
 use super::events::{Handling, Seen, mark_dirty, merge_batch, process_path, spawn_arrival_checks};
 use super::heartbeat::stop_heartbeat;
+use super::restarts;
 use super::state::{Active, end_startup_scan};
 use crate::fsevents::{Batch, Sink};
 use crate::resume::{self, ResumeState};
@@ -58,7 +59,7 @@ fn resume_state(
 
 /// Stop cleanly (on SIGTERM or before restarting on a new binary): stop the
 /// heartbeat, save the resume point if everything was handled, and reset the
-/// startup scan's crash guard.
+/// startup scan's crash guard and the restart budget's running marker.
 pub(super) async fn shut_down(
     heartbeat: &Mutex<String>,
     active: &Active,
@@ -70,6 +71,7 @@ pub(super) async fn shut_down(
     stop_heartbeat(heartbeat);
     save_on_stop(active, h, rx, pending, sink).await;
     end_startup_scan();
+    restarts::clean_stop();
 }
 
 /// Stopping: finish pending work for a moment and save the resume point if

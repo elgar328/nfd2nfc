@@ -8,6 +8,7 @@ mod access;
 mod binary;
 mod events;
 mod heartbeat;
+pub(crate) mod restarts;
 mod state;
 mod stop;
 
@@ -73,6 +74,7 @@ async fn or_stop<T>(
             _ = sig.recv() => {
                 info!("Stopping.");
                 stop_heartbeat(heartbeat);
+                restarts::clean_stop();
                 std::process::exit(crate::exit_code::STOP);
             }
         },
@@ -129,6 +131,10 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     ));
     let binary_replaced = Arc::new(Notify::new());
     let mut watchdog_task = spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
+    tokio::spawn(async {
+        tokio::time::sleep(restarts::STABLE_AFTER).await;
+        restarts::stable();
+    });
 
     // Before the resume state is taken: a stop while waiting leaves it for the next
     // start. Folder inodes are looked up after the wait.
@@ -197,11 +203,13 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 e
             );
             stop_heartbeat(&heartbeat);
+            restarts::clean_stop();
             std::process::exit(crate::exit_code::STOP);
         }
         None => {
             error!("Starting the file system event stream failed unexpectedly. Exiting.");
             stop_heartbeat(&heartbeat);
+            restarts::clean_stop();
             std::process::exit(crate::exit_code::STOP);
         }
     };

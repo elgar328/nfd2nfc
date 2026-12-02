@@ -1,5 +1,6 @@
 use nfd2nfc_core::constants::{
     HEARTBEAT_MAX_AGE, HEARTBEAT_PATH, LEGACY_PLIST_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH,
+    UNCLEAN_EXITS_PATH,
 };
 use nfd2nfc_core::utils::{
     AccessWait, HeartbeatInfo, abbreviate_home_path, plist_program_path, xml_escape,
@@ -104,10 +105,12 @@ fn set_service_enabled(enabled: bool) {
 
 /// Clean stale registration, enable, and bootstrap the service. The old watcher is
 /// gone after the bootout; its heartbeat file is removed so that only the new
-/// watcher's heartbeat confirms the start.
+/// watcher's heartbeat confirms the start. A start on purpose also clears the record
+/// of failed runs, so a watcher that stopped after repeated failures starts again.
 fn load_service(action_desc: &str) -> Result<(), String> {
     bootout_service(NFD2NFC_SERVICE_LABEL)?;
     let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
+    let _ = std::fs::remove_file(&*UNCLEAN_EXITS_PATH);
     set_service_enabled(true);
     bootstrap_service(action_desc)
 }

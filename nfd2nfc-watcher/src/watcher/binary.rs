@@ -8,6 +8,7 @@
 //! installing), so an upgrade shows as a replacement, not a removal.
 
 use super::heartbeat::stop_heartbeat;
+use super::restarts;
 use super::state::end_startup_scan;
 use crate::exe::{self, ExeStamp};
 use crate::exit_code;
@@ -168,6 +169,7 @@ fn removed(path: &Path) -> ! {
         let _ = std::fs::remove_file(&*PLIST_PATH);
     }
     end_startup_scan();
+    restarts::clean_stop();
     std::process::exit(exit_code::STOP);
 }
 
@@ -211,6 +213,8 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
         removed(path);
     }
     error!("Could not restart on the new binary. Exiting to be started again.");
+    // Stopping cleared the marker; this end counts towards the restart budget.
+    restarts::mark_running();
     std::process::exit(exit_code::RETRY_LATER);
 }
 

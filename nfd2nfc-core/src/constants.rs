@@ -26,6 +26,17 @@ pub static HEARTBEAT_PATH: Lazy<PathBuf> = Lazy::new(|| {
         .join("heartbeat")
 });
 
+/// Present while a watcher runs; one left behind at start means the last run ended
+/// without a clean stop.
+pub static RUNNING_MARKER_PATH: Lazy<PathBuf> =
+    Lazy::new(|| HEARTBEAT_PATH.with_file_name("running"));
+
+/// Times (unix seconds) of recent runs that ended without a clean stop. The watcher
+/// stops being started again after a few in a short time; starting it on purpose
+/// clears the list.
+pub static UNCLEAN_EXITS_PATH: Lazy<PathBuf> =
+    Lazy::new(|| HEARTBEAT_PATH.with_file_name("unclean-exits"));
+
 pub static HOME_DIR: Lazy<PathBuf> = Lazy::new(|| match dirs::home_dir() {
     Some(path) => path,
     None => {
