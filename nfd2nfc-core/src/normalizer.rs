@@ -231,7 +231,8 @@ fn is_mount_point(dir: &Path, source: &fs::Metadata) -> bool {
 /// Why a rename was not done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
-    /// A different item already has the converted name (normalization-sensitive volume).
+    /// A different item, or another hard link of the same file, already has the
+    /// converted name (normalization-sensitive volume).
     TargetExists,
     /// HFS+ always stores names decomposed, so the rename would change nothing.
     Hfs,
@@ -532,7 +533,7 @@ pub fn rename_checked(path: &Path, new_name: &str) -> RenameOutcome {
         return RenameOutcome::Skipped(SkipReason::NotKept);
     }
     let verified = seen == Some(true);
-    match rename_no_replace(path, &new_path, &source) {
+    match rename_no_replace(path, &new_path, &source, apfs) {
         Ok(()) => {}
         Err(Refused::TargetExists) => return RenameOutcome::Skipped(SkipReason::TargetExists),
         Err(Refused::Io(e)) if is_gone(&e) => return RenameOutcome::Gone,
@@ -571,18 +572,20 @@ fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
     if is_mount_point(dir, &source) {
         return RenameOutcome::Skipped(SkipReason::MountPoint);
     }
-    if let Some(volume) = volume_of(source.dev(), dir) {
-        if let Some(reason) = volume_kind(&volume, dir).skip_reason() {
+    let volume = volume_of(source.dev(), dir);
+    let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
+    if let Some(volume) = &volume {
+        if let Some(reason) = volume_kind(volume, dir).skip_reason() {
             return RenameOutcome::Skipped(reason);
         }
-        let key = (volume.key, is_nfc(new_name));
-        if key.0.fstype != "apfs" && seen_kept(&key) == Some(false) {
+        let key = (volume.key.clone(), is_nfc(new_name));
+        if !apfs && seen_kept(&key) == Some(false) {
             return RenameOutcome::Skipped(SkipReason::NotKept);
         }
     }
     let new_path = dir.join(new_name);
     match fs::symlink_metadata(&new_path) {
-        Ok(t) if (t.dev(), t.ino()) != (source.dev(), source.ino()) => {
+        Ok(t) if !same_item(&t, &source) || other_link_named(path, &new_path, &source, apfs) => {
             RenameOutcome::Skipped(SkipReason::TargetExists)
         }
         _ => RenameOutcome::Renamed(new_path),
@@ -622,10 +625,12 @@ fn rename_nofollow(from: &CStr, to: &CStr, flags: libc::c_uint) -> std::io::Resu
 /// symlinks in the paths. The kernel refuses atomically with `RENAME_EXCL`; where
 /// a file system or OS does not support it, the target is checked first (a small
 /// window remains there).
-fn rename_no_replace(from: &Path, to: &Path, source: &fs::Metadata) -> Result<(), Refused> {
-    let same_item = || {
-        fs::symlink_metadata(to).is_ok_and(|t| (t.dev(), t.ino()) == (source.dev(), source.ino()))
-    };
+fn rename_no_replace(
+    from: &Path,
+    to: &Path,
+    source: &fs::Metadata,
+    apfs: bool,
+) -> Result<(), Refused> {
     let (Ok(c_from), Ok(c_to)) = (
         CString::new(from.as_os_str().as_bytes()),
         CString::new(to.as_os_str().as_bytes()),
@@ -637,19 +642,85 @@ fn rename_no_replace(from: &Path, to: &Path, source: &fs::Metadata) -> Result<()
         Err(e) => e,
     };
     match err.raw_os_error() {
-        // The new name finds the item itself (another form of the same name on a
-        // volume that compares names loosely): a plain rename changes its form.
-        Some(libc::EEXIST) if same_item() => {
-            rename_nofollow(&c_from, &c_to, 0).map_err(Refused::Io)
-        }
-        Some(libc::EEXIST) => Err(Refused::TargetExists),
-        Some(libc::ENOTSUP | libc::EINVAL) => {
-            if fs::symlink_metadata(to).is_ok() && !same_item() {
-                return Err(Refused::TargetExists);
+        Some(libc::EEXIST) => match fs::symlink_metadata(to) {
+            Ok(t) if same_item(&t, source) => {
+                rename_onto_itself(from, to, source, apfs, &c_from, &c_to)
             }
-            rename_nofollow(&c_from, &c_to, 0).map_err(Refused::Io)
+            _ => Err(Refused::TargetExists),
+        },
+        Some(libc::ENOTSUP | libc::EINVAL) => {
+            rename_after_check(from, to, source, apfs, &c_from, &c_to)
         }
         _ => Err(Refused::Io(err)),
+    }
+}
+
+fn same_item(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Whether `to` is another hard link of `source` beside `from` (`from` is the name
+/// the item is stored under). Only a file with more than one link is looked at
+/// (folders cannot be hard links here), so the common case costs nothing. APFS
+/// compares names loosely, so two links there differ by more than their form: the
+/// stored name of `to` being exactly `to`'s name tells it. Elsewhere (exFAT/FAT echo
+/// the looked-up name) both names must be listed, byte for byte, in their folder.
+fn other_link_named(from: &Path, to: &Path, source: &fs::Metadata, apfs: bool) -> bool {
+    if source.file_type().is_dir() || source.nlink() < 2 {
+        return false;
+    }
+    let (Some(old), Some(new)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    if apfs {
+        return get_actual_file_name_os(to).is_ok_and(|n| n == new);
+    }
+    let Ok(entries) = fs::read_dir(parent_or_dot(from)) else {
+        return false;
+    };
+    let (mut old_seen, mut new_seen) = (false, false);
+    for name in entries.flatten().map(|e| e.file_name()) {
+        old_seen |= name == old;
+        new_seen |= name == new;
+        if old_seen && new_seen {
+            return true;
+        }
+    }
+    false
+}
+
+/// The new name finds the item itself. Either the volume compares names loosely
+/// (one directory entry: a plain rename changes the form of its name), or the new
+/// name is another hard link of the same file (two entries: rename(2) would do
+/// nothing and still succeed), which is refused like any other taken name.
+fn rename_onto_itself(
+    from: &Path,
+    to: &Path,
+    source: &fs::Metadata,
+    apfs: bool,
+    c_from: &CStr,
+    c_to: &CStr,
+) -> Result<(), Refused> {
+    if other_link_named(from, to, source, apfs) {
+        return Err(Refused::TargetExists);
+    }
+    rename_nofollow(c_from, c_to, 0).map_err(Refused::Io)
+}
+
+/// Where the kernel cannot refuse an existing target itself: check it, then rename
+/// (a small window remains).
+fn rename_after_check(
+    from: &Path,
+    to: &Path,
+    source: &fs::Metadata,
+    apfs: bool,
+    c_from: &CStr,
+    c_to: &CStr,
+) -> Result<(), Refused> {
+    match fs::symlink_metadata(to) {
+        Ok(t) if same_item(&t, source) => rename_onto_itself(from, to, source, apfs, c_from, c_to),
+        Ok(_) => Err(Refused::TargetExists),
+        Err(_) => rename_nofollow(c_from, c_to, 0).map_err(Refused::Io),
     }
 }
 
@@ -1345,6 +1416,56 @@ mod tests {
         assert!(matches!(
             predict_rename(&dir.join("f"), &path, "안.txt"),
             RenameOutcome::Gone
+        ));
+    }
+
+    /// A new name that is another hard link of the same file is a taken name: rename(2)
+    /// would do nothing and still succeed. Its own name in another form is not.
+    #[test]
+    fn hard_link_with_the_new_name_is_not_renamed() {
+        let temp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(temp.path()).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        File::create(&a).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        assert!(matches!(
+            rename_checked(&a, "b"),
+            RenameOutcome::Skipped(SkipReason::TargetExists)
+        ));
+        assert!(a.exists() && b.exists());
+        assert!(matches!(
+            predict_rename(&dir, &a, "b"),
+            RenameOutcome::Skipped(SkipReason::TargetExists)
+        ));
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let meta = fs::symlink_metadata(&a).unwrap();
+        for apfs in [true, false] {
+            assert!(
+                matches!(
+                    rename_after_check(&a, &b, &meta, apfs, &c(&a), &c(&b)),
+                    Err(Refused::TargetExists)
+                ),
+                "apfs: {apfs}"
+            );
+        }
+        // A free name is taken by the fallback.
+        let (x, y) = (dir.join("x"), dir.join("y"));
+        File::create(&x).unwrap();
+        let meta = fs::symlink_metadata(&x).unwrap();
+        assert!(rename_after_check(&x, &y, &meta, true, &c(&x), &c(&y)).is_ok());
+        assert!(y.exists() && !x.exists());
+
+        // An NFD name with a link in another folder: its NFC form is the item itself.
+        let file = create_nfd_file(&dir, "안.txt");
+        let other = dir.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::hard_link(&file, other.join("link")).unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        assert!(!other_link_named(&file, &dir.join("안.txt"), &meta, true));
+        assert!(!other_link_named(&file, &dir.join("안.txt"), &meta, false));
+        assert!(matches!(
+            predict_rename(&dir, &file, "안.txt"),
+            RenameOutcome::Renamed(_)
         ));
     }
 
