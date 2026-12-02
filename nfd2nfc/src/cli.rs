@@ -527,7 +527,9 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
             println!("Watcher stopped.");
         }
         WatcherAction::Restart => {
-            if !daemon_controller::check_watcher_status() {
+            // A watcher launchd still has but without a heartbeat (stalled, or
+            // crashing) is restarted too, as `watcher stop` would stop it.
+            if !daemon_controller::watcher_present() {
                 prepare_then(daemon_controller::try_start_watcher, "start")?;
                 println!("Watcher started.");
                 return Ok(());
