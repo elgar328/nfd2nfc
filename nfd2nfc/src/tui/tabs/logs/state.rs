@@ -256,6 +256,27 @@ impl LogsState {
         }
     }
 
+    /// With these entries as the loaded history, and no `log` process.
+    #[cfg(test)]
+    pub fn with_history(entries: Vec<LogEntry>) -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
+        let _ = event_tx.send(LogEvent::HistoryChunk { entries });
+        let mut state = Self {
+            entries: VecDeque::new(),
+            scroll_offset: 0,
+            auto_scroll: true,
+            line_cache: LineCache::new(),
+            is_initial_loading: true,
+            visible_height: 0,
+            log_rows: Rect::default(),
+            next_entry_index: 0,
+            event_receiver: event_rx,
+            _log_stream: None,
+        };
+        state.process_events();
+        state
+    }
+
     /// The absolute index of the first entry currently in the deque.
     pub fn base_index(&self) -> usize {
         self.next_entry_index - self.entries.len()

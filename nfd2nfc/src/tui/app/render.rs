@@ -7,8 +7,9 @@ use ratatui::{
 };
 use strum::IntoEnumIterator;
 
+use crate::tui::app::events::MouseState;
 use crate::tui::app::state::App;
-use crate::tui::component::TabComponent;
+use crate::tui::component::{SharedState, TabComponent};
 use crate::tui::styles::{StatusLabels, bold_fg, border_style, key_style, watcher_status_span};
 use crate::tui::tabs::Tab;
 
@@ -43,15 +44,21 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_header(f: &mut Frame, app: &mut App) {
     let area = layout(f.area()).header;
-    let current = app.current_tab;
+    let shared = app.shared_state();
+    render_header(f, area, &shared, &mut app.mouse_state);
+}
+
+/// The header: the tab titles (clickable) and the watcher status.
+pub fn render_header(f: &mut Frame, area: Rect, shared: &SharedState, mouse: &mut MouseState) {
+    let current = shared.current_tab;
     let divider = " │ ";
 
     // Status indicator (shows pending operation if in progress)
     let status = Line::from(watcher_status_span(
-        app.async_operation.as_ref().map(|op| op.kind),
-        app.watcher_running,
-        app.home.waiting.is_some(),
-        app.home.stream_down,
+        shared.pending_operation,
+        shared.watcher_running,
+        shared.watcher_waiting,
+        shared.watcher_stream_down,
         &StatusLabels {
             pending_prefix: " ◐ ",
             pending_suffix: " ",
@@ -99,7 +106,7 @@ fn draw_header(f: &mut Frame, app: &mut App) {
         result
     }));
 
-    let spans = app.mouse_state.add_shortcuts(items, inner.x, inner.y);
+    let spans = mouse.add_shortcuts(items, inner.x, inner.y);
 
     // Render tabs directly using the same spans used for click areas
     let tabs_line = Paragraph::new(Line::from(spans));

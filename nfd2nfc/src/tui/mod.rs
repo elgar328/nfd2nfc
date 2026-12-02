@@ -83,12 +83,15 @@ async fn run_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_service::LogEntry;
     use crate::tui::app::events::MouseState;
     use crate::tui::component::{SharedState, TabComponent};
+    use crate::tui::tabs::browser::state::{BrowserAction, BrowserMode};
     use crate::tui::tabs::config::state::ConfigView;
-    use crate::tui::tabs::{BrowserState, ConfigState, HomeState, Tab};
+    use crate::tui::tabs::{BrowserState, ConfigState, HomeState, LogsState, Tab};
     use crate::tui::toast::{ToastLevel, ToastState};
     use nfd2nfc_core::config::{Config, PathAction, PathEntry};
+    use nfd2nfc_core::protect::ProtectRules;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn shared(tab: Tab) -> SharedState {
@@ -101,8 +104,9 @@ mod tests {
         }
     }
 
-    /// Every tab, the Config modals and a toast draw at any size, down to an empty
-    /// terminal, without panicking (overflow checks are on in tests).
+    /// The header, every tab (the Config modals, a Browser converting, Logs with
+    /// entries) and a toast draw at any size, down to an empty terminal, without
+    /// panicking (overflow checks are on in tests).
     #[test]
     fn draws_at_tiny_sizes() {
         let dir = tempfile::tempdir().unwrap();
@@ -115,6 +119,23 @@ mod tests {
         let mut home = HomeState::offline();
         let mut browser = BrowserState::new();
         browser.dir_browser.enter_directory(dir.path());
+        let mut converting = BrowserState::new();
+        converting.dir_browser.enter_directory(dir.path());
+        converting.dir_browser.select_next();
+        converting.mode = BrowserMode::TopLevel;
+        converting.rules = ProtectRules::empty();
+        // Not polled here, so it stays "running" while drawn.
+        converting.start_conversion(BrowserAction::Convert).unwrap();
+        let entry = |message: &str| LogEntry {
+            display_time: "12-02 10:00:00".to_string(),
+            full_timestamp: "2026-12-02 10:00:00.000000+0900".to_string(),
+            message: message.to_string(),
+            level: "Default".to_string(),
+        };
+        let mut logs = LogsState::with_history(vec![
+            entry("Watcher started"),
+            entry("A message long enough to wrap on a narrow terminal"),
+        ]);
         let mut toast = ToastState::new();
         toast.push(
             "A message long enough to wrap".to_string(),
@@ -146,9 +167,14 @@ mod tests {
                 }
                 terminal
                     .draw(|f| {
-                        let area = app::render::layout(f.area()).content;
-                        home.render(f, area, &shared(Tab::Home), &mut mouse);
-                        browser.render(f, area, &shared(Tab::Browser), &mut mouse);
+                        let layout = app::render::layout(f.area());
+                        let area = layout.content;
+                        let shared = shared(Tab::Home);
+                        app::render::render_header(f, layout.header, &shared, &mut mouse);
+                        home.render(f, area, &shared, &mut mouse);
+                        browser.render(f, area, &shared, &mut mouse);
+                        converting.render(f, area, &shared, &mut mouse);
+                        logs.render(f, area, &shared, &mut mouse);
                         toast.render(f, area);
                     })
                     .unwrap();
