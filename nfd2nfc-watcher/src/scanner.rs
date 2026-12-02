@@ -786,6 +786,7 @@ mod tests {
                 .map(|(p, a)| ActiveEntry {
                     canonical: PathBuf::from(p),
                     action: *a,
+                    dev: 0,
                 })
                 .collect(),
             ProtectRules::empty(),

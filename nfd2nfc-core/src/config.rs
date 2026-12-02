@@ -158,6 +158,8 @@ fn missing_path(raw: &str, canonical: Option<&Path>) -> Option<PathBuf> {
 pub struct ActiveEntry {
     pub canonical: PathBuf,
     pub action: PathAction,
+    /// Device of the folder: the entry does not reach into other volumes.
+    pub dev: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -480,6 +482,32 @@ pub fn should_convert(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules
     }
 }
 
+/// Whether `path` is on the volume of `entry`'s folder: a watch path does not reach
+/// into another volume mounted inside it. The item's own device decides (a mount
+/// point and everything inside carry the inner volume's device; a symlink carries
+/// the device of the folder holding it). `true` if it cannot be read: a rename then
+/// finds it gone.
+pub fn on_entry_volume(path: &Path, entry: &ActiveEntry) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).map_or(true, |m| m.dev() == entry.dev)
+}
+
+/// [`should_convert`], and the item is on the volume of the entry that decides it.
+/// Reads the item's metadata, so it is meant right before a rename.
+pub fn should_convert_on_disk(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules) -> bool {
+    should_convert(path, entries, rules)
+        && effective_entry(path, entries).is_some_and(|e| on_entry_volume(path, e))
+}
+
+/// The device of `path`, or of its nearest existing ancestor; `None` if none can be
+/// read.
+pub fn nearest_device(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    path.ancestors()
+        .find_map(|p| fs::symlink_metadata(p).ok())
+        .map(|m| m.dev())
+}
+
 /// What the watcher does with one path, and which rule decides it.
 /// Entry indexes refer to `Config::paths`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,13 +520,18 @@ pub enum Decision {
     Excluded { entry: usize },
     /// Kept because it is an entry's folder or contains one.
     ContainsWatchPath { entry: usize },
+    /// Not converted: on another volume than the entry's folder (add it as its own
+    /// entry to convert it).
+    OtherVolume { entry: usize },
     /// Not covered by any entry.
     NotWatched,
 }
 
 /// Explain the watcher's decision for `path` (absolute, as returned by
-/// [`resolve_check_path`]). Uses the same rules as [`should_convert`].
-pub fn explain(path: &Path, config: &Config) -> Decision {
+/// [`resolve_check_path`]). Uses the same rules as [`should_convert_on_disk`]. `dev`
+/// is the device of the item, or of its nearest existing folder ([`nearest_device`]);
+/// `None` skips the volume check.
+pub fn explain(path: &Path, config: &Config, dev: Option<u64>) -> Decision {
     let indexed = config.active_entries_indexed();
     let entries: Vec<ActiveEntry> = indexed.iter().map(|(_, e)| e.clone()).collect();
     let index_of = |e: &ActiveEntry| {
@@ -514,7 +547,8 @@ pub fn explain(path: &Path, config: &Config) -> Decision {
         .filter(|e| e.canonical.starts_with(path))
         .min_by_key(|e| e.canonical.as_os_str().len());
 
-    match effective_entry(path, &entries) {
+    let decided = effective_entry(path, &entries);
+    let decision = match decided {
         Some(e) if e.action == PathAction::Exclude => Decision::Excluded { entry: index_of(e) },
         Some(e) => {
             if let Some(pattern) = config.watch_protect_rules().check(&e.canonical, path) {
@@ -539,6 +573,14 @@ pub fn explain(path: &Path, config: &Config) -> Decision {
             Some(c) => Decision::ContainsWatchPath { entry: index_of(c) },
             None => Decision::NotWatched,
         },
+    };
+    match (decision, decided) {
+        (Decision::Convert { entry } | Decision::Protected { entry, .. }, Some(e))
+            if dev.is_some_and(|d| d != e.dev) =>
+        {
+            Decision::OtherVolume { entry }
+        }
+        (decision, _) => decision,
     }
 }
 
@@ -870,17 +912,9 @@ impl Config {
 
     /// Extract active entries for watcher event filtering.
     pub fn active_entries(&self) -> Vec<ActiveEntry> {
-        self.paths
-            .iter()
-            .filter_map(|e| {
-                if !matches!(e.status, PathStatus::Active) {
-                    return None;
-                }
-                e.canonical.as_ref().map(|c| ActiveEntry {
-                    canonical: c.clone(),
-                    action: e.action,
-                })
-            })
+        self.active_entries_indexed()
+            .into_iter()
+            .map(|(_, e)| e)
             .collect()
     }
 
@@ -891,15 +925,12 @@ impl Config {
             .enumerate()
             .filter(|(_, e)| matches!(e.status, PathStatus::Active))
             .filter_map(|(i, e)| {
-                e.canonical.as_ref().map(|c| {
-                    (
-                        i,
-                        ActiveEntry {
-                            canonical: c.clone(),
-                            action: e.action,
-                        },
-                    )
-                })
+                let entry = ActiveEntry {
+                    canonical: e.canonical.clone()?,
+                    action: e.action,
+                    dev: e.dev?,
+                };
+                Some((i, entry))
             })
             .collect()
     }
@@ -1052,6 +1083,7 @@ mod tests {
         ActiveEntry {
             canonical: PathBuf::from(path),
             action,
+            dev: 0,
         }
     }
 
@@ -1359,7 +1391,7 @@ mod tests {
             .position(|e| e.raw == gone.to_string_lossy())
             .unwrap();
         assert_eq!(
-            explain(&gone.join("x"), &config),
+            explain(&gone.join("x"), &config, None),
             Decision::Excluded { entry: gone_idx }
         );
         // The fingerprint does not depend on anything but the config.
@@ -1461,29 +1493,74 @@ mod tests {
         };
 
         assert_eq!(
-            explain(&root.join("doc.txt"), &config),
+            explain(&root.join("doc.txt"), &config, nearest_device(&root)),
             Decision::Convert { entry: idx(&root) }
         );
         assert_eq!(
-            explain(&root.join(".git"), &config),
+            explain(&root.join(".git"), &config, None),
             Decision::Protected {
                 entry: idx(&root),
                 pattern: ".*".into()
             }
         );
         assert_eq!(
-            explain(&ex.join("x"), &config),
+            explain(&ex.join("x"), &config, None),
             Decision::Excluded { entry: idx(&ex) }
         );
         assert_eq!(
-            explain(&root.join("a"), &config),
+            explain(&root.join("a"), &config, None),
             Decision::ContainsWatchPath {
                 entry: idx(&nested)
             }
         );
         assert_eq!(
-            explain(Path::new("/nonexistent/x"), &config),
+            explain(Path::new("/nonexistent/x"), &config, None),
             Decision::NotWatched
+        );
+        // On another volume: neither converted nor reported as protected.
+        let other = nearest_device(&root).map(|d| d + 1);
+        assert_eq!(
+            explain(&root.join("doc.txt"), &config, other),
+            Decision::OtherVolume { entry: idx(&root) }
+        );
+        assert_eq!(
+            explain(&root.join(".git"), &config, other),
+            Decision::OtherVolume { entry: idx(&root) }
+        );
+        assert_eq!(
+            explain(&ex.join("x"), &config, other),
+            Decision::Excluded { entry: idx(&ex) }
+        );
+    }
+
+    #[test]
+    fn watch_does_not_reach_into_other_volumes() {
+        let mut config = Config {
+            paths: vec![PathEntry::from_raw("/".into(), Watch)],
+            protect: Vec::new(),
+        };
+        config.refresh_statuses();
+        let entries = config.active_entries();
+        let root = &entries[0];
+        // `/dev` is a separate file system on macOS.
+        assert!(!on_entry_volume(Path::new("/dev"), root));
+        assert!(on_entry_volume(Path::new("/bin"), root));
+        // Unreadable: left to the rename, which finds it gone.
+        assert!(on_entry_volume(Path::new("/nonexistent-nfd2nfc/x"), root));
+        let none = ProtectRules::empty();
+        assert!(should_convert(Path::new("/dev/null"), &entries, &none));
+        assert!(!should_convert_on_disk(
+            Path::new("/dev/null"),
+            &entries,
+            &none
+        ));
+        assert_eq!(
+            explain(
+                Path::new("/dev/null"),
+                &config,
+                nearest_device(Path::new("/dev/null"))
+            ),
+            Decision::OtherVolume { entry: 0 }
         );
     }
 

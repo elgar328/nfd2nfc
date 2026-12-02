@@ -615,7 +615,7 @@ fn convert_name(path: &Path, rules: &ScanRules, opts: ScanOptions) -> ScanStats 
     if name.is_ascii() || is_nfc(name) {
         return stats;
     }
-    if crate::config::should_convert(path, &rules.entries, &rules.protect) {
+    if crate::config::should_convert_on_disk(path, &rules.entries, &rules.protect) {
         convert(
             path,
             &NormalizationTarget::NFC.convert(name),
@@ -673,6 +673,7 @@ mod tests {
             .map(|(p, a)| ActiveEntry {
                 canonical: p.to_path_buf(),
                 action: *a,
+                dev: fs::metadata(p).map(|m| m.dev()).unwrap_or(0),
             })
             .collect()
     }
@@ -1188,6 +1189,7 @@ mod tests {
         let entry = |p: &str, a| ActiveEntry {
             canonical: PathBuf::from(p),
             action: a,
+            dev: 0,
         };
         let base = rules_fingerprint(&[(entry("/w", Watch), 1)], &protect(&["*.app"]));
         assert_eq!(

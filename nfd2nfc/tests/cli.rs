@@ -309,6 +309,16 @@ fn watch_path_on_a_volume_inside_another() {
     let added = home.json(&["config", "add", "/dev", "--json"]);
     assert_eq!(added["added"]["status"], "active");
     assert_eq!(added["added"]["note"], "on another volume inside #1: /");
+
+    home.json(&["config", "remove", "2", "--json"]);
+    let checks = home.json(&["config", "check", "/dev/null", "/bin/ls", "--json"]);
+    assert_eq!(checks[0]["decision"], "other_volume");
+    assert_eq!(checks[0]["entry_index"], 1);
+    assert_eq!(checks[0]["entry_path"], "/");
+    assert_eq!(checks[1]["decision"], "convert");
+    let out = home.run(&["config", "check", "/dev/null"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("on another volume than #1"), "{text}");
 }
 
 #[test]

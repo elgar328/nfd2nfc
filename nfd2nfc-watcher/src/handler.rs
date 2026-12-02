@@ -58,7 +58,7 @@ pub async fn handle_event(path: PathBuf, rules: Arc<RulesCell>) -> Handled {
     let event_path = path.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let (_, now) = rules.snapshot();
-        config::should_convert(&event_path, now.entries(), now.protect())
+        config::should_convert_on_disk(&event_path, now.entries(), now.protect())
             .then(|| rename_checked(&actual_path, &nfc_name))
     })
     .await

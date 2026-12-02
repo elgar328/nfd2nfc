@@ -867,6 +867,7 @@ mod tests {
             vec![ActiveEntry {
                 canonical: PathBuf::from("/w"),
                 action: PathAction::Watch,
+                dev: 0,
             }],
             ProtectRules::empty(),
         );

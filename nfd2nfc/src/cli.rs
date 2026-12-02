@@ -510,7 +510,7 @@ fn entry_label(config: &Config, index: usize) -> String {
 }
 
 fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use nfd2nfc_core::config::{Decision, explain, resolve_check_path};
+    use nfd2nfc_core::config::{Decision, explain, nearest_device, resolve_check_path};
 
     // With a broken file the watcher keeps an earlier config, which is not known here.
     let config = match config::load_config() {
@@ -540,7 +540,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| !nfd2nfc_core::is_nfc(n));
-        let decision = explain(&path, &config);
+        let decision = explain(&path, &config, nearest_device(&path));
         if json {
             let (kind, entry, pattern) = match &decision {
                 Decision::Convert { entry } => ("convert", Some(*entry), None),
@@ -551,6 +551,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                 Decision::ContainsWatchPath { entry } => {
                     ("contains_watch_path", Some(*entry), None)
                 }
+                Decision::OtherVolume { entry } => ("other_volume", Some(*entry), None),
                 Decision::NotWatched => ("not_watched", None, None),
             };
             results.push(json!({
@@ -585,6 +586,10 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                 }
                 Decision::ContainsWatchPath { entry } => format!(
                     "not renamed: it is or contains a configured path ({})",
+                    entry_label(&config, *entry)
+                ),
+                Decision::OtherVolume { entry } => format!(
+                    "not converted: on another volume than {}; add that volume's folder as its own entry to convert it",
                     entry_label(&config, *entry)
                 ),
                 Decision::NotWatched => "not watched".to_string(),

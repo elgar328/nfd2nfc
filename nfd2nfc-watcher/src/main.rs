@@ -85,9 +85,17 @@ fn scan_benchmark(dir: Option<&String>, background: bool) -> i32 {
         scanner::set_scan_thread_policies(true);
     }
     let (config, _) = config::load_config();
+    let dev = match std::fs::metadata(&dir) {
+        Ok(m) => std::os::unix::fs::MetadataExt::dev(&m),
+        Err(e) => {
+            eprintln!("{}: {}", dir.display(), e);
+            return 2;
+        }
+    };
     let entry = ActiveEntry {
         canonical: dir.clone(),
         action: PathAction::Watch,
+        dev,
     };
     let cell = RulesCell::new(ScanRules::from_parts(vec![entry], config.protect_rules()));
 
