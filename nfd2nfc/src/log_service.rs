@@ -1,6 +1,8 @@
 use nfd2nfc_core::constants::NFD2NFC_SERVICE_LABEL;
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
 /// Log entry with timestamp and message
@@ -112,17 +114,30 @@ pub struct LogStream {
     child: Child,
 }
 
+/// How long `end_reason` waits for `log` to exit once its output has ended.
+const EXIT_WAIT: Duration = Duration::from_millis(500);
+
 impl LogStream {
-    /// Start streaming. The entries arrive through the returned iterator, which
-    /// ends once the stream is dropped. `stderr` is where `log`'s own messages go:
-    /// `Stdio::null()` in the TUI (they would garble the screen), inherited by the
-    /// CLI (its user should see why the stream ended).
+    /// Start streaming. The entries arrive through the returned iterator, which ends
+    /// once the stream is dropped or `log` closes its output (see `end_reason`).
+    /// `stderr` is where `log`'s own messages go: `Stdio::null()` in the TUI (they
+    /// would garble the screen), inherited by the CLI (its user should see why the
+    /// stream ended).
     pub fn start(
         stderr: Stdio,
     ) -> Result<(LogStream, impl Iterator<Item = LogEntry> + Send + 'static), String> {
         let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
-        let mut child = Command::new("log")
-            .args(["stream", "--predicate", &predicate, "--style", "ndjson"])
+        let mut command = Command::new("log");
+        command.args(["stream", "--predicate", &predicate, "--style", "ndjson"]);
+        Self::spawn(command, stderr)
+    }
+
+    /// `start` with any command (tests run a shell instead of `log`).
+    fn spawn(
+        mut command: Command,
+        stderr: Stdio,
+    ) -> Result<(LogStream, impl Iterator<Item = LogEntry> + Send + 'static), String> {
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -131,11 +146,43 @@ impl LogStream {
         let stdout = child.stdout.take();
         let stream = LogStream { child };
         let stdout = stdout.ok_or("Failed to capture log stream output")?;
+        // Lines as bytes: a line that is not UTF-8 is read lossily instead of ending
+        // the stream.
         let entries = BufReader::new(stdout)
-            .lines()
+            .split(b'\n')
             .map_while(Result::ok)
-            .filter_map(|line| extract_log_entry(&line));
+            .filter_map(|line| extract_log_entry(&String::from_utf8_lossy(&line)));
         Ok((stream, entries))
+    }
+
+    /// Why the stream ended, once its entries have: "log stream ended", with `log`'s
+    /// exit status unless it succeeded. A stream ends by itself only when something is
+    /// wrong (`log` also exits with 0, e.g. after a SIGINT), so callers take any end as
+    /// a failure. Waits at most `EXIT_WAIT` for `log` to exit, then ends it (reading
+    /// can stop while it still runs), so this never blocks for long.
+    pub fn end_reason(&mut self) -> String {
+        let deadline = Instant::now() + EXIT_WAIT;
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    break self.child.wait();
+                }
+            }
+        };
+        match status {
+            Ok(status) => match (status.code(), status.signal()) {
+                (Some(0), _) => "log stream ended".to_string(),
+                (Some(code), _) => format!("log stream ended (exit status {code})"),
+                (None, Some(signal)) => format!("log stream ended (killed by signal {signal})"),
+                (None, None) => format!("log stream ended ({status})"),
+            },
+            Err(e) => format!("log stream ended ({e})"),
+        }
     }
 }
 
@@ -149,7 +196,6 @@ impl Drop for LogStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
     fn output(code: i32, stdout: &str, stderr: &str) -> Output {
@@ -234,6 +280,42 @@ mod tests {
             format!(r#"{{"timestamp":"2026-12-02 11:23:45.1+0900","eventMessage":"{nfd}"}}"#);
         let e = extract_log_entry(&line).unwrap();
         assert_eq!(e.message, "NFD→NFC: ~/한글 ㈜ ①.txt");
+    }
+
+    /// A stream of `script` run by `sh`, its output read like `log stream`'s.
+    fn shell_stream(script: &str) -> (LogStream, Vec<LogEntry>) {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let (stream, entries) = LogStream::spawn(command, Stdio::null()).unwrap();
+        (stream, entries.collect())
+    }
+
+    #[test]
+    fn a_stream_that_ends_says_how() {
+        let (mut stream, entries) = shell_stream(&format!("echo '{LINE}'; exit 3"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(stream.end_reason(), "log stream ended (exit status 3)");
+
+        let (mut stream, entries) = shell_stream("exit 0");
+        assert!(entries.is_empty());
+        assert_eq!(stream.end_reason(), "log stream ended");
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_stream() {
+        let (_stream, entries) = shell_stream(&format!("printf '\\377\\n'; echo '{LINE}'"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "hello");
+    }
+
+    /// `log` closing its output while it runs on: ended after a short wait.
+    #[test]
+    fn a_stream_that_closes_its_output_is_ended() {
+        let started = Instant::now();
+        let (mut stream, entries) = shell_stream("exec sleep 30 >&-");
+        assert!(entries.is_empty());
+        assert_eq!(stream.end_reason(), "log stream ended (killed by signal 9)");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

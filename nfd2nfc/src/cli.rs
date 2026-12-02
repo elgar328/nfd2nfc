@@ -1718,7 +1718,7 @@ fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>
 }
 
 fn cmd_log_stream(json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let (_stream, entries) = log_service::LogStream::start(Stdio::inherit())?;
+    let (mut stream, entries) = log_service::LogStream::start(Stdio::inherit())?;
     for entry in entries {
         if json {
             println!("{}", log_entry_json(&entry));
@@ -1726,7 +1726,9 @@ fn cmd_log_stream(json: bool) -> Result<(), Box<dyn std::error::Error>> {
             println!("{} {}", entry.display_time, entry.message);
         }
     }
-    Ok(())
+    // Ctrl+C ends this process too (the whole process group gets it), so getting here
+    // means `log` ended by itself; its own message, if any, went to stderr.
+    Err(stream.end_reason().into())
 }
 
 #[cfg(test)]
