@@ -1163,6 +1163,7 @@ dependencies = [
  "log",
  "nfd2nfc-core",
  "ratatui",
+ "serde",
  "serde_json",
  "strum 0.28.0",
  "tempfile",

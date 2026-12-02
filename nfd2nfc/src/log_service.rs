@@ -18,52 +18,36 @@ pub enum LogEvent {
     HistoryChunk { entries: Vec<LogEntry> },
 }
 
-/// Extract a JSON string field value from ndjson line
-/// Handles both: "field":"value" (ndjson) and "field" : "value" (pretty json)
-fn extract_json_field(line: &str, field: &str) -> Option<String> {
-    // Try ndjson format first (no spaces): "field":"value"
-    let ndjson_prefix = format!("\"{}\":\"", field);
-    // Then try pretty json format (with spaces): "field" : "value"
-    let pretty_prefix = format!("\"{}\" : \"", field);
+/// The fields used from one log entry in `log`'s JSON output; others are ignored.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawEntry {
+    timestamp: String,
+    event_message: String,
+    message_type: Option<String>,
+}
 
-    let start = if let Some(idx) = line.find(&ndjson_prefix) {
-        idx + ndjson_prefix.len()
-    } else {
-        line.find(&pretty_prefix)? + pretty_prefix.len()
-    };
-
-    // Find the closing quote, handling escaped characters
-    let rest = &line[start..];
-    let mut end_idx = 0;
-    let mut chars = rest.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            // Skip the next character (escaped)
-            if let Some(escaped) = chars.next() {
-                end_idx += 1 + escaped.len_utf8();
-            }
-        } else if c == '"' {
-            break;
-        } else {
-            end_idx += c.len_utf8();
-        }
+/// The entry on one line of `log --style ndjson` output. Other JSON styles are read
+/// too as far as an entry's fields share one line: a line that is not a JSON object
+/// is tried again without surrounding whitespace and a trailing `,`, in braces if it
+/// has none. `None` for other lines (the closing `{"count":…,"finished":…}`).
+fn parse_raw_entry(line: &str) -> Option<RawEntry> {
+    if let Ok(raw) = serde_json::from_str(line) {
+        return Some(raw);
     }
-
-    let escaped = &rest[..end_idx];
-    // Use serde_json to properly unescape the string
-    let json_str = format!("\"{}\"", escaped);
-    serde_json::from_str(&json_str).ok()
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_suffix(',').unwrap_or(trimmed);
+    if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed).ok()
+    } else {
+        serde_json::from_str(&format!("{{{trimmed}}}")).ok()
+    }
 }
 
 /// Extract LogEntry from a JSON log line
 pub fn extract_log_entry(line: &str) -> Option<LogEntry> {
-    // Skip metadata lines like {"count":4,"finished":1}
-    if line.contains("\"finished\"") || line.contains("\"count\"") {
-        return None;
-    }
-
-    let full_timestamp = extract_json_field(line, "timestamp")?;
+    let raw = parse_raw_entry(line)?;
+    let full_timestamp = raw.timestamp;
 
     // "2026-01-21 11:23:45.123456+0900" → "01-21 11:23:45"
     let display_time = {
@@ -81,8 +65,8 @@ pub fn extract_log_entry(line: &str) -> Option<LogEntry> {
 
     // NFC for display (an NFD name shows as decomposed jamo in a terminal); not NFKC,
     // which would also change characters such as `㈜` or `①` in the logged paths.
-    let message: String = extract_json_field(line, "eventMessage")?.nfc().collect();
-    let level = extract_json_field(line, "messageType").unwrap_or_default();
+    let message: String = raw.event_message.nfc().collect();
+    let level = raw.message_type.unwrap_or_default();
 
     Some(LogEntry {
         display_time,
@@ -221,6 +205,25 @@ mod tests {
         assert_eq!(e.display_time, "12-02 11:23:45");
         assert_eq!(e.message, "x");
         assert_eq!(e.level, "");
+    }
+
+    /// Only the closing metadata object is skipped, not an entry whose message names
+    /// its keys.
+    #[test]
+    fn keeps_messages_that_mention_count_or_finished() {
+        let line = r#"{"timestamp":"2026-12-02 11:23:45.1+0900","eventMessage":"renamed \"count\" and \"finished\"","count":1}"#;
+        let e = extract_log_entry(line).unwrap();
+        assert_eq!(e.message, r#"renamed "count" and "finished""#);
+        assert!(extract_log_entry(r#"{"count":0,"finished":1}"#).is_none());
+    }
+
+    #[test]
+    fn reads_other_json_layouts_on_one_line() {
+        let line = r#"  {"timestamp":"2026-12-02 11:23:45.1+0900","eventMessage":"x"},  "#;
+        assert_eq!(extract_log_entry(line).unwrap().message, "x");
+        assert!(extract_log_entry("Filtering the log data using \"subsystem == x\"").is_none());
+        assert!(extract_log_entry("[").is_none());
+        assert!(extract_log_entry("}").is_none());
     }
 
     #[test]
