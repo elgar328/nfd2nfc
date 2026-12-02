@@ -69,7 +69,7 @@ pub enum NormalizerError {
     #[error("Failed to look up '{0}': {1}")]
     LookupError(String, std::io::Error),
 
-    #[error("Failed to convert path to UTF-8")]
+    #[error("Name is not valid UTF-8")]
     Utf8Error,
 
     #[error("Not renamed '{0}': {1}")]
@@ -146,9 +146,9 @@ pub fn get_actual_file_name_os(path: &Path) -> Result<OsString, NormalizerError>
     request.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     request.commonattr = libc::ATTR_CMN_NAME;
 
-    /// u32 total length + attrreference_t + the name + NUL. A name is at most 255
-    /// UTF-16 units on HFS+ and APFS, up to 765 UTF-8 bytes (more than NAME_MAX, 255
-    /// bytes), so there is room to spare.
+    // u32 total length + attrreference_t + the name + NUL. A name is at most 255
+    // UTF-16 units on HFS+ and APFS, up to 765 UTF-8 bytes (more than NAME_MAX, 255
+    // bytes), so there is room to spare.
     #[repr(C, align(8))]
     struct NameBuf([u8; 4 + 8 + 1024 + 8]);
     let mut buf = NameBuf([0; 4 + 8 + 1024 + 8]);
@@ -251,7 +251,9 @@ pub enum SkipReason {
 impl std::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            SkipReason::TargetExists => "a different item already has the converted name",
+            SkipReason::TargetExists => {
+                "another item, or another hard link of this file, already has the converted name"
+            }
             SkipReason::Hfs => "HFS+ volumes always store names decomposed",
             SkipReason::CaseSensitive => {
                 "case-sensitive APFS volumes keep names in the form they were created in"
@@ -527,8 +529,10 @@ fn name_kept(dir: &Path, old_name: &std::ffi::OsStr, new_name: &str, apfs: bool)
 /// report success without changing it: always on APFS (cheap), and elsewhere until
 /// a rename in the same direction (to NFC or to NFD) is seen to stick on that volume.
 ///
-/// On APFS, names that differ only in Unicode normalization refer to the same item,
-/// and the kernel's exclusive rename lets the item take another form of its name.
+/// On APFS, names that differ only in Unicode normalization refer to the same item.
+/// On case-insensitive APFS the kernel's exclusive rename lets the item take another
+/// form of its name; case-sensitive APFS keeps the form a name was created in, so it
+/// is skipped (`SkipReason::CaseSensitive`).
 ///
 /// No symlink in `path` is followed (macOS 11 and later): callers pass the path an
 /// item was found at, and a folder on the way that has since been replaced by a
@@ -1449,7 +1453,9 @@ mod tests {
         let fifo_name = nfd("파이프");
         let fifo = temp.path().join(&fifo_name);
         let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // SAFETY: `c` is a valid NUL-terminated C string.
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
         // Returns without blocking.
         assert_eq!(get_actual_file_name(&fifo).unwrap(), fifo_name);
 

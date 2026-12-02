@@ -1,3 +1,6 @@
+// Every unsafe block says why it is sound.
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 pub mod config;
 pub mod constants;
 pub(crate) mod dirread;

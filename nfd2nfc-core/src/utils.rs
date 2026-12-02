@@ -85,7 +85,7 @@ pub fn current_config_hash(path: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessWait {
     Folder(PathBuf),
-    /// Some watch folder, not known which (the event stream opens them itself).
+    /// A watch folder, not known which one: the event stream opens the folders itself.
     WatchFolders,
 }
 
@@ -144,7 +144,8 @@ impl HeartbeatInfo {
         (!version.is_empty() && !config_hash.is_empty()).then(|| HeartbeatInfo {
             version: version.to_string(),
             config_hash: config_hash.to_string(),
-            // The rest of the text: a path may hold any character but the final newline.
+            // The rest of the text without its final newline is the state line; a path
+            // in it may hold any character, newlines included.
             waiting: AccessWait::parse(rest),
             stream_down: rest.strip_suffix('\n').unwrap_or(rest) == STREAM_DOWN,
         })
@@ -270,6 +271,7 @@ mod tests {
         for waiting in [
             AccessWait::WatchFolders,
             AccessWait::Folder("/Users/a/Desk top/\t\nx".into()),
+            AccessWait::Folder("/a\n".into()),
         ] {
             info.waiting = Some(waiting);
             assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));

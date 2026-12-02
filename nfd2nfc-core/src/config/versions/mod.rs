@@ -59,8 +59,8 @@ pub(super) fn detect_version(table: &toml::Table) -> Result<u32, ConfigError> {
 /// The `config_version` written at the top level of `text`, read from the text
 /// itself, for a file that does not parse. Only lines before the first table header
 /// are looked at. The key may be bare or quoted; the value must be a whole number,
-/// optionally followed by a comment ("4.0" or "4abc" say nothing). A number too
-/// large for `u64` reads as `u64::MAX` (newer than any version).
+/// optionally followed by a comment (a line with "4.0" or "4abc" is skipped). A
+/// number too large for `u64` reads as `u64::MAX` (newer than any version).
 fn declared_version(text: &str) -> Option<u64> {
     let keys = [
         VERSION_KEY.to_string(),
@@ -224,7 +224,7 @@ mod tests {
             "config_version = x\nbad =\n",
             "config_versions = 9\nbad =\n",
             "bad =\n",
-            // Not a whole number: says nothing about the version.
+            // Not a whole number: this line gives no version.
             "config_version = 4.0\nbad =\n",
             "config_version = 4abc\nbad =\n",
             "config_version = 4 5\nbad =\n",

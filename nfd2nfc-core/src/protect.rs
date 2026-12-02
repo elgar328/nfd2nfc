@@ -372,7 +372,10 @@ pub fn refresh_pattern_statuses(patterns: &mut [ProtectPattern]) {
     }
 }
 
-/// Sort for display and saving: path patterns, then name patterns, then invalid ones.
+/// Sort for display and saving: path patterns, then name patterns, then patterns that
+/// do not parse. Grouped by the kind found when parsing, not by the status a file
+/// system check gives later, so a path pattern that leads to `/` (`/Users/..`,
+/// `Invalid(RootPath)`) stays with the path patterns.
 pub fn sort_patterns(patterns: &mut [ProtectPattern]) {
     patterns.sort_by(|a, b| {
         a.sort_group()
@@ -911,10 +914,15 @@ mod tests {
             ProtectPattern::new("/opt"),
             ProtectPattern::new(".*"),
             ProtectPattern::new("/Applications"),
+            // Invalid once refreshed, but parsed as a path pattern.
+            ProtectPattern::new("/Users/.."),
         ];
         sort_patterns(&mut ps);
         let raws: Vec<&str> = ps.iter().map(|p| p.raw.as_str()).collect();
-        assert_eq!(raws, vec!["/Applications", "/opt", "*.app", ".*", "bad/x"]);
+        assert_eq!(
+            raws,
+            vec!["/Applications", "/opt", "/Users/..", "*.app", ".*", "bad/x"]
+        );
     }
 
     #[test]

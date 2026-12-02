@@ -8,8 +8,6 @@
 //! symlink in the path, and compared with what was checked before anything is read
 //! (so another folder is never taken for a dataless one).
 
-#![warn(clippy::undocumented_unsafe_blocks)]
-
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
