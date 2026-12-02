@@ -468,12 +468,15 @@ fn replace_stream(active: &mut Active, roots: Vec<Root>, sink: &Sink) -> Option<
 /// get watched only now are rescanned (changes since the config was applied were not
 /// reported).
 pub(super) fn retry_stream(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
+    if !active.stream_failed {
+        return;
+    }
     let roots = watch_roots(&active.entries);
     if roots == active.roots {
-        // No paths to watch any more: then nothing is missing either.
-        if roots.is_empty() && std::mem::take(&mut active.stream_failed) {
-            set_stream_down(false);
-        }
+        // The stream follows the applied paths after all (they changed back, or there
+        // are none: `stream_down` clears the roots).
+        active.stream_failed = false;
+        set_stream_down(false);
         return;
     }
     let before = active.roots.clone();

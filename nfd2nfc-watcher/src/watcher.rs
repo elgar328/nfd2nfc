@@ -103,6 +103,66 @@ fn housekeeping(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
     check_replay(active, queue, sink);
 }
 
+/// Read the config file again off the event loop; the result comes back as
+/// `Background::Reloaded`.
+fn spawn_reload(active: &mut Active, h: &Handling, tx: &mpsc::Sender<Background>) {
+    let tx = tx.clone();
+    let epoch = active.epoch;
+    // Numbered, so a slow read never lands after a newer one.
+    let read = active.next_read();
+    let known = active.roots.clone();
+    spawn_counted(h, move || {
+        let loaded = load_config_file(&CONFIG_PATH);
+        let entries = loaded.config.active_entries();
+        // New watch folders are opened here, off the loop (see `access`).
+        if loaded.error.is_none() {
+            access::probe(&watch_roots(&entries), &known, false);
+        }
+        let inodes = with_inodes(&entries);
+        let _ = tx.blocking_send(Background::Reloaded {
+            loaded,
+            inodes,
+            epoch,
+            read,
+        });
+    });
+}
+
+/// Check the applied config's paths on disk again, off the event loop; the result
+/// comes back as `Background::Revalidated`. One at a time: returns false (nothing
+/// started) while one runs.
+fn spawn_revalidation(
+    active: &Active,
+    h: &Handling,
+    tx: &mpsc::Sender<Background>,
+    revalidating: &Arc<AtomicBool>,
+) -> bool {
+    if revalidating.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let tx = tx.clone();
+    let epoch = active.epoch;
+    let mut config = active.config.clone();
+    let busy = ClearOnDrop(revalidating.clone());
+    let known = active.roots.clone();
+    spawn_counted(h, move || {
+        config.refresh_statuses();
+        let entries = config.active_entries();
+        // A watch folder that appeared is opened here, off the loop.
+        access::probe(&watch_roots(&entries), &known, false);
+        let inodes = with_inodes(&entries);
+        // Cleared before the result is sent, so the next one can start as soon as
+        // this result is seen.
+        drop(busy);
+        let _ = tx.blocking_send(Background::Revalidated {
+            config,
+            inodes,
+            epoch,
+        });
+    });
+    true
+}
+
 /// A task the watcher cannot do without (heartbeat, binary watchdog) panicked: exit
 /// with an error so the service is started again. A panic during setup is acted on
 /// once the event loop runs.
@@ -116,53 +176,25 @@ fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
     std::process::exit(crate::exit_code::FATAL);
 }
 
-/// Run the watcher with `loaded`, read after `stamp` was taken.
-pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
-    // Taken over first: a SIGTERM during setup is then handled while setup waits (see
-    // `or_stop`) or once the event loop runs (a clean stop), instead of ending the
-    // process with the startup scan's crash guard already counting this start.
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            warn!("Cannot handle SIGTERM: {}", e);
-            None
-        }
-    };
-
-    let (tx, mut rx) = mpsc::channel(fsevents::CHANNEL_CAPACITY);
-    let sink = Sink {
-        tx,
-        overflow: Arc::new(AtomicBool::new(false)),
-    };
-
+/// Open the watch folders, decide between a history replay and a full startup scan,
+/// and start the event stream. A stop requested meanwhile ends the process (see
+/// `or_stop`).
+async fn setup(
+    loaded: Loaded,
+    sigterm: &mut Option<Signal>,
+    sink: &Sink,
+    heartbeat: &Mutex<String>,
+) -> (Active, ScanQueue) {
     let config = loaded.config;
     let entries = config.active_entries();
     let roots = watch_roots(&entries);
-
-    // Heartbeat and binary watchdog run while the watch folders are opened, which may
-    // wait for the user to allow access. A config change or a replaced binary noticed
-    // meanwhile is handled once the loop runs.
-    // Holds the hash of the applied config, which the heartbeat publishes.
-    let heartbeat = Arc::new(Mutex::new(loaded.hash.clone()));
-    let config_changed = Arc::new(Notify::new());
-    let mut heartbeat_task = Some(spawn_heartbeat_task(
-        heartbeat.clone(),
-        config_changed.clone(),
-        stamp,
-    ));
-    let binary_replaced = Arc::new(Notify::new());
-    let mut watchdog_task = spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
-    tokio::spawn(async {
-        tokio::time::sleep(restarts::STABLE_AFTER).await;
-        restarts::stable();
-    });
 
     // Before the resume state is taken: a stop while waiting leaves it for the next
     // start. Folder inodes are looked up after the wait.
     let probe_roots = roots.clone();
     or_stop(
-        &mut sigterm,
-        &heartbeat,
+        sigterm,
+        heartbeat,
         tokio::task::spawn_blocking(move || access::probe(&probe_roots, &[], true)),
     )
     .await;
@@ -203,8 +235,8 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // for a folder (then the resume state is gone and the next start scans in full).
     let (stream_roots, stream_sink) = (roots.clone(), sink.clone());
     let started = or_stop(
-        &mut sigterm,
-        &heartbeat,
+        sigterm,
+        heartbeat,
         tokio::task::spawn_blocking(move || {
             let _wait = access::begin(None, true);
             EventStream::start(&stream_roots, stream_sink, since, 0)
@@ -261,6 +293,47 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         }
         _ => start_full_scan(&mut active, &queue),
     }
+    (active, queue)
+}
+
+/// Run the watcher with `loaded`, read after `stamp` was taken.
+pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
+    // Taken over first: a SIGTERM during setup is then handled while setup waits (see
+    // `or_stop`) or once the event loop runs (a clean stop), instead of ending the
+    // process with the startup scan's crash guard already counting this start.
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn!("Cannot handle SIGTERM: {}", e);
+            None
+        }
+    };
+
+    let (tx, mut rx) = mpsc::channel(fsevents::CHANNEL_CAPACITY);
+    let sink = Sink {
+        tx,
+        overflow: Arc::new(AtomicBool::new(false)),
+    };
+
+    // Heartbeat and binary watchdog run while the watch folders are opened, which may
+    // wait for the user to allow access. A config change or a replaced binary noticed
+    // meanwhile is handled once the loop runs.
+    // Holds the hash of the applied config, which the heartbeat publishes.
+    let heartbeat = Arc::new(Mutex::new(loaded.hash.clone()));
+    let config_changed = Arc::new(Notify::new());
+    let mut heartbeat_task = Some(spawn_heartbeat_task(
+        heartbeat.clone(),
+        config_changed.clone(),
+        stamp,
+    ));
+    let binary_replaced = Arc::new(Notify::new());
+    let mut watchdog_task = spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
+    tokio::spawn(async {
+        tokio::time::sleep(restarts::STABLE_AFTER).await;
+        restarts::stable();
+    });
+
+    let (mut active, queue) = setup(loaded, &mut sigterm, &sink, &heartbeat).await;
 
     // Config reads and path checks run off the event loop (canonicalize can stall on
     // network volumes); their results come back here.
@@ -311,52 +384,12 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 housekeeping(&mut active, &queue, &sink);
             }
             _ = config_changed.notified() => {
-                let tx = bg_tx.clone();
-                let epoch = active.epoch;
-                // Numbered, so a slow read never lands after a newer one.
-                let read = active.next_read();
-                let known = active.roots.clone();
-                spawn_counted(&handling, move || {
-                    let loaded = load_config_file(&CONFIG_PATH);
-                    let entries = loaded.config.active_entries();
-                    // New watch folders are opened here, off the loop (see `access`).
-                    if loaded.error.is_none() {
-                        access::probe(&watch_roots(&entries), &known, false);
-                    }
-                    let inodes = with_inodes(&entries);
-                    let _ = tx.blocking_send(Background::Reloaded {
-                        loaded,
-                        inodes,
-                        epoch,
-                        read,
-                    });
-                });
+                spawn_reload(&mut active, &handling, &bg_tx);
             }
             _ = revalidate_timer.tick() => {
                 retry_stream(&mut active, &queue, &sink);
-                if revalidating.swap(true, Ordering::AcqRel) {
+                if !spawn_revalidation(&active, &handling, &bg_tx, &revalidating) {
                     revalidate_again = true;
-                } else {
-                    let tx = bg_tx.clone();
-                    let epoch = active.epoch;
-                    let mut config = active.config.clone();
-                    let busy = ClearOnDrop(revalidating.clone());
-                    let known = active.roots.clone();
-                    spawn_counted(&handling, move || {
-                        config.refresh_statuses();
-                        let entries = config.active_entries();
-                        // A watch folder that appeared is opened here, off the loop.
-                        access::probe(&watch_roots(&entries), &known, false);
-                        let inodes = with_inodes(&entries);
-                        // Cleared before the result is sent, so the next one can start
-                        // as soon as this result is seen.
-                        drop(busy);
-                        let _ = tx.blocking_send(Background::Revalidated {
-                            config,
-                            inodes,
-                            epoch,
-                        });
-                    });
                 }
             }
             Some(result) = bg_rx.recv() => {
