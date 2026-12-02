@@ -1,7 +1,7 @@
 //! Stopping cleanly: stop the heartbeat and save the resume point when everything
 //! up to it was handled.
 
-use super::events::{Handling, Seen, mark_dirty, merge_batch, process_path, spawn_arrival_checks};
+use super::events::{Handling, Seen, handle_pending, mark_dirty, merge_batch};
 use super::heartbeat::stop_heartbeat;
 use super::restarts;
 use super::state::{Active, end_startup_scan};
@@ -115,11 +115,7 @@ async fn save_on_stop(
                 mark_dirty(&h.dirty, "events arrived while stopping");
             }
         }
-        let checks = pending
-            .drain()
-            .filter_map(|(path, seen)| process_path(path, seen, &rules, h))
-            .collect();
-        spawn_arrival_checks(checks, h);
+        handle_pending(pending, &rules, h);
         if active.dirty.load(Ordering::Acquire) || h.queue.dirty() {
             debug!("Not saving the change history position: something went wrong.");
             resume::discard();

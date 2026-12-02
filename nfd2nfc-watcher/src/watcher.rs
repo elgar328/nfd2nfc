@@ -20,8 +20,7 @@ use crate::resume;
 use crate::scanner::{Kind, ScanQueue, rescan_jobs};
 use binary::spawn_binary_watchdog;
 use events::{
-    Handling, Seen, mark_dirty, merge_batch, process_path, spawn_arrival_checks, spawn_counted,
-    spawn_rescans,
+    Backlog, Handling, Seen, handle_pending, mark_dirty, merge_batch, spawn_counted, spawn_rescans,
 };
 use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task, stop_heartbeat};
 use log::{debug, error, info, warn};
@@ -281,6 +280,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
         in_flight: Arc::new(AtomicUsize::new(0)),
         dirty: active.dirty.clone(),
+        backlog: Arc::new(Backlog::default()),
     };
 
     // Process events with debouncing to deduplicate rapid events on the same path.
@@ -306,11 +306,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             _ = debounce_timer.tick(), if !pending.is_empty() => {
                 housekeeping(&mut active, &queue, &sink);
                 let (_, rules) = queue.rules().snapshot();
-                let checks = pending
-                    .drain()
-                    .filter_map(|(path, seen)| process_path(path, seen, &rules, &handling))
-                    .collect();
-                spawn_arrival_checks(checks, &handling);
+                handle_pending(&mut pending, &rules, &handling);
             }
             _ = housekeeping_timer.tick() => {
                 housekeeping(&mut active, &queue, &sink);

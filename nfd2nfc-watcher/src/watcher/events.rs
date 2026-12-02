@@ -4,13 +4,14 @@
 use crate::fsevents::{self, Batch, name_needs_conversion};
 use crate::handler::{self, Handled};
 use crate::scanner::{Kind, ScanQueue, dropped_jobs, rescan_jobs};
-use log::debug;
+use log::{debug, warn};
 use nfd2nfc_core::config;
 use nfd2nfc_core::scan::ScanRules;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::spawn;
 use tokio::sync::Semaphore;
 
@@ -28,11 +29,14 @@ pub(crate) struct Merged {
     pub dropped: Vec<PathBuf>,
     /// Watch roots that were moved, replaced or deleted.
     pub root_changed: Vec<PathBuf>,
+    /// Folders holding names left to a rescan because too many waited to be converted
+    /// (see `MAX_QUEUED`).
+    pub overflowed: Vec<PathBuf>,
 }
 
 impl Merged {
     pub fn is_empty(&self) -> bool {
-        self.dropped.is_empty() && self.root_changed.is_empty()
+        self.dropped.is_empty() && self.root_changed.is_empty() && self.overflowed.is_empty()
     }
 }
 
@@ -111,24 +115,110 @@ pub(super) fn spawn_counted(h: &Handling, f: impl FnOnce() + Send + 'static) {
 /// What event handling needs besides the rules.
 pub(crate) struct Handling {
     pub queue: ScanQueue,
+    /// Conversions running at once.
     pub semaphore: Arc<Semaphore>,
     pub in_flight: Arc<AtomicUsize>,
     pub dirty: Arc<AtomicBool>,
+    pub backlog: Arc<Backlog>,
+}
+
+/// Most conversions waiting or running at once. Names beyond it are left to a rescan
+/// of their folder, so a burst of new names (a large copy or extraction) cannot pile
+/// up tasks without bound. A burst directly in a watch folder rescans that whole
+/// watch folder (at most every 30 s, see `RESCAN_COOLDOWN`).
+pub(crate) const MAX_QUEUED: usize = 10_000;
+
+/// How often reaching `MAX_QUEUED` is logged (a burst reaches it again and again).
+const BACKLOG_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Conversions waiting or running.
+#[derive(Default)]
+pub(crate) struct Backlog {
+    queued: AtomicUsize,
+    /// When reaching the limit was last logged.
+    warned: Mutex<Option<Instant>>,
+}
+
+impl Backlog {
+    /// Whether reaching the limit should be logged now.
+    fn should_warn(&self) -> bool {
+        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.is_some_and(|t| t.elapsed() < BACKLOG_WARN_EVERY) {
+            return false;
+        }
+        *warned = Some(Instant::now());
+        true
+    }
+}
+
+/// One queued conversion, counted until dropped.
+struct Queued(Arc<Backlog>);
+
+impl Queued {
+    fn new(backlog: &Arc<Backlog>) -> Queued {
+        backlog.queued.fetch_add(1, Ordering::AcqRel);
+        Queued(backlog.clone())
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.0.queued.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What to do after handling one path off the event loop.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Next {
+    Nothing,
+    /// Check whether a folder arrived (it touches the disk).
+    Arrival(ArrivalCheck),
+    /// Rescan this folder: too many conversions are queued.
+    Rescan(PathBuf),
+}
+
+/// Handle the merged events of every pending path, then queue the disk work they
+/// need off the event loop.
+pub(super) fn handle_pending(
+    pending: &mut HashMap<PathBuf, Seen>,
+    rules: &ScanRules,
+    h: &Handling,
+) {
+    let mut checks = Vec::new();
+    let mut rescans = HashSet::new();
+    for (path, seen) in pending.drain() {
+        match process_path(path, seen, rules, h) {
+            Next::Nothing => {}
+            Next::Arrival(check) => checks.push(check),
+            Next::Rescan(dir) => {
+                rescans.insert(dir);
+            }
+        }
+    }
+    spawn_arrival_checks(checks, h);
+    if !rescans.is_empty() {
+        if h.backlog.should_warn() {
+            warn!(
+                "More than {} names to convert at once; rescanning their folders instead.",
+                MAX_QUEUED
+            );
+        }
+        let merged = Merged {
+            overflowed: rescans.into_iter().collect(),
+            ..Merged::default()
+        };
+        spawn_rescans(merged, h);
+    }
 }
 
 /// A folder that may have arrived, to be checked off the event loop:
 /// (path, reported as created only).
 type ArrivalCheck = (PathBuf, bool);
 
-/// Handle the merged events of one path. Returns a folder to check for an arrival
-/// scan (it touches the disk, so the caller batches these off the event loop).
+/// Handle the merged events of one path: start its conversion, or say what disk work
+/// is left (the caller batches it off the event loop).
 #[must_use]
-pub(super) fn process_path(
-    path: PathBuf,
-    seen: Seen,
-    rules: &ScanRules,
-    h: &Handling,
-) -> Option<ArrivalCheck> {
+fn process_path(path: PathBuf, seen: Seen, rules: &ScanRules, h: &Handling) -> Next {
     let queue = &h.queue;
     let flags = seen.flags;
     let arrived = flags & fsevents::IS_DIR != 0
@@ -144,6 +234,15 @@ pub(super) fn process_path(
         config::note_kept_folder(&path);
     }
     if needs && config::should_convert(&path, rules.entries(), rules.protect()) {
+        if h.backlog.queued.load(Ordering::Acquire) >= MAX_QUEUED {
+            // A folder that arrived is scanned anyway, which converts its own name too.
+            return match (scan_inside, path.parent()) {
+                (true, _) => Next::Rescan(path),
+                (false, Some(parent)) => Next::Rescan(parent.to_path_buf()),
+                (false, None) => Next::Nothing,
+            };
+        }
+        let queued = Queued::new(&h.backlog);
         let sem = h.semaphore.clone();
         let queue = queue.clone();
         let dirty = h.dirty.clone();
@@ -171,18 +270,19 @@ pub(super) fn process_path(
                     .await;
                 }
             }
+            drop(queued);
             in_flight.done();
         });
-        None
+        Next::Nothing
     } else if scan_inside {
-        Some((path, created_only))
+        Next::Arrival((path, created_only))
     } else {
-        None
+        Next::Nothing
     }
 }
 
 /// Queue arrival scans for the folders that still exist, off the event loop.
-pub(super) fn spawn_arrival_checks(checks: Vec<ArrivalCheck>, h: &Handling) {
+fn spawn_arrival_checks(checks: Vec<ArrivalCheck>, h: &Handling) {
     if checks.is_empty() {
         return;
     }
@@ -213,6 +313,7 @@ pub(super) fn spawn_rescans(merged: Merged, h: &Handling) {
                 merged
                     .root_changed
                     .iter()
+                    .chain(&merged.overflowed)
                     .flat_map(|p| rescan_jobs(Some(p), &rules)),
             );
         for job in jobs {
@@ -243,6 +344,7 @@ mod tests {
             semaphore: Arc::new(Semaphore::new(1)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             dirty: Arc::new(AtomicBool::new(false)),
+            backlog: Arc::new(Backlog::default()),
         }
     }
 
@@ -283,6 +385,74 @@ mod tests {
         assert!(task.await.is_err());
         assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
         assert!(h.dirty.load(Ordering::Acquire));
+    }
+
+    fn watching(dir: &Path) -> Handling {
+        let entry = nfd2nfc_core::config::ActiveEntry {
+            canonical: dir.to_path_buf(),
+            action: nfd2nfc_core::config::PathAction::Watch,
+            dev: 0,
+        };
+        let rules =
+            ScanRules::from_parts(vec![entry], nfd2nfc_core::protect::ProtectRules::empty());
+        Handling {
+            queue: ScanQueue::new(Arc::new(RulesCell::new(rules))),
+            ..test_handling()
+        }
+    }
+
+    #[test]
+    fn a_full_backlog_turns_names_into_folder_rescans() {
+        let h = watching(Path::new("/w"));
+        let (_, rules) = h.queue.rules().snapshot();
+        h.backlog.queued.store(MAX_QUEUED, Ordering::Release);
+        let nfd = "\u{1100}\u{1161}";
+        let file = PathBuf::from(format!("/w/a/{nfd}.txt"));
+        assert_eq!(
+            process_path(file, Seen { flags: CREATED }, &rules, &h),
+            Next::Rescan(PathBuf::from("/w/a"))
+        );
+        // A folder that arrived is rescanned itself (its scan converts its name).
+        let dir = PathBuf::from(format!("/w/a/{nfd}"));
+        assert_eq!(
+            process_path(
+                dir.clone(),
+                Seen {
+                    flags: CREATED | IS_DIR
+                },
+                &rules,
+                &h
+            ),
+            Next::Rescan(dir)
+        );
+        // Logged once for a while.
+        assert!(h.backlog.should_warn());
+        assert!(!h.backlog.should_warn());
+        // Nothing was queued meanwhile.
+        assert_eq!(h.backlog.queued.load(Ordering::Acquire), MAX_QUEUED);
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn a_queued_conversion_is_counted_until_it_ends() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let h = watching(&dir);
+        let (_, rules) = h.queue.rules().snapshot();
+        // A name that is gone by the time the task looks.
+        let file = dir.join("\u{1100}\u{1161}.txt");
+        assert_eq!(
+            process_path(file, Seen { flags: CREATED }, &rules, &h),
+            Next::Nothing
+        );
+        assert_eq!(h.backlog.queued.load(Ordering::Acquire), 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Counted as queued no longer than as in flight.
+        while h.in_flight.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.backlog.queued.load(Ordering::Acquire), 0);
+        assert!(!h.dirty.load(Ordering::Acquire));
     }
 
     #[test]
