@@ -9,6 +9,14 @@ use nfd2nfc_core::config;
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR};
 use nfd2nfc_core::logger::init_logger;
 use once_cell::sync::Lazy;
+use std::any::Any;
+
+/// Exit codes of the watcher service. The launchd plist restarts it after a nonzero
+/// exit (or a crash) and never after exit 0.
+pub(crate) mod exit_code {
+    /// A task the watcher cannot run without failed: restart.
+    pub const FATAL: i32 = 70;
+}
 
 #[tokio::main]
 async fn main() {
@@ -33,6 +41,7 @@ async fn main() {
 
     let verbose = 3;
     init_logger(verbose);
+    install_panic_hook();
 
     // Looking at a cloud placeholder must never download it.
     scanner::set_process_io_policy();
@@ -62,6 +71,43 @@ async fn main() {
     debug!("Heartbeat file initialized: {}", HEARTBEAT_PATH.display());
 
     watcher::start_watcher(loaded, stamp).await;
+}
+
+/// Log every panic (stderr is not kept by launchd). A panic on the main thread (the
+/// event loop) ends the process at once with 101: unwinding out of the runtime would
+/// wait for blocking tasks that may never finish (a folder waiting for access). Other
+/// threads unwind as usual (scan threads catch it, tasks mark their work unfinished).
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        let location = info
+            .location()
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "unknown location".to_string());
+        log::error!(
+            "Panic in thread '{}' at {}: {}",
+            name,
+            location,
+            panic_text(info.payload())
+        );
+        default(info);
+        if name == "main" {
+            std::process::exit(101);
+        }
+    }));
+}
+
+/// The message of a panic payload.
+fn panic_text(payload: &(dyn Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "(no message)"
+    }
 }
 
 /// Development aid: walk `dir` like a startup scan without renaming anything and
@@ -191,4 +237,22 @@ fn check_fda() -> i32 {
 
     println!("unknown");
     2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_messages_are_text() {
+        let text: Box<dyn Any + Send> = Box::new("static text");
+        assert_eq!(panic_text(text.as_ref()), "static text");
+        let owned: Box<dyn Any + Send> = Box::new(format!("owned {}", 1));
+        assert_eq!(panic_text(owned.as_ref()), "owned 1");
+        let other: Box<dyn Any + Send> = Box::new(42u32);
+        assert_eq!(panic_text(other.as_ref()), "(no message)");
+        // As a real panic delivers it.
+        let caught = std::panic::catch_unwind(|| panic!("caught {}", 2)).unwrap_err();
+        assert_eq!(panic_text(caught.as_ref()), "caught 2");
+    }
 }

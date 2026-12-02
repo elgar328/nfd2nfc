@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::spawn;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 /// Write the heartbeat file without readers ever seeing it empty.
 pub(crate) fn write_heartbeat(text: &str) -> std::io::Result<()> {
@@ -44,12 +45,12 @@ const LOOP_STALL: Duration = Duration::from_secs(10);
 /// Spawn the heartbeat task: rewrite the heartbeat file at a regular interval while
 /// the event loop runs, and notify `config_changed` when the config file looks
 /// different from `stamp` (taken before the applied config was read, so no change
-/// in between is missed).
+/// in between is missed). Ends only once the watcher stops.
 pub(super) fn spawn_heartbeat_task(
     heartbeat: Arc<Mutex<String>>,
     config_changed: Arc<Notify>,
     mut stamp: ConfigStamp,
-) {
+) -> JoinHandle<()> {
     let heartbeat_dir = HEARTBEAT_PATH.parent().map(Path::to_path_buf);
     spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -95,7 +96,7 @@ pub(super) fn spawn_heartbeat_task(
                 config_changed.notify_one();
             }
         }
-    });
+    })
 }
 
 pub(crate) fn heartbeat_text(hash: &str) -> String {

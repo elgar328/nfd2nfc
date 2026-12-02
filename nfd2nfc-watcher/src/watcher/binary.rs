@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::signal::unix::Signal;
 use tokio::spawn;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 /// How long the executable must stay missing before the watcher takes it as
 /// removed. A rebuild may delete the file before putting the new one in place, and
@@ -126,12 +127,18 @@ fn plist_runs(exe: &Path) -> bool {
 ///   lands after the removal), removes the plist if it still runs this executable,
 ///   and exits. Not a crash, so the startup scan's crash guard is reset as on a
 ///   clean stop.
-/// - Replaced: notifies `replaced`; the event loop stops cleanly and restarts.
-pub(super) fn spawn_binary_watchdog(heartbeat: Arc<Mutex<String>>, replaced: Arc<Notify>) {
+/// - Replaced: notifies `replaced`; the event loop stops cleanly and restarts. The
+///   task ends then.
+///
+/// `None` if the executable could not be identified at start (nothing to watch).
+pub(super) fn spawn_binary_watchdog(
+    heartbeat: Arc<Mutex<String>>,
+    replaced: Arc<Notify>,
+) -> Option<JoinHandle<()>> {
     let (Some(path), Some(start)) = (exe::path(), exe::start_stamp()) else {
-        return;
+        return None;
     };
-    spawn(async move {
+    Some(spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
         let mut check = BinaryCheck::new(start);
         loop {
@@ -153,7 +160,7 @@ pub(super) fn spawn_binary_watchdog(heartbeat: Arc<Mutex<String>>, replaced: Arc
                 }
             }
         }
-    });
+    }))
 }
 
 /// Start the new executable in place of this process (same process id, so launchd

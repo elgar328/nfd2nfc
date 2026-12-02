@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use stop::shut_down;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{Notify, Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 /// Maximum number of concurrent file event handler tasks.
 const MAX_CONCURRENT_TASKS: usize = 200;
@@ -81,6 +81,19 @@ async fn or_stop<T>(
     result.ok()
 }
 
+/// A task the watcher cannot do without (heartbeat, binary watchdog) panicked: exit
+/// with an error so the service is started again. A panic during setup is acted on
+/// once the event loop runs.
+fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
+    error!(
+        "The {} task failed ({}). Exiting to be started again.",
+        task, e
+    );
+    stop_heartbeat(heartbeat);
+    resume::discard();
+    std::process::exit(crate::exit_code::FATAL);
+}
+
 /// Run the watcher with `loaded`, read after `stamp` was taken.
 pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // Taken over first: a SIGTERM during setup is then handled while setup waits (see
@@ -109,9 +122,13 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // meanwhile is handled once the loop runs.
     let heartbeat = Arc::new(Mutex::new(heartbeat_text(&loaded.hash)));
     let config_changed = Arc::new(Notify::new());
-    spawn_heartbeat_task(heartbeat.clone(), config_changed.clone(), stamp);
+    let mut heartbeat_task = Some(spawn_heartbeat_task(
+        heartbeat.clone(),
+        config_changed.clone(),
+        stamp,
+    ));
     let binary_replaced = Arc::new(Notify::new());
-    spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
+    let mut watchdog_task = spawn_binary_watchdog(heartbeat.clone(), binary_replaced.clone());
 
     // Before the resume state is taken: a stop while waiting leaves it for the next
     // start. Folder inodes are looked up after the wait.
@@ -328,6 +345,19 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 info!("Stopping.");
                 shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
                 std::process::exit(0);
+            }
+            result = async { heartbeat_task.as_mut().unwrap().await }, if heartbeat_task.is_some() => {
+                heartbeat_task = None;
+                if let Err(e) = result {
+                    task_failed("heartbeat", e, &heartbeat);
+                }
+            }
+            result = async { watchdog_task.as_mut().unwrap().await }, if watchdog_task.is_some() => {
+                // Ends normally after noticing a replaced binary.
+                watchdog_task = None;
+                if let Err(e) = result {
+                    task_failed("binary watchdog", e, &heartbeat);
+                }
             }
             _ = binary_replaced.notified() => {
                 info!("The watcher binary was replaced. Restarting with the new one.");
