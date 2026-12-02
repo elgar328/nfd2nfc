@@ -159,14 +159,15 @@ pub fn xml_escape(text: &str) -> String {
 }
 
 /// The program a launchd plist runs: the first `<string>` after `ProgramArguments`,
-/// unescaped. The plist is the one the TUI writes (escaped with `xml_escape`), so
-/// this is not a general plist parser.
+/// unescaped and otherwise taken exactly as written (launchd does the same). The plist
+/// is the one the TUI writes (escaped with `xml_escape`), so this is not a general
+/// plist parser.
 pub fn plist_program_path(content: &str) -> Option<String> {
     let key = "ProgramArguments";
     let after_key = &content[content.find(key)? + key.len()..];
     let value_start = after_key.find("<string>")? + "<string>".len();
     let value_end = value_start + after_key[value_start..].find("</string>")?;
-    let value = after_key[value_start..value_end].trim();
+    let value = &after_key[value_start..value_end];
     // `&amp;` last, so an escaped `&lt;` (`&amp;lt;`) stays `&lt;`.
     Some(
         value
@@ -184,13 +185,20 @@ mod tests {
     fn plist_program_path_is_the_first_argument() {
         let plist = "<dict>\n<key>Label</key>\n<string>x</string>\n\
                      <key>ProgramArguments</key>\n<array>\n\
-                     <string> /opt/homebrew/opt/nfd2nfc/bin/nfd2nfc-watcher </string>\n\
+                     <string>/opt/homebrew/opt/nfd2nfc/bin/nfd2nfc-watcher</string>\n\
                      <string>--flag</string>\n</array>\n</dict>";
         assert_eq!(
             plist_program_path(plist).as_deref(),
             Some("/opt/homebrew/opt/nfd2nfc/bin/nfd2nfc-watcher")
         );
         assert_eq!(plist_program_path("<key>Label</key>"), None);
+        // Spaces belong to the path, as launchd reads it.
+        let path = " /Users/a/b /nfd2nfc-watcher ";
+        let plist = format!(
+            "<key>ProgramArguments</key>\n<array>\n<string>{}</string>\n</array>",
+            xml_escape(path)
+        );
+        assert_eq!(plist_program_path(&plist).as_deref(), Some(path));
         // Paths are escaped when written and unescaped when read.
         let path = "/Users/a/R&D <x>/&lt;/nfd2nfc-watcher";
         let plist = format!(
