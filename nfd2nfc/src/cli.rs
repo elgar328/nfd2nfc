@@ -7,7 +7,7 @@ use clap::ValueEnum;
 use serde_json::json;
 
 use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
-use nfd2nfc_core::constants::{CONFIG_PATH, PLIST_PATH};
+use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, PLIST_PATH};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules};
 use nfd2nfc_core::utils::{
@@ -430,12 +430,66 @@ fn remove_fda_job() {
         .status();
 }
 
+/// How long a `status` run waits for another one's FDA check.
+const FDA_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The result of trying to take a lock file.
+enum FileLock {
+    /// Taken; released when the file is closed (also when the process is killed).
+    Held(#[allow(dead_code)] fs::File),
+    /// Another process held it for the whole wait.
+    Busy,
+    /// The file could not be opened or locked.
+    Unavailable,
+}
+
+/// Take an exclusive lock on the file at `path` (created as needed), waiting up to
+/// `timeout` while another process holds it.
+fn lock_file_within(path: &Path, timeout: std::time::Duration) -> FileLock {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let Ok(file) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+    else {
+        return FileLock::Unavailable;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return FileLock::Held(file),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => return FileLock::Busy,
+            Err(fs::TryLockError::Error(_)) => return FileLock::Unavailable,
+        }
+    }
+}
+
 /// Check FDA by running the watcher binary with --check-fda, submitted through
 /// launchctl so that it does not inherit the terminal's TCC permissions.
+///
+/// The job's label is fixed, so that a run cut short leaves a job the next run
+/// removes (launchd keeps a submitted job alive after a failure, and the check exits
+/// 1 when access is not granted). Runs at the same time would remove or read each
+/// other's job, so they take turns by a lock file.
 fn check_fda_via_watcher(watcher_path: &Option<String>) -> FdaStatus {
     let path = match watcher_path {
         Some(p) if Path::new(p).exists() => p,
         _ => return FdaStatus::Unknown,
+    };
+
+    // Without a lock file (it cannot be created), check unlocked as before.
+    let _lock = match lock_file_within(
+        &HEARTBEAT_PATH.with_file_name("fda-check.lock"),
+        FDA_LOCK_WAIT,
+    ) {
+        FileLock::Busy => return FdaStatus::Unknown,
+        lock => lock,
     };
 
     // Clean up any leftover job from a previous run.
@@ -1899,6 +1953,22 @@ Update:           up to date
             normalize_lexically(&root.join("real/inner/..")),
             root.join("real")
         );
+    }
+
+    #[test]
+    fn lock_file_is_taken_in_turn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sub/x.lock");
+        let first = lock_file_within(&path, std::time::Duration::ZERO);
+        assert!(matches!(first, FileLock::Held(_)));
+        let wait = std::time::Duration::from_millis(120);
+        assert!(matches!(lock_file_within(&path, wait), FileLock::Busy));
+        drop(first);
+        assert!(matches!(lock_file_within(&path, wait), FileLock::Held(_)));
+        assert!(matches!(
+            lock_file_within(&dir.path().join("missing\0"), wait),
+            FileLock::Unavailable
+        ));
     }
 
     #[test]
