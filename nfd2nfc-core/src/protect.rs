@@ -265,8 +265,9 @@ impl ProtectPattern {
         pattern
     }
 
-    /// [`Self::new`] without looking at the file system: a path pattern has no key
-    /// yet and matches nothing until [`refresh_pattern_statuses`] has run on it.
+    /// [`Self::new`] without looking at the file system: no pattern has a key yet
+    /// (names included), so none matches anything until [`refresh_pattern_statuses`]
+    /// has run on it; a valid pattern is Active until then.
     pub(crate) fn parse(raw: &str) -> Self {
         let raw = raw.trim().to_string();
         let cleaned = clean_input(&raw);
@@ -423,8 +424,8 @@ impl ProtectRules {
     }
 
     /// Add folders that work like path patterns: `(raw, absolute path)` pairs, used
-    /// for exclude entries whose folder does not exist (so they keep applying when
-    /// it is created). Not validated as patterns: any absolute path is fine.
+    /// for exclude entries without a usable folder (so they keep applying when it is
+    /// created). Not validated as patterns: any absolute path is fine.
     pub fn with_excluded_paths(
         mut self,
         paths: impl IntoIterator<Item = (String, PathBuf)>,

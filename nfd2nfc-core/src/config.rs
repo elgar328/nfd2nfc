@@ -105,7 +105,8 @@ pub struct PathEntry {
     pub raw: String,
     pub action: PathAction,
     pub canonical: Option<PathBuf>,
-    /// Device (`st_dev`) of the canonical folder; `None` while there is none.
+    /// Device (`st_dev`) of the canonical folder; `None` exactly when `canonical` is
+    /// `None`.
     pub dev: Option<u64>,
     pub status: PathStatus,
     /// Index of the less specific entry whose rule this entry changes.
@@ -223,6 +224,8 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    /// Short text for an error from loading the file (every caller passes a load
+    /// error, so `Io` means it could not be read).
     pub fn user_message(&self) -> &'static str {
         match self {
             ConfigError::Io(_) => "Failed to read config file",
@@ -560,12 +563,15 @@ pub enum Decision {
     Protected { entry: usize, pattern: String },
     /// Not watched because of an exclude entry.
     Excluded { entry: usize },
-    /// Kept because it is an entry's folder or contains one.
+    /// Kept because it is the folder of an entry (watch or exclude, despite the name)
+    /// or contains one; `entry` is the nearest such entry. Also the answer for a path
+    /// no entry covers that holds an entry's folder (an entry's own folder, or `/`):
+    /// that reason stays true if a watch covering it is added.
     ContainsWatchPath { entry: usize },
     /// Not converted: on another volume than the entry's folder (add it as its own
     /// entry to convert it).
     OtherVolume { entry: usize },
-    /// Not covered by any entry.
+    /// Not covered by any entry, and holds no entry's folder.
     NotWatched,
 }
 
@@ -816,7 +822,7 @@ fn write_atomic(
         return Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not writable (owned by another user or read-only); fix its owner or permissions",
+                "{} is not writable (read-only, owned by another user, or refused by an ACL, a file flag or a read-only volume); fix its owner or permissions",
                 target.display()
             ),
         )));
@@ -1004,15 +1010,17 @@ impl Config {
         ProtectRules::new(&self.protect)
     }
 
-    /// Protect rules the watcher works with: the patterns, plus exclude entries whose
-    /// folder does not exist, so that they still apply when it appears (until the
+    /// Protect rules the watcher works with: the patterns, plus exclude entries
+    /// without a usable folder (missing, not a directory, or not accessible), so that
+    /// they still apply when it appears (until the
     /// entries are checked again). Uses paths resolved earlier; no file system access.
     pub fn watch_protect_rules(&self) -> ProtectRules {
         self.protect_rules()
             .with_excluded_paths(self.missing_excludes().map(|(_, e, p)| (e.raw.clone(), p)))
     }
 
-    /// Exclude entries without a folder, with their index and the path they stand for.
+    /// Exclude entries without a usable folder, with their index and the path they
+    /// stand for.
     fn missing_excludes(&self) -> impl Iterator<Item = (usize, &PathEntry, PathBuf)> {
         self.paths.iter().enumerate().filter_map(|(i, e)| {
             if e.action != PathAction::Exclude || e.canonical.is_some() {

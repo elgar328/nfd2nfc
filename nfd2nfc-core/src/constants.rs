@@ -32,9 +32,10 @@ pub static HEARTBEAT_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
 pub static RUNNING_MARKER_PATH: LazyLock<PathBuf> =
     LazyLock::new(|| HEARTBEAT_PATH.with_file_name("running"));
 
-/// Times (unix seconds) of recent runs that ended without a clean stop. The watcher
-/// stops being started again after a few in a short time; starting it on purpose
-/// clears the list.
+/// Times (unix seconds) of the last runs that ended without a clean stop (at most
+/// 10). After three within ten minutes the watcher exits with 0 at start, so launchd
+/// does not start it again. Cleared after five minutes of running and whenever
+/// nfd2nfc (re)starts the service.
 pub static UNCLEAN_EXITS_PATH: LazyLock<PathBuf> =
     LazyLock::new(|| HEARTBEAT_PATH.with_file_name("unclean-exits"));
 
