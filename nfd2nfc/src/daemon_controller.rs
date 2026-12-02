@@ -157,6 +157,17 @@ pub fn read_heartbeat_info() -> Option<HeartbeatInfo> {
     HeartbeatInfo::parse(&text)
 }
 
+/// Whether the heartbeat file comes from a watcher of an older build, one that does
+/// not apply config changes by itself (an empty file, or one without a config hash).
+/// No file is not such a watcher: none runs, or one is stopping or starting.
+pub fn heartbeat_lacks_config_hash() -> bool {
+    lacks_config_hash(std::fs::read_to_string(&*HEARTBEAT_PATH).ok().as_deref())
+}
+
+fn lacks_config_hash(heartbeat: Option<&str>) -> bool {
+    heartbeat.is_some_and(|text| HeartbeatInfo::parse(text).is_none())
+}
+
 /// The watch folder a running watcher has been waiting to open for a while (macOS
 /// may be asking the user for access), if any. Call only while it is running:
 /// `read_heartbeat_info` waits a moment when there is no heartbeat file.
@@ -429,6 +440,13 @@ pub fn try_restart_watcher() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_a_heartbeat_without_config_hash_lacks_it() {
+        assert!(!lacks_config_hash(None));
+        assert!(lacks_config_hash(Some("")));
+        assert!(!lacks_config_hash(Some("3.0.0\nabc\n")));
+    }
 
     #[test]
     fn plist_restarts_only_after_a_failure() {
