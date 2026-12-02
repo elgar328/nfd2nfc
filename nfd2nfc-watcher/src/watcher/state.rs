@@ -6,7 +6,7 @@ use super::events::mark_dirty;
 use super::heartbeat::set_stream_down;
 use crate::fsevents::{EventStream, Root, Sink};
 use crate::resume;
-use crate::scanner::{Kind, ScanQueue};
+use crate::scanner::{Kind, ScanQueue, rescan_jobs};
 use log::{debug, error, info, warn};
 use nfd2nfc_core::config::{self, ActiveEntry, Config, PathAction};
 use nfd2nfc_core::constants::HEARTBEAT_PATH;
@@ -583,6 +583,27 @@ fn apply_config(
     }
 }
 
+/// Event ids wrapped around outside a replay (a replay is given up instead, see
+/// `check_replay`): events around the wrap may be lost, so the run cannot be resumed
+/// from and every watch path is rescanned. Once per stream.
+pub(super) fn check_ids_wrapped(active: &Active, queue: &ScanQueue) {
+    if active.replay.is_some() {
+        return;
+    }
+    let Some(stream) = &active.stream else {
+        return;
+    };
+    if !stream.progress().take_wrap() {
+        return;
+    }
+    warn!("File system event ids wrapped around. Rescanning watch paths.");
+    mark_dirty(&active.dirty, "event ids wrapped around");
+    let (_, rules) = queue.rules().snapshot();
+    for job in rescan_jobs(None, &rules) {
+        queue.request(job, Kind::Rescan);
+    }
+}
+
 /// Check the replay on each housekeeping run: finished, or time to give up.
 pub(super) fn check_replay(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
     let Some(replay) = &active.replay else {
@@ -849,6 +870,44 @@ mod tests {
         assert!(jobs.contains(&tree_b), "{jobs:?}");
         assert!(!active.stream_failed);
         assert!(active.stream.is_some());
+    }
+
+    #[test]
+    fn wrapped_ids_outside_a_replay_rescan_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let sink = test_sink();
+        let config = config_of(&[(dir.as_path(), PathAction::Watch)], &[]);
+        let mut active = empty_active(0);
+        jobs_after_apply(&mut active, config.clone(), &sink);
+        let new_queue = || ScanQueue::new(Arc::new(RulesCell::new(ScanRules::new(&config))));
+        let wrap = |active: &Active| {
+            let progress = active.stream.as_ref().unwrap().progress();
+            progress.ids_wrapped.store(true, Ordering::Release);
+        };
+
+        // During a replay, `check_replay` deals with it.
+        active.replay = Some(Replay {
+            started: Instant::now(),
+        });
+        wrap(&active);
+        let queue = new_queue();
+        check_ids_wrapped(&active, &queue);
+        assert!(queue.pending_jobs().is_empty());
+        assert!(!active.dirty.load(Ordering::Acquire));
+
+        active.replay = None;
+        let queue = new_queue();
+        check_ids_wrapped(&active, &queue);
+        assert!(active.dirty.load(Ordering::Acquire));
+        assert_eq!(
+            queue.pending_jobs(),
+            vec![format!("{:?}", ScanJob::Tree(dir.clone()))]
+        );
+        // Once per stream.
+        let queue = new_queue();
+        check_ids_wrapped(&active, &queue);
+        assert!(queue.pending_jobs().is_empty());
     }
 
     #[test]

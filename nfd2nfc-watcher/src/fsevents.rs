@@ -120,10 +120,20 @@ pub struct StreamProgress {
     pub history_done: AtomicBool,
     /// FSEvents reported that event ids wrapped around.
     pub ids_wrapped: AtomicBool,
+    /// The event loop has been told about the wrap (see `take_wrap`).
+    wrap_reported: AtomicBool,
     /// Still replaying history (events are historical).
     history_active: AtomicBool,
     /// The stream was given up: ignore everything it still delivers.
     abandoned: AtomicBool,
+}
+
+impl StreamProgress {
+    /// Whether event ids wrapped around and the event loop has not been told yet
+    /// (true once per stream).
+    pub fn take_wrap(&self) -> bool {
+        self.ids_wrapped.load(Ordering::Acquire) && !self.wrap_reported.swap(true, Ordering::AcqRel)
+    }
 }
 
 struct Context {
@@ -139,6 +149,13 @@ extern "C" fn release_context(info: *const c_void) {
     // SAFETY: `info` is the Box created in `start`, released exactly once by FSEvents
     // when the stream is released, after the last callback.
     unsafe { drop(Box::from_raw(info as *mut Context)) };
+}
+
+/// Whether an event was handled before: a path event up to `handled_through`, unless
+/// event ids wrapped around since (smaller ids are new then). Notices (dropped events,
+/// a changed root, wrapped ids) are always kept.
+fn already_handled(flags: u32, id: u64, handled_through: u64, wrapped: bool) -> bool {
+    flags & (IDS_WRAPPED | ROOT_CHANGED | DROPPED) == 0 && !wrapped && id <= handled_through
 }
 
 extern "C" fn callback(
@@ -182,8 +199,8 @@ extern "C" fn callback(
             progress.history_done.store(true, Ordering::Release);
             continue;
         }
-        // Notices (dropped events, a changed root) are always kept.
-        if flags[i] & (IDS_WRAPPED | ROOT_CHANGED | DROPPED) == 0 && ids[i] <= ctx.handled_through {
+        let wrapped = progress.ids_wrapped.load(Ordering::Acquire);
+        if already_handled(flags[i], ids[i], ctx.handled_through, wrapped) {
             continue;
         }
         // Only real path events count towards the resume point.
@@ -519,6 +536,23 @@ mod tests {
         // Our own renames are dropped, unless the record also reports a creation.
         assert!(!f(&format!("/w/{nfd}"), RENAMED | OWN_EVENT));
         assert!(f("/w/folder", CREATED | IS_DIR | OWN_EVENT));
+    }
+
+    #[test]
+    fn already_handled_until_ids_wrap() {
+        assert!(already_handled(CREATED, 5, 10, false));
+        assert!(!already_handled(CREATED, 11, 10, false));
+        // After a wrap, small ids are new events.
+        assert!(!already_handled(CREATED, 5, 10, true));
+        // Notices always pass.
+        for notice in [MUST_SCAN_SUBDIRS, ROOT_CHANGED, IDS_WRAPPED] {
+            assert!(!already_handled(notice, 5, 10, false));
+        }
+        let progress = StreamProgress::default();
+        assert!(!progress.take_wrap());
+        progress.ids_wrapped.store(true, Ordering::Release);
+        assert!(progress.take_wrap());
+        assert!(!progress.take_wrap());
     }
 
     /// Collect events until `pred` holds or the timeout passes.

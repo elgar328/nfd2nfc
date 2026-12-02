@@ -29,8 +29,8 @@ use nfd2nfc_core::config::ActiveEntry;
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL};
 use nfd2nfc_core::scan::{RulesCell, ScanRules, rules_fingerprint, with_inodes};
 use state::{
-    Active, Apply, Background, Loaded, Replay, abort_replay, check_replay, handle_background,
-    log_watch_summary, retry_stream, start_full_scan, stream_down, watch_roots,
+    Active, Apply, Background, Loaded, Replay, abort_replay, check_ids_wrapped, check_replay,
+    handle_background, log_watch_summary, retry_stream, start_full_scan, stream_down, watch_roots,
 };
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -120,7 +120,8 @@ async fn or_stop<T>(
 }
 
 /// Regular work that does not wait for events: count a loop tick (the heartbeat stops
-/// when they stop), rescan after events were dropped, and check the history replay.
+/// when they stop), rescan after events were dropped or event ids wrapped, and check
+/// the history replay.
 /// Runs on every debounce tick and at least every `HOUSEKEEPING_INTERVAL`.
 fn housekeeping(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
     loop_tick();
@@ -134,6 +135,7 @@ fn housekeeping(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
         }
     }
     check_replay(active, queue, sink);
+    check_ids_wrapped(active, queue);
 }
 
 /// Read the config file again off the event loop; the result comes back as
