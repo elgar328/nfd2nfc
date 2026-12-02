@@ -11,8 +11,8 @@
 //! # Adding version N+1
 //! 1. Leave `vN.rs` as it is and add `vN+1.rs` with the new types and a `parse`.
 //! 2. Add `vN::File::upgrade(self) -> vN+1::File`.
-//! 3. In [`parse`], make every older version upgrade through each step up to N+1,
-//!    and add an arm that parses N+1 directly.
+//! 3. Add the new type to `Parsed` and an arm in `parse_only` that parses N+1. In
+//!    [`parse`], make every older version upgrade through each step up to N+1.
 //! 4. Bump [`CURRENT_VERSION`] and point [`Current`] at the new type, then update the
 //!    model conversion and the writer in `config.rs`.
 //! 5. Add a fixture for the new version and keep the old fixtures passing.
@@ -97,9 +97,15 @@ fn has_legacy_mode(table: &toml::Table) -> bool {
         })
 }
 
-/// Parse config text of any supported version and upgrade it to the current one.
-/// Returns the current-version file and the version it was written in.
-pub(super) fn parse(content: &str) -> Result<(Current, u32), ConfigError> {
+/// A file of a supported version, parsed but not upgraded.
+enum Parsed {
+    V2(v2::File),
+    V3(v3::File),
+}
+
+/// Parse config text of any supported version without upgrading it (an upgrade from
+/// 2.x reads the file system).
+fn parse_only(content: &str) -> Result<(Parsed, u32), ConfigError> {
     let table: toml::Table = toml::from_str(content).map_err(|e| {
         // A newer version's file that no longer parses must still never be replaced.
         match declared_version(content) {
@@ -108,11 +114,28 @@ pub(super) fn parse(content: &str) -> Result<(Current, u32), ConfigError> {
         }
     })?;
     let version = detect_version(&table)?;
-    let current = match version {
-        2 => v2::File::parse(content)?.upgrade(),
-        3 => v3::File::parse(content)?,
+    let parsed = match version {
+        2 => Parsed::V2(v2::File::parse(content)?),
+        3 => Parsed::V3(v3::File::parse(content)?),
         v if v > CURRENT_VERSION => return Err(ConfigError::TooNew(v.into())),
         v => return Err(ConfigError::UnsupportedVersion(v)),
+    };
+    Ok((parsed, version))
+}
+
+/// The version `content` was written in, checked as fully as [`parse`] checks it
+/// (the same errors), without upgrading it.
+pub(super) fn version(content: &str) -> Result<u32, ConfigError> {
+    parse_only(content).map(|(_, version)| version)
+}
+
+/// Parse config text of any supported version and upgrade it to the current one.
+/// Returns the current-version file and the version it was written in.
+pub(super) fn parse(content: &str) -> Result<(Current, u32), ConfigError> {
+    let (parsed, version) = parse_only(content)?;
+    let current = match parsed {
+        Parsed::V2(file) => file.upgrade(),
+        Parsed::V3(file) => file,
     };
     Ok((current, version))
 }
@@ -211,6 +234,32 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// `version` gives what `parse` gives, errors included.
+    #[test]
+    fn version_agrees_with_parse() {
+        for text in [
+            include_str!("fixtures/v2_basic.toml"),
+            include_str!("fixtures/v2_duplicates.toml"),
+            include_str!("fixtures/v3_unversioned.toml"),
+            include_str!("fixtures/v3_basic.toml"),
+            "",
+            "config_version = 99",
+            "config_version = 2",
+            "config_version = 3.5",
+            "config_version = 4\nbad =\n",
+            "bad =",
+            "[[paths]]\npath = \"/a\"\naction = \"bogus\"\n",
+            "[[paths]]\npath = \"/a\"\naction = \"watch\"\nmode = \"bogus\"\n",
+        ] {
+            assert_eq!(
+                format!("{:?}", version(text)),
+                format!("{:?}", parse(text).map(|(_, v)| v)),
+                "{text}"
+            );
+        }
+        assert!(version("[[paths]]\npath = \"/a\"\naction = \"bogus\"\n").is_err());
     }
 
     #[test]

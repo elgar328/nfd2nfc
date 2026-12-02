@@ -1080,9 +1080,10 @@ impl Config {
         let existing = read_existing(path)?;
         let suffix = match existing.as_deref().map(std::str::from_utf8) {
             None => None,
-            Some(Ok(text)) => match versions::parse(text) {
+            // Checked without upgrading it: only its version is needed.
+            Some(Ok(text)) => match versions::version(text) {
                 Err(ConfigError::TooNew(v)) => return Err(ConfigError::TooNew(v)),
-                Ok((_, from)) if from < CURRENT_VERSION => Some(format!(".v{from}.bak")),
+                Ok(from) if from < CURRENT_VERSION => Some(format!(".v{from}.bak")),
                 Ok(_) => None,
                 Err(_) => Some(INVALID.to_string()),
             },
