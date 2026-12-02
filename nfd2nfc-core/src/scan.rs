@@ -333,12 +333,22 @@ pub fn run(job: ScanJob, cell: &RulesCell, opts: ScanOptions, ctl: &dyn WalkCont
     }
 }
 
-/// Watch entries strictly inside `dir`, each scanned by its own job.
+/// Watch entries strictly inside `dir`, each scanned by its own job. Entries inside
+/// another watch entry below `dir` are left to that entry's tree job, which returns
+/// them in turn.
 fn nested_jobs(dir: &Path, rules: &ScanRules) -> Vec<ScanJob> {
+    let inside = |p: &Path, d: &Path| p != d && p.starts_with(d);
+    let under_nested_watch = |e: &ActiveEntry| {
+        rules.entries.iter().any(|w| {
+            w.action == PathAction::Watch
+                && inside(&w.canonical, dir)
+                && inside(&e.canonical, &w.canonical)
+        })
+    };
     rules
         .entries
         .iter()
-        .filter(|e| e.canonical != dir && e.canonical.starts_with(dir))
+        .filter(|e| inside(&e.canonical, dir) && !under_nested_watch(e))
         .filter_map(job_for_entry)
         .collect()
 }
@@ -987,6 +997,42 @@ mod tests {
         );
         assert_eq!(stats.converted, 1);
         assert_eq!(nfd_names(&root).len(), 1);
+    }
+
+    /// A tree job returns the entries nested in it, but not those inside another
+    /// nested watch entry (that entry's job returns them).
+    #[test]
+    fn nested_jobs_stop_at_nested_watch_entries() {
+        let w = Path::new("/w");
+        let cell = rules(
+            &[
+                (w, Watch),
+                (&w.join("a"), Watch),
+                (&w.join("a/b"), Watch),
+                (&w.join("ex"), Exclude),
+                (&w.join("ex/w"), Watch),
+                (&w.join("top"), WatchTopLevel),
+                (&w.join("top/x/w"), Watch),
+            ],
+            &[],
+        );
+        let (_, r) = cell.snapshot();
+        let dirs = |dir: &str| -> Vec<String> {
+            let mut v: Vec<String> = nested_jobs(Path::new(dir), &r)
+                .iter()
+                .map(|j| {
+                    format!(
+                        "{}{}",
+                        if j.is_tree() { "T" } else { "C" },
+                        j.dir().display()
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(dirs("/w"), ["C/w/top", "T/w/a", "T/w/ex/w", "T/w/top/x/w"]);
+        assert_eq!(dirs("/w/a"), ["T/w/a/b"]);
     }
 
     #[test]
