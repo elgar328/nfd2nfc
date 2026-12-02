@@ -1,6 +1,6 @@
 use nfd2nfc_core::constants::NFD2NFC_SERVICE_LABEL;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use unicode_normalization::UnicodeNormalization;
 
 /// Log entry with timestamp and message
@@ -105,9 +105,25 @@ pub fn get_log_history(duration: &str) -> Result<Vec<LogEntry>, String> {
         ])
         .output()
         .map_err(|e| format!("Failed to execute log show command: {}", e))?;
+    history_from_output(&output)
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.lines().filter_map(extract_log_entry).collect())
+/// The entries `log show` printed. A failed run is an error only when it printed no
+/// entries: whatever it did print is kept (the TUI shows it rather than nothing).
+fn history_from_output(output: &Output) -> Result<Vec<LogEntry>, String> {
+    let entries: Vec<LogEntry> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(extract_log_entry)
+        .collect();
+    if !output.status.success() && entries.is_empty() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("log show failed ({})", output.status)
+        } else {
+            err
+        });
+    }
+    Ok(entries)
 }
 
 /// A running `log stream` of the watcher's messages. Dropping it ends the `log`
@@ -142,5 +158,48 @@ impl Drop for LogStream {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    const LINE: &str = r#"{"timestamp":"2026-12-02 11:23:45.123456+0900","messageType":"Default","eventMessage":"hello"}"#;
+
+    #[test]
+    fn failed_log_show_is_an_error() {
+        let err = history_from_output(&output(
+            64,
+            "",
+            "log: --last parameter must be <num>[s|m|h|d]\n",
+        ))
+        .unwrap_err();
+        assert_eq!(err, "log: --last parameter must be <num>[s|m|h|d]");
+        let err = history_from_output(&output(1, "", "")).unwrap_err();
+        assert!(err.starts_with("log show failed"), "{err}");
+    }
+
+    #[test]
+    fn entries_of_a_failed_run_are_kept() {
+        let entries = history_from_output(&output(1, LINE, "partial")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "hello");
+    }
+
+    #[test]
+    fn no_entries_is_not_an_error() {
+        let entries = history_from_output(&output(0, r#"{"count":0,"finished":1}"#, "")).unwrap();
+        assert!(entries.is_empty());
     }
 }
