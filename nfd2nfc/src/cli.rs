@@ -458,7 +458,7 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
                 println!("Watcher is not running.");
                 return Ok(());
             }
-            daemon_controller::try_stop_watcher()
+            daemon_controller::stop_watcher()
                 .map_err(|e| format!("Failed to stop watcher: {}", e))?;
             println!("Watcher stopped.");
         }

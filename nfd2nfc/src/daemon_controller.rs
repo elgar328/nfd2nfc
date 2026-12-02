@@ -299,22 +299,26 @@ fn migrate_legacy_plist() -> Result<bool, String> {
         return Ok(false);
     }
 
+    // The new plist first: without a watcher binary to run, the legacy service is
+    // left as it is rather than removed with nothing to replace it.
+    let content = plist_content()?;
+
     // Unload the legacy service (ignore errors — it may not be loaded).
     let _ = bootout_service("homebrew.mxcl.nfd2nfc");
 
     // Delete the legacy plist file.
     let _ = std::fs::remove_file(&*LEGACY_PLIST_PATH);
 
-    // Generate new plist and load it.
-    generate_plist()?;
+    write_plist(&content)?;
     load_service("load migrated service")?;
 
     Ok(true)
 }
 
-/// Whether to reload the service when the TUI or CLI starts: only a running watcher,
-/// and only if its plist changed or it is another version (one from before watchers
-/// restarted themselves on a replaced binary). A stopped watcher stays stopped.
+/// Whether `ensure_plist_up_to_date` reloads the service (TUI start, CLI `watcher
+/// start`/`restart`): only a running watcher, and only if its plist changed or it is
+/// another version (one from before watchers restarted themselves on a replaced
+/// binary). A stopped watcher stays stopped.
 fn reload_needed(plist_changed: bool, running: bool, running_version: Option<&str>) -> bool {
     running && (plist_changed || running_version != Some(env!("CARGO_PKG_VERSION")))
 }
@@ -342,7 +346,12 @@ pub fn ensure_plist_up_to_date() -> Result<bool, String> {
             write_plist(&content)?;
         }
         let running = check_watcher_status();
-        let running_version = read_heartbeat_info().map(|info| info.version);
+        // Only a running watcher's version matters (`read_heartbeat_info` waits a
+        // moment when there is no heartbeat file).
+        let running_version = running
+            .then(read_heartbeat_info)
+            .flatten()
+            .map(|info| info.version);
         if reload_needed(changed, running, running_version.as_deref()) {
             // `load_service` removes the running service itself. Not stopped with
             // `unload_watcher_service` first: that disables auto-start, and quitting
@@ -385,12 +394,18 @@ pub fn try_start_watcher() -> Result<(), String> {
     launch_watcher_and_confirm()
 }
 
-/// Stop the watcher and disable auto-start.
+/// Stop the watcher and disable auto-start; an error if there is no watcher to stop
+/// (see `watcher_present`).
 pub fn try_stop_watcher() -> Result<(), String> {
     if !watcher_present() {
         return Err("Watcher service is not running".to_string());
     }
+    stop_watcher()
+}
 
+/// Stop the watcher and disable auto-start, for a caller that has checked
+/// `watcher_present` itself.
+pub fn stop_watcher() -> Result<(), String> {
     unload_watcher_service()?;
     let _ = std::fs::remove_file(&*HEARTBEAT_PATH);
     Ok(())
