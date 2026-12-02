@@ -410,6 +410,14 @@ fn added_paths_are_normalized() {
     assert_eq!(added["added"]["status"], "active");
     let err = home.fails(&["config", "add", "~/real"]);
     assert!(err.contains("Path already configured"), "{err}");
+
+    // Extra slashes after `~` stay inside the home folder.
+    let added = home.json(&["config", "add", "~//w", "--dry-run", "--json"]);
+    assert_eq!(added["would_add"]["path"], "~/w");
+    let err = home.fails(&["config", "add", "~//u"]);
+    assert!(err.contains("Path already configured as #2: ~/u"), "{err}");
+    let checked = home.json(&["config", "check", "~//probe", "--json"]);
+    assert_eq!(checked[0]["path"], "~/probe");
 }
 
 #[test]

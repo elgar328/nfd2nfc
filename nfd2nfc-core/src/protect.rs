@@ -825,6 +825,11 @@ mod tests {
         assert_eq!(p.kind, Some(PatternKind::Path));
         let home_key = path_key(&fs::canonicalize(&*HOME_DIR).unwrap());
         assert_eq!(p.key, home_key);
+        // Extra slashes stay inside the home folder.
+        assert_eq!(
+            ProtectPattern::new("~//Library").key,
+            ProtectPattern::new("~/Library").key
+        );
     }
 
     // --- sorting and defaults ---

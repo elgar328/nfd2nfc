@@ -5,7 +5,8 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         HOME_DIR.clone()
     } else if let Some(stripped) = path.strip_prefix("~/") {
-        HOME_DIR.join(stripped)
+        // Extra slashes after `~` do not make the rest absolute ("~//a" is "~/a").
+        HOME_DIR.join(stripped.trim_start_matches('/'))
     } else {
         PathBuf::from(path)
     }
@@ -216,6 +217,9 @@ mod tests {
         assert_eq!(expand_tilde("~"), *HOME_DIR);
         assert_eq!(expand_tilde("~/a"), HOME_DIR.join("a"));
         assert_eq!(expand_tilde("~a"), PathBuf::from("~a"));
+        assert_eq!(expand_tilde("~//a"), HOME_DIR.join("a"));
+        assert_eq!(expand_tilde("~///a/b"), HOME_DIR.join("a/b"));
+        assert!(expand_tilde("~//").starts_with(&*HOME_DIR));
         assert_eq!(abbreviate_home_path(&HOME_DIR), "~");
         assert_eq!(abbreviate_home_path(&HOME_DIR.join("a")), "~/a");
     }
