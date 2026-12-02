@@ -332,6 +332,15 @@ fn get_watcher_binary_from_plist() -> (Option<String>, Option<String>, bool) {
 /// launchd label of the one-off FDA check job.
 const FDA_CHECK_LABEL: &str = "nfd2nfc-fda-check";
 
+/// Remove the FDA check job from launchd (errors ignored: it may not exist).
+fn remove_fda_job() {
+    let _ = ProcessCommand::new("launchctl")
+        .args(["remove", FDA_CHECK_LABEL])
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+}
+
 /// Check FDA by running the watcher binary with --check-fda, submitted through
 /// launchctl so that it does not inherit the terminal's TCC permissions.
 fn check_fda_via_watcher(watcher_path: &Option<String>) -> &'static str {
@@ -340,12 +349,8 @@ fn check_fda_via_watcher(watcher_path: &Option<String>) -> &'static str {
         _ => return "unknown",
     };
 
-    // Clean up any leftover label from previous run
-    let _ = ProcessCommand::new("launchctl")
-        .args(["remove", FDA_CHECK_LABEL])
-        .stderr(Stdio::null())
-        .stdout(Stdio::null())
-        .status();
+    // Clean up any leftover job from a previous run.
+    remove_fda_job();
 
     // Submit via launchd (doesn't inherit terminal TCC)
     let submit_status = ProcessCommand::new("launchctl")
@@ -361,26 +366,11 @@ fn check_fda_via_watcher(watcher_path: &Option<String>) -> &'static str {
 
     // Poll for completion (max 1 second, 50ms intervals)
     let result = poll_fda_result();
-
-    // Clean up
-    let _ = ProcessCommand::new("launchctl")
-        .args(["remove", FDA_CHECK_LABEL])
-        .stderr(Stdio::null())
-        .stdout(Stdio::null())
-        .status();
-
+    remove_fda_job();
     result
 }
 
-/// Poll launchctl list for the FDA check job's exit code.
-/// Output format:
-/// ```
-/// {
-///     "PID" = 12345;             ← present only while running
-///     "LastExitStatus" = 0;      ← present after completion
-///     ...
-/// };
-/// ```
+/// Poll `launchctl list` for the FDA check job's result (see `parse_fda_status`).
 fn poll_fda_result() -> &'static str {
     let max_attempts = 20; // 20 * 50ms = 1 second
     for _ in 0..max_attempts {
@@ -392,40 +382,52 @@ fn poll_fda_result() -> &'static str {
             .stderr(Stdio::null())
             .output()
         {
-            Ok(o) => o,
-            Err(_) => continue,
+            Ok(o) if o.status.success() => o,
+            _ => continue,
         };
-
-        if !output.status.success() {
-            continue;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-
-        // Still running if PID is present
-        if stdout.contains("\"PID\"") {
-            continue;
-        }
-
-        // Parse: "LastExitStatus" = 0;
-        for line in stdout.lines() {
-            if line.contains("\"LastExitStatus\"")
-                && let Some(value) = line.split('=').nth(1)
-            {
-                // launchd stores exit status left-shifted by 8 bits
-                // (e.g., 256 = exit code 1)
-                let raw = value.trim().trim_end_matches(';').trim();
-                let code = raw.parse::<i32>().map(|n| n >> 8).unwrap_or(-1);
-                return match code {
-                    0 => "granted",
-                    1 => "not granted",
-                    _ => "unknown",
-                };
-            }
+        if let Some(result) = parse_fda_status(&String::from_utf8_lossy(&output.stdout)) {
+            return result;
         }
     }
 
     "unknown"
+}
+
+/// The FDA check's result from `launchctl list <label>` output, or `None` while it
+/// has not finished. Output format:
+/// ```text
+/// {
+///     "PID" = 12345;             ← present only while running
+///     "LastExitStatus" = 256;    ← present after completion
+///     ...
+/// };
+/// ```
+/// `LastExitStatus` is a wait status: the exit code shifted left by 8 bits (256 =
+/// exit code 1), or the signal number in the low bits if the check was killed.
+fn parse_fda_status(list: &str) -> Option<&'static str> {
+    if list.contains("\"PID\"") {
+        return None;
+    }
+    let raw: i32 = list
+        .lines()
+        .find(|line| line.contains("\"LastExitStatus\""))?
+        .split('=')
+        .nth(1)?
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .parse()
+        .ok()?;
+    Some(if raw & 0x7f != 0 {
+        // Killed by a signal: the check did not finish.
+        "unknown"
+    } else {
+        match raw >> 8 {
+            0 => "granted",
+            1 => "not granted",
+            _ => "unknown",
+        }
+    })
 }
 
 // === Watcher ===
@@ -1501,6 +1503,26 @@ fn cmd_log_stream(json: bool) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fda_status_from_launchctl_list() {
+        let list = |body: &str| format!("{{\n\t\"Label\" = \"nfd2nfc-fda-check\";\n{body}}};\n");
+        // Still running, or no result yet.
+        assert_eq!(
+            parse_fda_status(&list("\t\"PID\" = 123;\n\t\"LastExitStatus\" = 0;\n")),
+            None
+        );
+        assert_eq!(parse_fda_status(&list("")), None);
+        let status =
+            |raw: &str| parse_fda_status(&list(&format!("\t\"LastExitStatus\" = {raw};\n")));
+        assert_eq!(status("0"), Some("granted"));
+        assert_eq!(status("256"), Some("not granted"));
+        assert_eq!(status("512"), Some("unknown"));
+        // Killed by a signal (SIGKILL, SIGSEGV): not a result.
+        assert_eq!(status("9"), Some("unknown"));
+        assert_eq!(status("11"), Some("unknown"));
+        assert_eq!(status("x"), None);
+    }
 
     #[test]
     fn log_entries_as_json() {
