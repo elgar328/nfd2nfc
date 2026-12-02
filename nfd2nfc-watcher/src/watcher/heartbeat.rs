@@ -58,6 +58,7 @@ pub(super) fn spawn_heartbeat_task(
     let heartbeat_dir = HEARTBEAT_PATH.parent().map(Path::to_path_buf);
     spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_ticks = LOOP_TICKS.load(Ordering::Relaxed);
         let mut last_move = Instant::now();
         let mut stalled = false;

@@ -25,7 +25,7 @@ use events::{
 };
 use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task, stop_heartbeat};
 use log::{debug, error, info, warn};
-use nfd2nfc_core::constants::CONFIG_PATH;
+use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL};
 use nfd2nfc_core::scan::{RulesCell, ScanRules, rules_fingerprint, with_inodes};
 use state::{
     Active, Apply, Background, Loaded, Replay, abort_replay, check_replay, handle_background,
@@ -41,6 +41,7 @@ use stop::shut_down;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinError, JoinHandle};
+use tokio::time::MissedTickBehavior;
 
 /// Maximum number of concurrent file event handler tasks.
 const MAX_CONCURRENT_TASKS: usize = 200;
@@ -56,6 +57,9 @@ impl Drop for ClearOnDrop {
         self.0.store(false, Ordering::Release);
     }
 }
+
+/// How often regular work runs while no events come in (see `housekeeping`).
+const HOUSEKEEPING_INTERVAL: Duration = HEARTBEAT_INTERVAL;
 
 /// How often the applied entries are checked against the disk (renamed or removed
 /// folders, a watch path that appeared).
@@ -81,6 +85,23 @@ async fn or_stop<T>(
         None => task.await,
     };
     result.ok()
+}
+
+/// Regular work that does not wait for events: count a loop tick (the heartbeat stops
+/// when they stop), rescan after events were dropped, and check the history replay.
+/// Runs on every debounce tick and at least every `HOUSEKEEPING_INTERVAL`.
+fn housekeeping(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
+    loop_tick();
+    if sink.overflow.swap(false, Ordering::AcqRel) {
+        warn!("Too many file system events at once. Rescanning watch paths.");
+        mark_dirty(&active.dirty, "file system events were dropped");
+        abort_replay(active, queue, sink, "too many events at once", true);
+        let (_, rules) = queue.rules().snapshot();
+        for job in rescan_jobs(None, &rules) {
+            queue.request(job, Kind::Rescan);
+        }
+    }
+    check_replay(active, queue, sink);
 }
 
 /// A task the watcher cannot do without (heartbeat, binary watchdog) panicked: exit
@@ -245,8 +266,9 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     // network volumes); their results come back here.
     let (bg_tx, mut bg_rx) = mpsc::channel::<Background>(4);
     let mut revalidate_timer = tokio::time::interval(REVALIDATE_INTERVAL);
+    // After a blocked loop, one revalidation, not one per missed tick.
+    revalidate_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     revalidate_timer.tick().await;
-    let mut revalidate_now = false;
     // One revalidation at a time; a request made while one runs is done right after.
     let revalidating = Arc::new(AtomicBool::new(false));
     let mut revalidate_again = false;
@@ -262,35 +284,36 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     };
 
     // Process events with debouncing to deduplicate rapid events on the same path.
+    // The debounce tick runs only while events are pending, so an idle watcher does
+    // not wake up for it; after a quiet spell the first tick is due at once (Skip), so
+    // the first event waits for nothing.
     let mut pending: HashMap<PathBuf, Seen> = HashMap::new();
     let mut debounce_timer = tokio::time::interval(DEBOUNCE_DURATION);
+    debounce_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // The rest of the regular work (see `housekeeping`) also runs without events.
+    let mut housekeeping_timer = tokio::time::interval(HOUSEKEEPING_INTERVAL);
+    housekeeping_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             Some(batch) = rx.recv() => {
-                revalidate_now |= batch.iter().any(|e| e.has(fsevents::ROOT_CHANGED));
+                // A watch root changed: check the entries now.
+                if batch.iter().any(|e| e.has(fsevents::ROOT_CHANGED)) {
+                    revalidate_timer.reset_immediately();
+                }
                 spawn_rescans(merge_batch(&mut pending, batch), &handling);
             }
-            _ = debounce_timer.tick() => {
-                loop_tick();
+            _ = debounce_timer.tick(), if !pending.is_empty() => {
+                housekeeping(&mut active, &queue, &sink);
                 let (_, rules) = queue.rules().snapshot();
-                if sink.overflow.swap(false, Ordering::AcqRel) {
-                    warn!("Too many file system events at once. Rescanning watch paths.");
-                    mark_dirty(&active.dirty, "file system events were dropped");
-                    abort_replay(&mut active, &queue, &sink, "too many events at once", true);
-                    for job in rescan_jobs(None, &rules) {
-                        queue.request(job, Kind::Rescan);
-                    }
-                }
                 let checks = pending
                     .drain()
                     .filter_map(|(path, seen)| process_path(path, seen, &rules, &handling))
                     .collect();
                 spawn_arrival_checks(checks, &handling);
-                check_replay(&mut active, &queue, &sink);
-                if std::mem::take(&mut revalidate_now) {
-                    revalidate_timer.reset_immediately();
-                }
+            }
+            _ = housekeeping_timer.tick() => {
+                housekeeping(&mut active, &queue, &sink);
             }
             _ = config_changed.notified() => {
                 let tx = bg_tx.clone();

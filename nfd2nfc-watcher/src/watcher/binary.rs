@@ -142,6 +142,7 @@ pub(super) fn spawn_binary_watchdog(
     };
     Some(spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut check = BinaryCheck::new(start);
         loop {
             interval.tick().await;
