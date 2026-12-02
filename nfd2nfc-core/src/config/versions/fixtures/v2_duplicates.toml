@@ -1,5 +1,6 @@
-# Written by nfd2nfc 2.x. For one path 2.x applied the first entry's action, and
-# among entries with that action the recursive one: here the third entry.
+# Written by nfd2nfc 2.x. For one folder 2.x applied the first entry's action, and
+# among entries with that action the recursive one: here the fourth entry. The
+# other entries for that folder had no effect and are dropped when upgrading.
 [[paths]]
 path = "/nonexistent/d"
 action = "watch"

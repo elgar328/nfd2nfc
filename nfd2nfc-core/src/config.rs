@@ -1731,26 +1731,48 @@ action = "watch_top_level"
     }
 
     #[test]
-    fn v2_duplicate_paths_keep_the_recursive_watch() {
+    fn v2_duplicate_paths_keep_only_the_applied_entry() {
+        use std::os::unix::fs::symlink;
         let temp = TempDir::new().unwrap();
         let dir = fs::canonicalize(temp.path()).unwrap();
-        let text = format!(
-            "[[paths]]\npath = \"{0}\"\naction = \"watch\"\nmode = \"children\"\n\n\
-             [[paths]]\npath = \"{0}\"\naction = \"watch\"\nmode = \"recursive\"\n",
-            dir.display()
-        );
+        fs::create_dir(dir.join("Real")).unwrap();
+        fs::create_dir(dir.join("Top")).unwrap();
+        symlink(dir.join("Real"), dir.join("Link")).unwrap();
+        let entry = |path: &str, action: &str, mode: &str| {
+            format!(
+                "[[paths]]\npath = \"{}/{path}\"\naction = \"{action}\"\nmode = \"{mode}\"\n\n",
+                dir.display()
+            )
+        };
+        let text = [
+            // One folder by two names: the first entry's action (ignore) won in 2.x.
+            entry("Real", "ignore", "recursive"),
+            entry("Link", "watch", "recursive"),
+            // One folder by two spellings: of the watch entries, the recursive one.
+            entry("Top", "watch", "children"),
+            entry("./Top/", "watch", "recursive"),
+            entry("Top", "ignore", "recursive"),
+        ]
+        .concat();
         let (config, version) = parse_config_text(&text).unwrap();
         assert_eq!(version, 2);
-        assert_eq!(config.paths[0].action, Watch);
-        assert_eq!(config.paths[0].status, PathStatus::Active);
-        assert_eq!(config.paths[1].action, WatchTopLevel);
-        assert_eq!(config.paths[1].status, PathStatus::Duplicate(0));
-        let deep = dir.join("a/b");
-        assert!(should_convert(
-            &deep,
-            &config.active_entries(),
-            &ProtectRules::empty()
-        ));
+        let paths: Vec<(String, PathAction, PathStatus)> = config
+            .paths
+            .iter()
+            .map(|e| (e.raw.clone(), e.action, e.status))
+            .collect();
+        let raw = |name: &str| format!("{}/{name}", dir.display());
+        assert_eq!(
+            paths,
+            [
+                (raw("Real"), Exclude, PathStatus::Active),
+                (raw("./Top/"), Watch, PathStatus::Active),
+            ]
+        );
+        let none = ProtectRules::empty();
+        let active = config.active_entries();
+        assert!(!should_convert(&dir.join("Real/x"), &active, &none));
+        assert!(should_convert(&dir.join("Top/a/b"), &active, &none));
     }
 
     #[test]

@@ -199,7 +199,7 @@ mode = "recursive"
     }
 
     #[test]
-    fn v2_duplicates_keep_the_applied_entry_first() {
+    fn v2_duplicates_keep_only_the_applied_entry() {
         let (file, _) = parse(include_str!("fixtures/v2_duplicates.toml")).unwrap();
         let paths: Vec<(&str, v3::Action)> = file
             .paths
@@ -209,10 +209,8 @@ mode = "recursive"
         assert_eq!(
             paths,
             [
-                ("/nonexistent/d/", v3::Action::Watch),
-                ("/nonexistent/d", v3::Action::WatchTopLevel),
                 ("/nonexistent/o", v3::Action::Watch),
-                ("/nonexistent/d", v3::Action::Exclude),
+                ("/nonexistent/d/", v3::Action::Watch),
             ]
         );
     }
