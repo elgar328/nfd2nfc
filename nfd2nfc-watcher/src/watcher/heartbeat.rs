@@ -64,6 +64,10 @@ pub(super) fn spawn_heartbeat_task(
         let mut stalled = false;
         loop {
             interval.tick().await;
+            // Also while stalled, when nothing below reads it.
+            if STOPPING.load(Ordering::Acquire) {
+                return;
+            }
             let ticks = LOOP_TICKS.load(Ordering::Relaxed);
             // Waiting to open a watch folder (also at startup, before the loop runs) is
             // not a stall: the heartbeat goes on and tells what the wait is for.
