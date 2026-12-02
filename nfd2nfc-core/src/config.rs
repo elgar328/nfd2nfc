@@ -1671,6 +1671,25 @@ mod tests {
         );
     }
 
+    /// A missing exclude typed with the `/System/Volumes/Data` prefix stands for the
+    /// short form, which events use.
+    #[test]
+    fn missing_exclude_in_long_form_uses_the_short_form() {
+        let temp = TempDir::new().unwrap();
+        let short = fs::canonicalize(temp.path()).unwrap();
+        let long = Path::new("/System/Volumes/Data").join(short.strip_prefix("/").unwrap());
+        if !long.exists() {
+            return;
+        }
+        let entry = PathEntry::new(long.join("missing"), Exclude);
+        assert_eq!(entry.canonical, None);
+        assert_eq!(entry.missing_path, Some(short.join("missing")));
+        assert_eq!(
+            resolve_check_path(&long.join("missing/x").to_string_lossy()),
+            short.join("missing/x")
+        );
+    }
+
     #[test]
     fn check_paths_keep_the_last_component() {
         use std::os::unix::fs::symlink;

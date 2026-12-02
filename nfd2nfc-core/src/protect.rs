@@ -163,35 +163,42 @@ pub(crate) fn norm(s: &str) -> String {
 /// Components are handled one at a time: `.` is dropped and `..` removes the last
 /// component of the path built so far, which is canonical while it exists (so a
 /// `..` after a symlink goes to the parent of its target, as the kernel would).
+/// A path the kernel cannot resolve does not exist, even where a `..` leads back
+/// into existing folders (`/a/missing/..` fails with ENOENT). The existing part is
+/// given in its firmlink form (`/Users` for `/System/Volumes/Data/Users`).
 pub(crate) fn resolve_path(path: &Path) -> (PathBuf, bool) {
     if let Ok(c) = fs::canonicalize(path) {
         return (prefer_firmlink_path(c), true);
     }
-    let mut out = PathBuf::new();
-    // Whether `out` exists; it is then canonical.
-    let mut exists = true;
+    // `base`: the canonical folder reached so far (it exists). `tail`: the
+    // components from the first one that does not exist on.
+    let mut base = PathBuf::new();
+    let mut tail = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+            Component::Prefix(_) | Component::RootDir => base.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
-                if !exists {
-                    exists = fs::symlink_metadata(&out).is_ok();
+                if !tail.pop() {
+                    base.pop();
                 }
             }
-            Component::Normal(name) => {
-                out.push(name);
-                if exists {
-                    match fs::canonicalize(&out) {
-                        Ok(c) => out = c,
-                        Err(_) => exists = false,
-                    }
+            Component::Normal(name) if tail.as_os_str().is_empty() => {
+                match fs::canonicalize(base.join(name)) {
+                    Ok(c) => base = c,
+                    Err(_) => tail.push(name),
                 }
             }
+            Component::Normal(name) => tail.push(name),
         }
     }
-    (prefer_firmlink_path(out), exists)
+    // Shortened only now: a `..` after a long-form path stays on the data volume
+    // (`/System/Volumes/Data/Users/..` is `/System/Volumes/Data`, not `/`).
+    let mut out = prefer_firmlink_path(base);
+    if !tail.as_os_str().is_empty() {
+        out.push(&tail);
+    }
+    (out, false)
 }
 
 /// Split a path into normalized components (root and `.` components are dropped).
@@ -813,10 +820,42 @@ mod tests {
             resolve_path(Path::new("/nonexistent-nfd2nfc-xyz/../tmp/nfd2nfc-missing")),
             (tmp.join("nfd2nfc-missing"), false)
         );
+        // The kernel does not resolve these (ENOENT), though the key is that of /tmp.
         assert_eq!(
             resolve_path(Path::new("/nonexistent-nfd2nfc-xyz/../tmp")),
-            (tmp, true)
+            (tmp.clone(), false)
         );
+        let (back, exists) = resolve_path(Path::new("/tmp/nonexistent-nfd2nfc-xyz/.."));
+        assert_eq!(back.as_os_str(), tmp.as_os_str(), "no trailing slash");
+        assert!(!exists);
+        assert_eq!(resolve_path(Path::new("/tmp/../tmp")), (tmp, true));
+    }
+
+    #[test]
+    fn missing_long_form_paths_use_the_short_form() {
+        if Path::new("/System/Volumes/Data/private/tmp").exists() {
+            assert_eq!(
+                resolve_path(Path::new(
+                    "/System/Volumes/Data/private/tmp/nonexistent-nfd2nfc-xyz/x"
+                )),
+                (
+                    PathBuf::from("/private/tmp/nonexistent-nfd2nfc-xyz/x"),
+                    false
+                )
+            );
+        }
+        // `..` goes up on the data volume: its `usr` is not the system `/usr`.
+        if Path::new("/System/Volumes/Data/usr").exists() {
+            assert_eq!(
+                resolve_path(Path::new(
+                    "/System/Volumes/Data/private/tmp/nonexistent-nfd2nfc-xyz/../../../usr/nonexistent-nfd2nfc"
+                )),
+                (
+                    PathBuf::from("/System/Volumes/Data/usr/nonexistent-nfd2nfc"),
+                    false
+                )
+            );
+        }
     }
 
     #[test]
