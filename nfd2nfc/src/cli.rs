@@ -712,8 +712,8 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                     ("protected", Some(*entry), Some(pattern.clone()))
                 }
                 Decision::Excluded { entry } => ("excluded", Some(*entry), None),
-                Decision::ContainsWatchPath { entry } => {
-                    ("contains_watch_path", Some(*entry), None)
+                Decision::ContainsEntryPath { entry } => {
+                    ("contains_entry_path", Some(*entry), None)
                 }
                 Decision::OtherVolume { entry } => ("other_volume", Some(*entry), None),
                 Decision::NotWatched => ("not_watched", None, None),
@@ -748,7 +748,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                 Decision::Excluded { entry } => {
                     format!("excluded ({})", entry_label(&config, *entry))
                 }
-                Decision::ContainsWatchPath { entry } => format!(
+                Decision::ContainsEntryPath { entry } => format!(
                     "not renamed: it is or contains a configured path ({})",
                     entry_label(&config, *entry)
                 ),

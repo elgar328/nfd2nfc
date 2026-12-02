@@ -197,7 +197,7 @@ fn parent_or_dot(path: &Path) -> &Path {
 /// Whether `path` names a folder by where it leads rather than by a name of its own:
 /// `/`, `.`, `..`, or ending in `/..`, `/` or `/.`. `Path` drops a trailing `/` and
 /// `/.` (`file_name` of `link/` is `link`), while the kernel follows a symlink there.
-fn leads_to_folder(path: &Path) -> bool {
+pub(crate) fn leads_to_folder(path: &Path) -> bool {
     let bytes = path.as_os_str().as_bytes();
     path.file_name().is_none() || bytes.ends_with(b"/") || bytes.ends_with(b"/.")
 }

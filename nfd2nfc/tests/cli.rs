@@ -594,7 +594,7 @@ fn config_check_decisions() {
 
     // The home folder holds a watch folder: never renamed.
     let parent = &checks[4];
-    assert_eq!(parent["decision"], "contains_watch_path");
+    assert_eq!(parent["decision"], "contains_entry_path");
     assert_eq!(parent["entry_index"], 1);
 }
 

@@ -591,11 +591,11 @@ pub enum Decision {
     Protected { entry: usize, pattern: String },
     /// Not watched because of an exclude entry.
     Excluded { entry: usize },
-    /// Kept because it is the folder of an entry (watch or exclude, despite the name)
-    /// or contains one; `entry` is the nearest such entry. Also the answer for a path
-    /// no entry covers that holds an entry's folder (an entry's own folder, or `/`):
-    /// that reason stays true if a watch covering it is added.
-    ContainsWatchPath { entry: usize },
+    /// Kept because it is the folder of an entry (watch or exclude) or contains one;
+    /// `entry` is the nearest such entry. Also the answer for a path no entry covers
+    /// that holds an entry's folder (an entry's own folder, or `/`): that reason stays
+    /// true if a watch covering it is added.
+    ContainsEntryPath { entry: usize },
     /// Not converted: on a different volume from the entry's folder (add it as its own
     /// entry to convert it).
     OtherVolume { entry: usize },
@@ -606,7 +606,8 @@ pub enum Decision {
 /// Explain the watcher's decision for `path` (absolute, as returned by
 /// [`resolve_check_path`]). Uses the same rules as [`should_convert_on_disk`]. `dev`
 /// is the device of the item, or of its nearest existing folder ([`nearest_device`]);
-/// `None` skips the volume check.
+/// `None` skips the volume check. An exclude without a usable folder is judged before
+/// the protect patterns, as an exclude entry with its folder overrides them.
 pub fn explain(path: &Path, config: &Config, dev: Option<u64>) -> Decision {
     // `index[i]` is the position in `config.paths` of `entries[i]`.
     let (index, entries): (Vec<usize>, Vec<ActiveEntry>) =
@@ -623,26 +624,34 @@ pub fn explain(path: &Path, config: &Config, dev: Option<u64>) -> Decision {
     let decision = match decided {
         Some((entry, e)) if e.action == PathAction::Exclude => Decision::Excluded { entry },
         Some((entry, e)) => {
-            if let Some(pattern) = config.watch_protect_rules().check(&e.canonical, path) {
-                let missing = config
+            // Excludes without a usable folder first, as one with its folder would
+            // decide; together, so the shallowest of them decides.
+            let missing = ProtectRules::empty().with_excluded_paths(
+                config
                     .missing_excludes()
-                    .find(|(_, x, _)| x.raw == pattern)
-                    .map(|(i, _, _)| i);
-                match missing {
-                    Some(i) => Decision::Excluded { entry: i },
-                    None => Decision::Protected {
-                        entry,
-                        pattern: pattern.to_string(),
-                    },
+                    .map(|(_, x, p)| (x.raw.clone(), p)),
+            );
+            let excluded = missing.check(&e.canonical, path).and_then(|raw| {
+                config
+                    .missing_excludes()
+                    .find(|(_, x, _)| x.raw == raw)
+                    .map(|(i, _, _)| i)
+            });
+            if let Some(i) = excluded {
+                Decision::Excluded { entry: i }
+            } else if let Some(pattern) = config.protect_rules().check(&e.canonical, path) {
+                Decision::Protected {
+                    entry,
+                    pattern: pattern.to_string(),
                 }
             } else if let Some(c) = contained {
-                Decision::ContainsWatchPath { entry: c }
+                Decision::ContainsEntryPath { entry: c }
             } else {
                 Decision::Convert { entry }
             }
         }
         None => match contained {
-            Some(c) => Decision::ContainsWatchPath { entry: c },
+            Some(c) => Decision::ContainsEntryPath { entry: c },
             None => Decision::NotWatched,
         },
     };
@@ -659,7 +668,11 @@ pub fn explain(path: &Path, config: &Config, dev: Option<u64>) -> Decision {
 /// Turn user input into the absolute path the watcher would see: `~` expanded,
 /// relative paths taken from the current directory, and the existing part of the
 /// parent folder resolved through symlinks (the last component is kept as typed,
-/// so a symlink is judged by its own name).
+/// so a symlink is judged by its own name). Text that names no item of its own (`/`,
+/// or ending in `..`, `/` or `/.`, as in `link/`) is the folder it leads to, through
+/// a symlink too, as in a Name mode conversion. Where `link/` or `link/.` leads to no
+/// folder (a dangling link, a link to a file, a missing folder), the last component
+/// is kept as typed.
 pub fn resolve_check_path(raw: &str) -> PathBuf {
     let expanded = expand_tilde(raw);
     let absolute = if expanded.is_absolute() {
@@ -670,7 +683,16 @@ pub fn resolve_check_path(raw: &str) -> PathBuf {
             .unwrap_or(expanded)
     };
     match (absolute.parent(), absolute.file_name()) {
-        (Some(parent), Some(name)) => protect::resolve_path(parent).0.join(name),
+        (Some(parent), Some(name)) => {
+            // Ends in `/` or `/.`: the folder it leads to, if there is one.
+            if crate::normalizer::leads_to_folder(&absolute)
+                && let (folder, true) = protect::resolve_path(&absolute)
+                && fs::metadata(&folder).is_ok_and(|m| m.is_dir())
+            {
+                return folder;
+            }
+            protect::resolve_path(parent).0.join(name)
+        }
         // Ends in `..` (or is `/`): the folder it leads to.
         _ => protect::resolve_path(&absolute).0,
     }
@@ -1658,7 +1680,7 @@ mod tests {
         );
         assert_eq!(
             explain(&root.join("a"), &config, None),
-            Decision::ContainsWatchPath {
+            Decision::ContainsEntryPath {
                 entry: idx(&nested)
             }
         );
@@ -1679,6 +1701,53 @@ mod tests {
         assert_eq!(
             explain(&ex.join("x"), &config, other),
             Decision::Excluded { entry: idx(&ex) }
+        );
+    }
+
+    /// An exclude without its folder decides before the protect patterns, as it does
+    /// once its folder exists.
+    #[test]
+    fn explain_judges_missing_excludes_before_patterns() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let gone = root.join("gone");
+        let mut config = Config {
+            paths: vec![
+                PathEntry::new(root.clone(), Watch),
+                PathEntry::new(gone.clone(), Exclude),
+            ],
+            protect: vec![ProtectPattern::new(".*")],
+        };
+        config.refresh_statuses();
+        let idx = |config: &Config, p: &Path| {
+            config
+                .paths
+                .iter()
+                .position(|e| e.raw == p.to_string_lossy())
+                .unwrap()
+        };
+        let hidden = gone.join(".hidden");
+        let excluded = Decision::Excluded {
+            entry: idx(&config, &gone),
+        };
+        assert_eq!(explain(&hidden, &config, None), excluded);
+        let other = nearest_device(&root).map(|d| d + 1);
+        assert_eq!(explain(&hidden, &config, other), excluded);
+        assert_eq!(
+            explain(&root.join(".hidden"), &config, None),
+            Decision::Protected {
+                entry: idx(&config, &root),
+                pattern: ".*".into()
+            }
+        );
+
+        fs::create_dir(&gone).unwrap();
+        config.refresh_statuses();
+        assert_eq!(
+            explain(&hidden, &config, None),
+            Decision::Excluded {
+                entry: idx(&config, &gone)
+            }
         );
     }
 
@@ -1705,7 +1774,7 @@ mod tests {
         );
         assert_eq!(
             explain(&dir, &config, None),
-            Decision::ContainsWatchPath { entry: 1 }
+            Decision::ContainsEntryPath { entry: 1 }
         );
     }
 
@@ -1781,6 +1850,31 @@ mod tests {
             resolve_check_path(&temp.path().join("target/..").to_string_lossy()),
             root
         );
+        // So do `/` and `/.` at the end: through a symlink too.
+        for end in ["/", "/."] {
+            assert_eq!(
+                resolve_check_path(&format!("{}{end}", raw.display())),
+                target,
+                "{end}"
+            );
+        }
+        assert_eq!(
+            resolve_check_path(&format!("{}/missing/", temp.path().display())),
+            root.join("missing")
+        );
+        // No folder there: the link itself.
+        fs::write(root.join("file"), "").unwrap();
+        symlink(root.join("file"), root.join("flink")).unwrap();
+        symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        for name in ["flink", "dangling"] {
+            for end in ["/", "/."] {
+                assert_eq!(
+                    resolve_check_path(&format!("{}/{name}{end}", temp.path().display())),
+                    root.join(name),
+                    "{name}{end}"
+                );
+            }
+        }
     }
 
     #[test]
