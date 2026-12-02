@@ -705,8 +705,9 @@ fn rename_no_replace(
     };
     match err.raw_os_error() {
         Some(libc::EEXIST) => match fs::symlink_metadata(to) {
+            // `t` is read now: its link count may have changed since `source` was.
             Ok(t) if same_item(&t, source) => {
-                rename_onto_itself(from, to, source, apfs, &c_from, &c_to)
+                rename_onto_itself(from, to, &t, apfs, &c_from, &c_to)
             }
             _ => Err(Refused::TargetExists),
         },
@@ -826,9 +827,7 @@ fn rename_after_check(
 ) -> Result<(), Refused> {
     let _turn = DeviceTurn::wait_for(source.dev());
     match name_holder(fs::symlink_metadata(to)).map_err(Refused::Io)? {
-        Some(t) if same_item(&t, source) => {
-            rename_onto_itself(from, to, source, apfs, c_from, c_to)
-        }
+        Some(t) if same_item(&t, source) => rename_onto_itself(from, to, &t, apfs, c_from, c_to),
         Some(_) => Err(Refused::TargetExists),
         None => rename_nofollow(c_from, c_to, 0).map_err(Refused::Io),
     }
