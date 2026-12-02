@@ -37,8 +37,8 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 /// The watcher has no working event stream (published in the heartbeat).
 static STREAM_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Debounce ticks of the event loop so far. The heartbeat stops while it does not
-/// move, so a stuck event loop shows as a stopped watcher (and starting it again
+/// Housekeeping runs of the event loop so far (at least every 500 ms, see
+/// `housekeeping`). The heartbeat stops while it does not move, so a stuck event loop shows as a stopped watcher (and starting it again
 /// replaces the process).
 static LOOP_TICKS: AtomicU64 = AtomicU64::new(0);
 

@@ -583,7 +583,7 @@ fn apply_config(
     }
 }
 
-/// Check the replay after each debounce tick: finished, or time to give up.
+/// Check the replay on each housekeeping run: finished, or time to give up.
 pub(super) fn check_replay(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
     let Some(replay) = &active.replay else {
         return;

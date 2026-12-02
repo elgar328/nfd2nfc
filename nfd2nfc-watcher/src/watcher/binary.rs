@@ -75,8 +75,8 @@ impl BinaryCheck {
         }
     }
 
-    /// Judge one look at the path. Timed rather than counted, since the interval
-    /// fires missed ticks back to back.
+    /// Judge one look at the path. Timed rather than counted: checks are not evenly
+    /// spaced (ticks missed while the runtime was busy are skipped).
     fn check(&mut self, look: std::io::Result<ExeStamp>, now: Instant) -> Verdict {
         match look {
             Ok(stamp) if stamp == self.start => {
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(c.check(missing(), s(1)), Verdict::Keep);
         assert_eq!(c.check(missing(), s(20)), Verdict::Keep);
         assert_eq!(c.check(Ok(start), s(21)), Verdict::Keep);
-        // Missing at checks fired back to back, then just short of the limit.
+        // Missing at checks close together, then just short of the limit.
         assert_eq!(c.check(missing(), s(40)), Verdict::Keep);
         assert_eq!(c.check(missing(), s(40)), Verdict::Keep);
         assert_eq!(
