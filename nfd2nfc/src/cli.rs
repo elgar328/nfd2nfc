@@ -822,11 +822,11 @@ fn cmd_config_add(
     let action_val = parse_action(action)?;
     let mut config = load_config_for_edit()?;
 
-    // Relative paths are taken from the current directory here; the config keeps
-    // absolute paths only.
     if path.is_empty() {
         return Err("The path is empty".into());
     }
+    // Relative paths are taken from the current directory here; the config keeps
+    // absolute paths only.
     let expanded = std::path::absolute(expand_tilde(path))?;
     let raw = expanded.to_string_lossy().to_string();
     if let Some(i) = config.find_path(&raw) {
