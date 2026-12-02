@@ -2,7 +2,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-use crossterm::event::{Event, KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
@@ -158,12 +160,43 @@ pub fn handle_event(
     maybe_event: Option<Result<Event, std::io::Error>>,
 ) -> Result<(), std::io::Error> {
     match maybe_event {
-        Some(Ok(Event::Key(key))) => handle_key(app, key.code),
+        Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => match key_input(key) {
+            KeyInput::Quit => process_action(app, Action::Quit),
+            KeyInput::Key(code) => handle_key(app, code),
+            KeyInput::Ignore => {}
+        },
         Some(Ok(Event::Mouse(mouse))) => handle_mouse(app, mouse),
         Some(Err(e)) => return Err(e),
         _ => {}
     }
     Ok(())
+}
+
+/// What a key press means before the tabs see it.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyInput {
+    /// Ctrl+C: quit (waiting for running work, like `q`).
+    Quit,
+    /// Another chord with Ctrl, Alt, Cmd or Meta: no shortcut uses one, and it must
+    /// not act as the plain key (Ctrl+D deleting, Ctrl+U typing "u").
+    Ignore,
+    Key(KeyCode),
+}
+
+fn key_input(key: KeyEvent) -> KeyInput {
+    let chord = KeyModifiers::CONTROL
+        | KeyModifiers::ALT
+        | KeyModifiers::SUPER
+        | KeyModifiers::META
+        | KeyModifiers::HYPER;
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+        KeyInput::Quit
+    } else if key.modifiers.intersects(chord) {
+        KeyInput::Ignore
+    } else {
+        // Shift passes: capitals, Shift+Tab.
+        KeyInput::Key(key.code)
+    }
 }
 
 pub fn handle_key(app: &mut App, key: KeyCode) {
@@ -325,6 +358,43 @@ mod tests {
 
     fn clicks(mouse: &mut MouseState, x: u16, y: u16) -> [ClickResult; 2] {
         [mouse.resolve_click(x, y), mouse.resolve_click(x, y)]
+    }
+
+    #[test]
+    fn ctrl_c_quits_and_other_chords_are_ignored() {
+        let key = |code, modifiers| key_input(KeyEvent::new(code, modifiers));
+        assert_eq!(
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyInput::Quit
+        );
+        for (code, modifiers) in [
+            (KeyCode::Char('d'), KeyModifiers::CONTROL),
+            (KeyCode::Char('u'), KeyModifiers::CONTROL),
+            (
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            (KeyCode::Char('q'), KeyModifiers::ALT),
+            (KeyCode::Char('s'), KeyModifiers::SUPER),
+        ] {
+            assert_eq!(
+                key(code, modifiers),
+                KeyInput::Ignore,
+                "{code:?} {modifiers:?}"
+            );
+        }
+        assert_eq!(
+            key(KeyCode::Char('c'), KeyModifiers::NONE),
+            KeyInput::Key(KeyCode::Char('c'))
+        );
+        assert_eq!(
+            key(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            KeyInput::Key(KeyCode::Char('A'))
+        );
+        assert_eq!(
+            key(KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyInput::Key(KeyCode::BackTab)
+        );
     }
 
     #[test]
