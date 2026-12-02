@@ -6,7 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 /// Log entry with timestamp and message
 #[derive(Clone, Debug)]
 pub struct LogEntry {
-    pub display_time: String,   // UI display: "11:23:45"
+    pub display_time: String,   // UI display: "01-21 11:23:45"
     pub full_timestamp: String, // Query use: "2026-01-21 11:23:45.123456+0900"
     pub message: String,
     pub level: String, // macOS unified log messageType: "Default", "Info", "Debug", "Error", "Fault"
@@ -79,7 +79,9 @@ pub fn extract_log_entry(line: &str) -> Option<LogEntry> {
         }
     };
 
-    let message: String = extract_json_field(line, "eventMessage")?.nfkc().collect();
+    // NFC for display (an NFD name shows as decomposed jamo in a terminal); not NFKC,
+    // which would also change characters such as `㈜` or `①` in the logged paths.
+    let message: String = extract_json_field(line, "eventMessage")?.nfc().collect();
     let level = extract_json_field(line, "messageType").unwrap_or_default();
 
     Some(LogEntry {
@@ -195,6 +197,41 @@ mod tests {
         let entries = history_from_output(&output(1, LINE, "partial")).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].message, "hello");
+    }
+
+    #[test]
+    fn parses_an_ndjson_line() {
+        let line = r#"{"timestamp":"2026-12-02 11:23:45.123456+0900","messageType":"Error","eventMessage":"say \"hi\" \u00e9\\x"}"#;
+        let e = extract_log_entry(line).unwrap();
+        assert_eq!(e.display_time, "12-02 11:23:45");
+        assert_eq!(e.full_timestamp, "2026-12-02 11:23:45.123456+0900");
+        assert_eq!(e.level, "Error");
+        assert_eq!(e.message, "say \"hi\" \u{e9}\\x");
+    }
+
+    #[test]
+    fn parses_the_pretty_format() {
+        let line = r#""timestamp" : "2026-12-02 11:23:45.1+0900", "eventMessage" : "x""#;
+        let e = extract_log_entry(line).unwrap();
+        assert_eq!(e.display_time, "12-02 11:23:45");
+        assert_eq!(e.message, "x");
+        assert_eq!(e.level, "");
+    }
+
+    #[test]
+    fn skips_metadata_and_incomplete_lines() {
+        assert!(extract_log_entry(r#"{"count":4,"finished":1}"#).is_none());
+        assert!(extract_log_entry(r#"{"timestamp":"2026-12-02 11:23:45"}"#).is_none());
+        assert!(extract_log_entry("").is_none());
+    }
+
+    #[test]
+    fn messages_are_nfc_but_keep_compatibility_characters() {
+        let nfd: String = "NFD→NFC: ~/한글 ㈜ ①.txt".nfd().collect();
+        let line =
+            format!(r#"{{"timestamp":"2026-12-02 11:23:45.1+0900","eventMessage":"{nfd}"}}"#);
+        let e = extract_log_entry(&line).unwrap();
+        assert_eq!(e.message, "NFD→NFC: ~/한글 ㈜ ①.txt");
     }
 
     #[test]
