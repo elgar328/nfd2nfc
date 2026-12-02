@@ -517,4 +517,51 @@ mod tests {
         let out = draw_at(&mut state, 82, 24);
         assert!(out.contains("on."), "{out}");
     }
+
+    #[test]
+    fn double_click_edits_the_pattern_the_first_click_selected() {
+        use crate::tui::tabs::config::events::{handle_double_click, handle_mouse_click};
+        use nfd2nfc_core::protect::ProtectPattern;
+
+        // A duplicate (short description) and missing paths (long description): the
+        // description box grows when a missing path gets selected.
+        let mut raws = vec!["/zz-missing-01".to_string()];
+        raws.extend((1..=20).map(|i| format!("/zz-missing-{i:02}")));
+        let config = Config {
+            paths: Vec::new(),
+            protect: raws.iter().map(|r| ProtectPattern::new(r)).collect(),
+        };
+        let mut moved = 0;
+        for width in [40, 50, 60] {
+            for height in 12..=24 {
+                let mut state = ConfigState::from_config(config.clone());
+                state.config.refresh_statuses();
+                state.switch_view(ConfigView::Protect);
+                state.protect_table_state.select(Some(1));
+                draw_at(&mut state, width, height);
+                // The last visible row.
+                let rows = state.table_rows;
+                if rows.height == 0 {
+                    continue;
+                }
+                let (x, y) = (rows.x + 1, rows.bottom() - 1);
+                let idx = state.protect_table_state.offset() + rows.height as usize - 1;
+
+                handle_mouse_click(&mut state, x, y);
+                assert_eq!(state.protect_table_state.selected(), Some(idx));
+                draw_at(&mut state, width, height);
+                // The table may have shrunk and scrolled: another row, or none, is
+                // under the pointer now.
+                let rows = state.table_rows;
+                let under = state.protect_table_state.offset() + (y - rows.y) as usize;
+                if y >= rows.bottom() || under != idx {
+                    moved += 1;
+                }
+                handle_double_click(&mut state, x, y);
+                assert!(state.pattern_modal.show, "{width}x{height}");
+                assert_eq!(state.pattern_modal.editing, Some(idx), "{width}x{height}");
+            }
+        }
+        assert!(moved > 0, "no case where the table moved under the pointer");
+    }
 }

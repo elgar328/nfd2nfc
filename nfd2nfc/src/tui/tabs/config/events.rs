@@ -139,8 +139,12 @@ pub fn handle_mouse_click(state: &mut ConfigState, x: u16, y: u16) -> Option<Act
     if state.modal.show {
         return handle_modal_mouse_click(&mut state.modal, x, y);
     }
+    state.clicked_pattern = None;
     if let Some(idx) = clicked_row(state, x, y) {
         state.current_table_state().select(Some(idx));
+        if state.view == ConfigView::Protect {
+            state.clicked_pattern = state.config.protect.get(idx).map(|p| p.raw.clone());
+        }
     }
     None
 }
@@ -152,10 +156,16 @@ pub fn handle_double_click(state: &mut ConfigState, x: u16, y: u16) -> Option<Ac
     if state.modal.show {
         return handle_modal_double_click(&mut state.modal, x, y);
     }
-    if state.view == ConfigView::Protect
-        && let Some(idx) = clicked_row(state, x, y)
+    // Edit the pattern the first click selected (a double-click is two clicks at
+    // the same place, so the first one was a single click), if still selected.
+    if let Some(clicked) = state.clicked_pattern.take()
+        && state.view == ConfigView::Protect
+        && state
+            .protect_table_state
+            .selected()
+            .and_then(|i| state.config.protect.get(i))
+            .is_some_and(|p| p.raw == clicked)
     {
-        state.protect_table_state.select(Some(idx));
         state.edit_selected_pattern();
     }
     None
