@@ -213,6 +213,9 @@ mod tests {
 
     #[test]
     fn converts_in_the_background() {
+        let _lock = crate::tui::terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("d");
         std::fs::create_dir(&folder).unwrap();

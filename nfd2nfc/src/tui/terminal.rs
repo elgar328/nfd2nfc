@@ -18,9 +18,21 @@ use ratatui::{DefaultTerminal, Terminal};
 /// Whether the terminal is in its normal state (nothing to restore).
 static RESTORED: AtomicBool = AtomicBool::new(true);
 
-/// The message of the last panic on a worker thread, for the failure message of the
-/// work it belonged to.
-static WORKER_PANIC: Mutex<Option<String>> = Mutex::new(None);
+/// Worker threads whose panic message is kept for the failure of their work.
+pub const WATCHER_OP_THREAD: &str = "watcher-op";
+pub const CONVERSION_THREAD: &str = "conversion";
+
+/// The message of the last panic on each kind of worker thread, by thread name: a
+/// watcher operation and a conversion may run at the same time.
+static WORKER_PANICS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+/// Held by tests that start workers, as they share the panic slots.
+#[cfg(test)]
+pub static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn worker_panics() -> std::sync::MutexGuard<'static, Vec<(&'static str, String)>> {
+    WORKER_PANICS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Restores the terminal when dropped: on exit and on an early error return.
 pub struct TerminalGuard(());
@@ -59,20 +71,36 @@ fn restore() {
 }
 
 /// A panic on the UI thread restores the terminal before the message is printed. A
-/// panic on a worker thread leaves the screen alone (printing would draw over it):
-/// its message is kept for the failure the work then reports.
+/// panic on another thread leaves the screen alone (printing would draw over it); on
+/// a worker thread (`spawn_worker`) its message is kept for the failure the work
+/// then reports.
 fn install_panic_hook() {
     let ui = std::thread::current().id();
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().id() == ui {
+        let thread = std::thread::current();
+        if thread.id() == ui {
             restore();
             default(info);
-        } else {
-            let message = panic_message(info.payload());
-            *WORKER_PANIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+            return;
         }
+        record_worker_panic(thread.name(), info.payload());
     }));
+}
+
+/// Keep the message of a panic on a worker thread. Other threads (update check, log
+/// reading, rayon's) have nobody to report to; a panic in a conversion's rayon task
+/// reaches its conversion thread too.
+fn record_worker_panic(thread: Option<&str>, payload: &(dyn Any + Send)) {
+    let worker = [WATCHER_OP_THREAD, CONVERSION_THREAD]
+        .into_iter()
+        .find(|name| thread == Some(*name));
+    if let Some(name) = worker {
+        let message = panic_message(payload);
+        let mut panics = worker_panics();
+        panics.retain(|(n, _)| *n != name);
+        panics.push((name, message));
+    }
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -85,22 +113,23 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Forget an earlier worker panic: called when new work starts.
-pub fn clear_worker_panic() {
-    WORKER_PANIC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+/// Run `work` on a new worker thread named `name`, forgetting an earlier panic of
+/// that worker. If the thread cannot be started, `work` is dropped: its result
+/// channel then reports that it ended.
+pub fn spawn_worker(name: &'static str, work: impl FnOnce() + Send + 'static) {
+    worker_panics().retain(|(n, _)| *n != name);
+    let _ = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(work);
 }
 
-/// " (message)" for a worker panic since the work started, or "".
-pub fn worker_panic_note() -> String {
-    WORKER_PANIC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .map(|m| format!(" ({m})"))
-        .unwrap_or_default()
+/// " (message)" for a panic of the worker `name` since it started, or "".
+pub fn worker_panic_note(name: &str) -> String {
+    let mut panics = worker_panics();
+    match panics.iter().position(|(n, _)| *n == name) {
+        Some(i) => format!(" ({})", panics.remove(i).1),
+        None => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -115,5 +144,37 @@ mod tests {
         assert_eq!(panic_message(s.as_ref()), "index out of bounds");
         let s: Box<dyn Any + Send> = Box::new(42);
         assert_eq!(panic_message(s.as_ref()), "unknown panic");
+    }
+
+    #[test]
+    fn worker_panics_are_kept_per_worker() {
+        let _lock = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Worker threads carry their name.
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_worker(CONVERSION_THREAD, move || {
+            let _ = tx.send(std::thread::current().name().map(str::to_string));
+        });
+        assert_eq!(rx.recv().unwrap().as_deref(), Some(CONVERSION_THREAD));
+
+        let payload = |s: &'static str| -> Box<dyn Any + Send> { Box::new(s) };
+        record_worker_panic(Some(WATCHER_OP_THREAD), payload("op failed").as_ref());
+        record_worker_panic(
+            Some(CONVERSION_THREAD),
+            payload("conversion failed").as_ref(),
+        );
+        // Other threads are not kept.
+        record_worker_panic(Some("rayon"), payload("other").as_ref());
+        record_worker_panic(None, payload("unnamed").as_ref());
+
+        // Each worker takes only its own message, once.
+        assert_eq!(worker_panic_note(CONVERSION_THREAD), " (conversion failed)");
+        assert_eq!(worker_panic_note(CONVERSION_THREAD), "");
+        assert_eq!(worker_panic_note(WATCHER_OP_THREAD), " (op failed)");
+        assert!(worker_panics().is_empty());
+
+        // A new start forgets an earlier panic of that worker.
+        record_worker_panic(Some(WATCHER_OP_THREAD), payload("old").as_ref());
+        spawn_worker(WATCHER_OP_THREAD, || {});
+        assert_eq!(worker_panic_note(WATCHER_OP_THREAD), "");
     }
 }

@@ -109,6 +109,9 @@ mod tests {
     /// panicking (overflow checks are on in tests).
     #[test]
     fn draws_at_tiny_sizes() {
+        let _lock = terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("a")).unwrap();
         let mut config = Config::default();

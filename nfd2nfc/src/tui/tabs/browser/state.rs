@@ -227,9 +227,8 @@ impl BrowserState {
             },
         };
         let name = entry.name.clone();
-        terminal::clear_worker_panic();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        terminal::spawn_worker(terminal::CONVERSION_THREAD, move || {
             let _ = tx.send(run_conversion(&request));
         });
         self.converting = Some(ConvertJob {
@@ -250,7 +249,7 @@ impl BrowserState {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(format!(
                 "the conversion ended unexpectedly{}",
-                terminal::worker_panic_note()
+                terminal::worker_panic_note(terminal::CONVERSION_THREAD)
             )),
         };
         let job = self.converting.take()?;

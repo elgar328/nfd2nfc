@@ -131,7 +131,7 @@ impl App {
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Err(format!(
                     "the operation ended unexpectedly{}",
-                    terminal::worker_panic_note()
+                    terminal::worker_panic_note(terminal::WATCHER_OP_THREAD)
                 ))),
             };
             if let Some(result) = result {

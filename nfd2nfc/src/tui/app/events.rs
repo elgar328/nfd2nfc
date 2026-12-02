@@ -1,5 +1,4 @@
 use std::sync::mpsc;
-use std::thread;
 use std::time::Instant;
 
 use crossterm::event::{
@@ -292,9 +291,8 @@ fn dispatch_scroll(app: &mut App, direction: ScrollDirection) {
 // ─────────────────────────────────────────────────────────────
 
 fn spawn_watcher_op(app: &mut App, op: PendingWatcherOperation, f: fn() -> Result<(), String>) {
-    terminal::clear_worker_panic();
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    terminal::spawn_worker(terminal::WATCHER_OP_THREAD, move || {
         let _ = tx.send(f());
     });
     app.start_async_operation(op, rx);
