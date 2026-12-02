@@ -42,6 +42,8 @@ async fn run_app(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_stream = EventStream::new();
     let mut tick_interval = tokio::time::interval(Duration::from_millis(33));
+    // After a slow draw or event, tick once rather than catch up in a burst.
+    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         // Force full redraw when tab switched (clears rendering artifacts)

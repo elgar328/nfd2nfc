@@ -43,11 +43,22 @@ struct Toast {
 
 pub struct ToastState {
     toasts: Vec<Toast>,
+    /// The toast width at the last render (half the content width, at least 20).
+    max_width: u16,
+}
+
+/// The toast width for a content area this wide.
+fn toast_width(content_width: u16) -> u16 {
+    (content_width as u32 / 2).max(20) as u16
 }
 
 impl ToastState {
     pub fn new() -> Self {
-        Self { toasts: Vec::new() }
+        Self {
+            toasts: Vec::new(),
+            // As on an 80-column terminal, until the first render.
+            max_width: toast_width(80),
+        }
     }
 
     pub fn push(&mut self, message: String, level: ToastLevel) {
@@ -70,6 +81,9 @@ impl ToastState {
     }
 
     pub fn tick(&mut self) {
+        if self.toasts.is_empty() {
+            return;
+        }
         for toast in &mut self.toasts {
             let duration = match toast.level {
                 ToastLevel::Error => ERROR_DISPLAY_DURATION,
@@ -82,9 +96,8 @@ impl ToastState {
             }
         }
 
-        // Remove toasts that have slid off screen
-        let cols = crossterm::terminal::size().map(|(c, _)| c).unwrap_or(80);
-        let max_width = (cols as u32 / 2).max(20) as u16;
+        // Remove toasts that have slid off screen (as wide as when last drawn)
+        let max_width = self.max_width;
         self.toasts.retain(|toast| {
             if let ToastPhase::SlideOut { started_at } = toast.phase {
                 slide_offset(started_at) <= max_width + 1
@@ -94,12 +107,13 @@ impl ToastState {
         });
     }
 
-    pub fn render(&self, f: &mut Frame, content_area: Rect) {
+    pub fn render(&mut self, f: &mut Frame, content_area: Rect) {
+        let max_width = toast_width(content_area.width);
+        self.max_width = max_width;
         if self.toasts.is_empty() {
             return;
         }
 
-        let max_width = (content_area.width as u32 / 2).max(20) as u16;
         let inner_width = max_width.saturating_sub(2); // border left + right
         let mut current_y = content_area.y + 2;
 
@@ -195,5 +209,27 @@ mod tests {
             .collect();
         // The last line ("1)") is drawn too.
         assert!(out.contains("1)"), "{out}");
+    }
+
+    #[test]
+    fn slid_out_toasts_go_by_the_drawn_width() {
+        let mut toasts = ToastState::new();
+        toasts.push("done".to_string(), ToastLevel::Success);
+        // Sliding out for a second: 80 columns to the right.
+        toasts.toasts[0].phase = ToastPhase::SlideOut {
+            started_at: Instant::now() - Duration::from_secs(1),
+        };
+        let draw = |toasts: &mut ToastState, width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
+            terminal.draw(|f| toasts.render(f, f.area())).unwrap();
+        };
+        // 100 wide on a 200-column terminal: still on screen.
+        draw(&mut toasts, 200);
+        toasts.tick();
+        assert_eq!(toasts.toasts.len(), 1);
+        // 40 wide on an 80-column terminal: gone.
+        draw(&mut toasts, 80);
+        toasts.tick();
+        assert!(toasts.toasts.is_empty());
     }
 }

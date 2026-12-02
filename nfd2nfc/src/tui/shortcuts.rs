@@ -155,7 +155,10 @@ pub fn render_centered_options(
     let x_start = area.x + (area.width.saturating_sub(total_width)) / 2;
     let spans = mouse.add_shortcuts(items, x_start, area.y);
     let para = Paragraph::new(Line::from(spans));
-    f.render_widget(para, Rect::new(x_start, area.y, total_width, 1));
+    f.render_widget(
+        para,
+        Rect::new(x_start, area.y, total_width.min(area.width), 1),
+    );
 }
 
 /// Single space separator.
@@ -166,4 +169,25 @@ pub fn space() -> (Vec<Span<'static>>, Option<KeyCode>) {
 /// Double space gap.
 pub fn gap() -> (Vec<Span<'static>>, Option<KeyCode>) {
     (vec![Span::raw("  ")], None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn centered_options_stay_in_their_area() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();
+        let mut mouse = MouseState::default();
+        terminal
+            .draw(|f| {
+                let items = vec![(vec![Span::raw("0123456789")], None)];
+                render_centered_options(items, Rect::new(5, 0, 4, 1), f, &mut mouse);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..20).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(row, format!("{}0123{}", " ".repeat(5), " ".repeat(11)));
+    }
 }

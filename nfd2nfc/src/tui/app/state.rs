@@ -206,9 +206,9 @@ impl App {
             .map(|_| "the conversion has finished".to_string())
     }
 
-    /// Quit, but while a watcher operation or a conversion runs only once it has
-    /// succeeded (leaving in the middle would hide whether it did). Asking again
-    /// quits at once.
+    /// Quit. While a watcher operation or a conversion runs, quit once it has
+    /// finished successfully (leaving in the middle would hide whether it did); after
+    /// a failure the quit is cancelled (`work_done`). Asking again quits at once.
     pub fn quit(&mut self) {
         match self.busy_text() {
             Some(what) if !self.quit_pending => {

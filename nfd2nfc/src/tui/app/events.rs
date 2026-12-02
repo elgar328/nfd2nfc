@@ -38,9 +38,10 @@ pub struct MouseState {
     areas: Vec<ClickableArea>,
     /// The last click outside any area, for double-click detection.
     last_click: Option<(u16, u16, Instant)>,
-    /// The key of the last click on an area, to tell a quick second click on it. By
-    /// key, not by place: a shortcut that changes its label (Mode, Protect, Action)
-    /// moves or resizes its area in the redraw between the clicks.
+    /// The key and time of the last click on a shortcut area, to tell a quick second
+    /// click on it (cleared by a click outside every area). By key, not by place: a
+    /// shortcut that changes its label (Mode, Protect, Action) moves or resizes its
+    /// area in the redraw between the clicks.
     last_area_click: Option<(KeyCode, Instant)>,
 }
 

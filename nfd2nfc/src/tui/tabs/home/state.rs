@@ -1,4 +1,4 @@
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::tui::component::Action;
 use crate::version::{is_newer_than_current, latest_release};
@@ -39,18 +39,35 @@ impl HomeState {
     }
 
     pub fn tick_version_check(&mut self) -> Option<Action> {
-        if let Some(ref rx) = self.version_rx
-            && let Ok(result) = rx.try_recv()
-        {
-            self.available_update = result;
-            self.version_rx = None;
-            if let Some(ver) = self.available_update.as_deref() {
-                return Some(Action::ShowToast {
-                    message: format!("nfd2nfc v{ver} available"),
-                    is_error: false,
-                });
-            }
-        }
-        None
+        let result = match self.version_rx.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            // The check ended without a result: stop asking.
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.version_rx = None;
+        self.available_update = result;
+        let ver = self.available_update.as_deref()?;
+        Some(Action::ShowToast {
+            message: format!("nfd2nfc v{ver} available"),
+            is_error: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_that_ended_without_a_result_is_dropped() {
+        let mut state = HomeState::offline();
+        let (tx, rx) = mpsc::channel();
+        state.version_rx = Some(rx);
+        assert!(state.tick_version_check().is_none());
+        assert!(state.version_rx.is_some(), "still running");
+        drop(tx);
+        assert!(state.tick_version_check().is_none());
+        assert!(state.version_rx.is_none());
     }
 }
