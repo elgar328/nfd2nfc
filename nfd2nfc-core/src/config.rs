@@ -596,7 +596,7 @@ pub enum Decision {
     /// no entry covers that holds an entry's folder (an entry's own folder, or `/`):
     /// that reason stays true if a watch covering it is added.
     ContainsWatchPath { entry: usize },
-    /// Not converted: on another volume than the entry's folder (add it as its own
+    /// Not converted: on a different volume from the entry's folder (add it as its own
     /// entry to convert it).
     OtherVolume { entry: usize },
     /// Not covered by any entry, and holds no entry's folder.
