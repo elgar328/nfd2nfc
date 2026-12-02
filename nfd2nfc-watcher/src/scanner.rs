@@ -17,7 +17,7 @@ use nfd2nfc_core::scan::{
     self, RulesCell, ScanJob, ScanOptions, ScanRules, ScanStats, WalkControl,
 };
 use nfd2nfc_core::utils::{abbreviate_home_path, prefer_firmlink_path};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -467,19 +467,18 @@ impl ScanQueue {
         }
         let (_, rules) = self.inner.rules.snapshot();
         let state = self.lock();
-        let fast = &state.lanes[FAST];
-        let dirs: HashSet<&Path> = fast
+        state.lanes[FAST]
             .pending
             .iter()
             .filter(|p| p.job.is_tree())
-            .map(|p| p.job.dir())
-            .collect();
-        dir.ancestors()
-            .any(|a| dirs.contains(a) && same_governing(&rules, a, dir))
+            .any(|p| dir.starts_with(p.job.dir()) && same_governing(&rules, p.job.dir(), dir))
     }
 
     /// Whether the slow lane has more urgent work ready than `kind`.
     fn urgent_waiting(&self, kind: Kind) -> bool {
+        if kind.priority() == 0 {
+            return false;
+        }
         let now = Instant::now();
         let state = self.lock();
         state.lanes[SLOW]
