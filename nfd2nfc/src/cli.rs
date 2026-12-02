@@ -491,17 +491,19 @@ fn parse_fda_status(list: &str) -> Option<&'static str> {
 
 // === Watcher ===
 
-/// Prepare the plist and start the watcher. Preparing it already loads the service
-/// when there was no plist (or only the legacy one); then only the start is confirmed.
-fn start_watcher() -> Result<(), String> {
+/// Prepare the plist, then start or restart the watcher with `then`. Preparing it may
+/// already load the service (no plist yet, only the legacy one, or a running watcher
+/// whose plist or version changed); then only the start is confirmed, since loading
+/// it again would stop the one starting. `what` names the step in errors.
+fn prepare_then(then: fn() -> Result<(), String>, what: &str) -> Result<(), String> {
     let loaded = daemon_controller::ensure_plist_up_to_date()
         .map_err(|e| format!("Failed to prepare plist: {}", e))?;
     if loaded {
         daemon_controller::confirm_watcher_started()
     } else {
-        daemon_controller::try_start_watcher()
+        then()
     }
-    .map_err(|e| format!("Failed to start watcher: {}", e))
+    .map_err(|e| format!("Failed to {what} watcher: {e}"))
 }
 
 fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> {
@@ -511,7 +513,7 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
                 println!("Watcher is already running.");
                 return Ok(());
             }
-            start_watcher()?;
+            prepare_then(daemon_controller::try_start_watcher, "start")?;
             println!("Watcher started.");
         }
         WatcherAction::Stop => {
@@ -525,20 +527,11 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
         }
         WatcherAction::Restart => {
             if !daemon_controller::check_watcher_status() {
-                start_watcher()?;
+                prepare_then(daemon_controller::try_start_watcher, "start")?;
                 println!("Watcher started.");
                 return Ok(());
             }
-            // Updating the plist may already reload the watcher; then only the
-            // start is confirmed.
-            let loaded = daemon_controller::ensure_plist_up_to_date()
-                .map_err(|e| format!("Failed to prepare plist: {}", e))?;
-            if loaded {
-                daemon_controller::confirm_watcher_started()
-            } else {
-                daemon_controller::try_restart_watcher()
-            }
-            .map_err(|e| format!("Failed to restart watcher: {}", e))?;
+            prepare_then(daemon_controller::try_restart_watcher, "restart")?;
             println!("Watcher restarted.");
         }
     }
