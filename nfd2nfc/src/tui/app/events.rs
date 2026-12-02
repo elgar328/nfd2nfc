@@ -46,13 +46,15 @@ pub struct MouseState {
 }
 
 /// Whether a quick second click on a shortcut repeats it: only for moving through a
-/// list. Others (delete, cycle, save, …) are ignored, as a double-click would
-/// otherwise do them twice.
+/// list or the folders (the arrows of "[←↑↓→]Navigate", paging). Others (delete,
+/// cycle, save, …) are ignored, as a double-click would otherwise do them twice.
 fn repeats_on_click(key: KeyCode) -> bool {
     matches!(
         key,
         KeyCode::Up
             | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
             | KeyCode::PageUp
             | KeyCode::PageDown
             | KeyCode::Home
@@ -79,8 +81,7 @@ impl MouseState {
     }
 
     /// Records a click and returns whether it forms a double-click with the previous one.
-    fn detect_double_click(&mut self, x: u16, y: u16) -> bool {
-        let now = Instant::now();
+    fn detect_double_click(&mut self, x: u16, y: u16, now: Instant) -> bool {
         let is_double = self
             .last_click
             .is_some_and(|(lx, ly, lt)| lx == x && ly == y && within_double_click(lt, now));
@@ -114,20 +115,25 @@ impl MouseState {
     /// Shortcut areas come first, so clicking one twice quickly is not taken for a
     /// double-click elsewhere.
     pub fn resolve_click(&mut self, x: u16, y: u16) -> ClickResult {
+        self.resolve_click_at(x, y, Instant::now())
+    }
+
+    fn resolve_click_at(&mut self, x: u16, y: u16, now: Instant) -> ClickResult {
         if let Some(area) = self.area_at(x, y).cloned() {
-            let now = Instant::now();
             let again = self
                 .last_area_click
                 .is_some_and(|(key, t)| key == area.action && within_double_click(t, now));
-            self.last_area_click = Some((area.action, now));
             self.last_click = None;
             if again && !repeats_on_click(area.action) {
+                // Not recorded: the time counts from the click that acted, so steady
+                // clicks still act every other time at most.
                 return ClickResult::Ignored;
             }
+            self.last_area_click = Some((area.action, now));
             return ClickResult::AreaAction(area.action);
         }
         self.last_area_click = None;
-        if self.detect_double_click(x, y) {
+        if self.detect_double_click(x, y, now) {
             ClickResult::DoubleClick
         } else {
             ClickResult::PassThrough
@@ -447,6 +453,46 @@ mod tests {
                 ClickResult::Ignored
             ]
         ));
+    }
+
+    #[test]
+    fn steady_clicks_on_a_shortcut_act_again_after_the_window() {
+        let mut mouse = MouseState::default();
+        mouse.add(Rect::new(0, 0, 6, 1), KeyCode::Char('m'));
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        // A click every 200 ms: the second falls in the window of the first and is
+        // ignored; the third is 400 ms after the first that acted, so it acts.
+        let results: Vec<_> = [0, 200, 400, 600]
+            .into_iter()
+            .map(|ms| mouse.resolve_click_at(1, 0, at(ms)))
+            .collect();
+        assert!(matches!(
+            results.as_slice(),
+            [
+                ClickResult::AreaAction(_),
+                ClickResult::Ignored,
+                ClickResult::AreaAction(_),
+                ClickResult::Ignored
+            ]
+        ));
+    }
+
+    #[test]
+    fn quick_clicks_on_navigate_arrows_repeat() {
+        let mut mouse = MouseState::default();
+        mouse.add(Rect::new(0, 0, 1, 1), KeyCode::Left);
+        mouse.add(Rect::new(3, 0, 1, 1), KeyCode::Right);
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        for x in [0, 3] {
+            for ms in [0, 100] {
+                assert!(matches!(
+                    mouse.resolve_click_at(x, 0, at(1000 * u64::from(x) + ms)),
+                    ClickResult::AreaAction(KeyCode::Left | KeyCode::Right)
+                ));
+            }
+        }
     }
 
     #[test]
