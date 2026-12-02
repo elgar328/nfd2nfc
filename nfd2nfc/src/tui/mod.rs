@@ -73,8 +73,9 @@ async fn run_app(
             }
         }
 
-        // Drain any queued events immediately to prevent scroll lag in Terminal.app
-        while crossterm::event::poll(Duration::ZERO)? {
+        // Drain any queued events immediately to prevent scroll lag in Terminal.app.
+        // Not after a quit: queued keys must not start work that would be cut off.
+        while app.running && crossterm::event::poll(Duration::ZERO)? {
             let event = crossterm::event::read()?;
             app::events::handle_event(app, Some(Ok(event)))?;
         }

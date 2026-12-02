@@ -214,7 +214,10 @@ impl App {
         match self.busy_text() {
             Some(what) if !self.quit_pending => {
                 self.quit_pending = true;
-                self.show_toast(format!("Quitting once {what} (q again: quit now)"), false);
+                self.show_toast(
+                    format!("Quitting once {what} (q or Ctrl+C again: quit now)"),
+                    false,
+                );
             }
             _ => self.running = false,
         }

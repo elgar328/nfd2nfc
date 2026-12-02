@@ -97,9 +97,15 @@ impl TextInput {
         let width_between =
             |from: usize, to: usize| -> usize { chars[from..to].iter().map(char_w).sum() };
 
-        // Scroll so that the text before the cursor plus the cursor cell fits.
+        // Scroll so that the text before the cursor plus the cursor cell (the character
+        // under it, or one column at the end) fits.
+        let cursor_w = chars.get(self.cursor).map_or(1, |c| char_w(c).max(1));
         let mut start = 0;
-        while start < self.cursor && width_between(start, self.cursor) > width - 1 {
+        while start < self.cursor && width_between(start, self.cursor) + cursor_w > width {
+            start += 1;
+        }
+        // Never start with a mark whose base was scrolled off (stops at the cursor).
+        while start < self.cursor && chars.get(start).is_some_and(|c| char_w(c) == 0) {
             start += 1;
         }
 
@@ -158,6 +164,28 @@ mod tests {
         let (text, col) = t.visible(6);
         assert_eq!(text, "라마");
         assert_eq!(col, 4);
+    }
+
+    #[test]
+    fn keeps_a_wide_character_under_the_cursor_in_view() {
+        let mut t = TextInput::new("ab가");
+        t.left();
+        assert_eq!(t.visible(3), ("b가".to_string(), 1));
+    }
+
+    #[test]
+    fn never_starts_with_a_combining_mark() {
+        let t = TextInput::new("e\u{301}xyz");
+        assert_eq!(t.visible(4), ("xyz".to_string(), 3));
+    }
+
+    #[test]
+    fn a_wide_character_in_one_column_shows_nothing() {
+        let mut t = TextInput::new("a가");
+        t.left();
+        assert_eq!(t.visible(1), (String::new(), 0));
+        t.home();
+        assert_eq!(t.visible(1), ("a".to_string(), 0));
     }
 
     #[test]
