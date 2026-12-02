@@ -157,7 +157,7 @@ struct StatusReport {
     plist_exists: bool,
     /// `None` when the config file cannot be read: its counts are not known.
     summary: Option<ConfigSummary>,
-    fda: &'static str,
+    fda: FdaStatus,
     update: UpdateStatus,
 }
 
@@ -240,7 +240,7 @@ impl StatusReport {
             },
             "registered_paths": self.summary.as_ref().map(ConfigSummary::paths_json),
             "protect_patterns": self.summary.as_ref().map(ConfigSummary::protect_json),
-            "full_disk_access": self.fda,
+            "full_disk_access": self.fda.json_str(),
             "update_status": update_status,
             "latest_version": latest_version,
         })
@@ -311,7 +311,7 @@ impl StatusReport {
         };
         writeln!(out, "Registered paths: {paths}")?;
         writeln!(out, "Protect patterns: {protect}")?;
-        writeln!(out, "Full Disk Access: {}", self.fda)?;
+        writeln!(out, "Full Disk Access: {}", self.fda.text())?;
         match &self.update {
             UpdateStatus::Available(ver) => writeln!(out, "Update:           v{ver} available"),
             UpdateStatus::UpToDate(_) => writeln!(out, "Update:           up to date"),
@@ -392,6 +392,35 @@ fn get_watcher_binary_from_plist() -> (Option<String>, Option<String>, bool) {
 /// launchd label of the one-off FDA check job.
 const FDA_CHECK_LABEL: &str = "nfd2nfc-fda-check";
 
+/// Whether the watcher binary has Full Disk Access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FdaStatus {
+    Granted,
+    NotGranted,
+    /// Not checked (no watcher binary), or the check did not finish.
+    Unknown,
+}
+
+impl FdaStatus {
+    /// The `status --json` value.
+    fn json_str(self) -> &'static str {
+        match self {
+            FdaStatus::Granted => "granted",
+            FdaStatus::NotGranted => "not_granted",
+            FdaStatus::Unknown => "unknown",
+        }
+    }
+
+    /// The `status` text.
+    fn text(self) -> &'static str {
+        match self {
+            FdaStatus::Granted => "granted",
+            FdaStatus::NotGranted => "not granted",
+            FdaStatus::Unknown => "unknown",
+        }
+    }
+}
+
 /// Remove the FDA check job from launchd (errors ignored: it may not exist).
 fn remove_fda_job() {
     let _ = ProcessCommand::new("launchctl")
@@ -403,10 +432,10 @@ fn remove_fda_job() {
 
 /// Check FDA by running the watcher binary with --check-fda, submitted through
 /// launchctl so that it does not inherit the terminal's TCC permissions.
-fn check_fda_via_watcher(watcher_path: &Option<String>) -> &'static str {
+fn check_fda_via_watcher(watcher_path: &Option<String>) -> FdaStatus {
     let path = match watcher_path {
         Some(p) if Path::new(p).exists() => p,
-        _ => return "unknown",
+        _ => return FdaStatus::Unknown,
     };
 
     // Clean up any leftover job from a previous run.
@@ -421,7 +450,7 @@ fn check_fda_via_watcher(watcher_path: &Option<String>) -> &'static str {
 
     match submit_status {
         Ok(status) if status.success() => {}
-        _ => return "unknown",
+        _ => return FdaStatus::Unknown,
     }
 
     // Poll for completion (max 1 second, 50ms intervals)
@@ -431,7 +460,7 @@ fn check_fda_via_watcher(watcher_path: &Option<String>) -> &'static str {
 }
 
 /// Poll `launchctl list` for the FDA check job's result (see `parse_fda_status`).
-fn poll_fda_result() -> &'static str {
+fn poll_fda_result() -> FdaStatus {
     let max_attempts = 20; // 20 * 50ms = 1 second
     for _ in 0..max_attempts {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -450,7 +479,7 @@ fn poll_fda_result() -> &'static str {
         }
     }
 
-    "unknown"
+    FdaStatus::Unknown
 }
 
 /// The FDA check's result from `launchctl list <label>` output, or `None` while it
@@ -464,7 +493,7 @@ fn poll_fda_result() -> &'static str {
 /// ```
 /// `LastExitStatus` is a wait status: the exit code shifted left by 8 bits (256 =
 /// exit code 1), or the signal number in the low bits if the check was killed.
-fn parse_fda_status(list: &str) -> Option<&'static str> {
+fn parse_fda_status(list: &str) -> Option<FdaStatus> {
     if list.contains("\"PID\"") {
         return None;
     }
@@ -480,12 +509,12 @@ fn parse_fda_status(list: &str) -> Option<&'static str> {
         .ok()?;
     Some(if raw & 0x7f != 0 {
         // Killed by a signal: the check did not finish.
-        "unknown"
+        FdaStatus::Unknown
     } else {
         match raw >> 8 {
-            0 => "granted",
-            1 => "not granted",
-            _ => "unknown",
+            0 => FdaStatus::Granted,
+            1 => FdaStatus::NotGranted,
+            _ => FdaStatus::Unknown,
         }
     })
 }
@@ -1644,7 +1673,7 @@ mod tests {
                 protect_not_found: 0,
                 protect_invalid: 0,
             }),
-            fda: "granted",
+            fda: FdaStatus::Granted,
             update: UpdateStatus::UpToDate("3.0.0".to_string()),
         }
     }
@@ -1775,6 +1804,19 @@ Update:           up to date
             v["config"],
             json!({"path": "~/.config/nfd2nfc/config.toml", "exists": true, "applied": "yes", "error": null})
         );
+        assert_eq!(v["full_disk_access"], "granted");
+    }
+
+    /// Full Disk Access in snake_case in JSON (like every other value), words in text.
+    #[test]
+    fn status_full_disk_access() {
+        let mut r = report();
+        r.fda = FdaStatus::NotGranted;
+        assert_eq!(r.to_json()["full_disk_access"], "not_granted");
+        assert!(text(&r).0.contains("\nFull Disk Access: not granted\n"));
+        r.fda = FdaStatus::Unknown;
+        assert_eq!(r.to_json()["full_disk_access"], "unknown");
+        assert!(text(&r).0.contains("\nFull Disk Access: unknown\n"));
     }
 
     /// A config file that cannot be read: said so, and no counts (not the defaults').
@@ -1870,12 +1912,12 @@ Update:           up to date
         assert_eq!(parse_fda_status(&list("")), None);
         let status =
             |raw: &str| parse_fda_status(&list(&format!("\t\"LastExitStatus\" = {raw};\n")));
-        assert_eq!(status("0"), Some("granted"));
-        assert_eq!(status("256"), Some("not granted"));
-        assert_eq!(status("512"), Some("unknown"));
+        assert_eq!(status("0"), Some(FdaStatus::Granted));
+        assert_eq!(status("256"), Some(FdaStatus::NotGranted));
+        assert_eq!(status("512"), Some(FdaStatus::Unknown));
         // Killed by a signal (SIGKILL, SIGSEGV): not a result.
-        assert_eq!(status("9"), Some("unknown"));
-        assert_eq!(status("11"), Some("unknown"));
+        assert_eq!(status("9"), Some(FdaStatus::Unknown));
+        assert_eq!(status("11"), Some(FdaStatus::Unknown));
         assert_eq!(status("x"), None);
     }
 
