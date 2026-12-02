@@ -8,8 +8,8 @@ use log::{debug, warn};
 use nfd2nfc_core::config;
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR};
 use nfd2nfc_core::logger::init_logger;
-use once_cell::sync::Lazy;
 use std::any::Any;
+use std::sync::LazyLock;
 
 /// Exit codes of the watcher service. The launchd plist restarts it after a nonzero
 /// exit (or a crash) and never after exit 0.
@@ -49,7 +49,7 @@ async fn main() {
 
     // Force HOME_DIR initialization via lazy singleton.
     // If HOME is not set, exit normally (code 0) to prevent auto-restart.
-    Lazy::force(&HOME_DIR);
+    LazyLock::force(&HOME_DIR);
 
     // The cache folder holds the heartbeat and the restart budget's files.
     if let Some(parent) = HEARTBEAT_PATH.parent()

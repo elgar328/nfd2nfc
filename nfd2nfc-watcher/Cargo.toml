@@ -9,7 +9,6 @@ log = { workspace = true }
 nfd2nfc-core = { path = "../nfd2nfc-core" }
 fsevent-sys = { workspace = true }
 libc = { workspace = true }
-once_cell = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

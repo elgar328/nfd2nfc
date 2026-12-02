@@ -1,7 +1,6 @@
 use crate::dirread::{DirItem, DirRead, is_gone, read_dir_checked};
 use crate::protect::ProtectRules;
 use log::warn;
-use once_cell::sync::Lazy;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -9,7 +8,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc, is_nfd};
 
@@ -330,8 +329,8 @@ impl VolumeKind {
 }
 
 /// Volumes already looked up.
-static VOLUMES: Lazy<Mutex<HashMap<VolumeKey, VolumeKind>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static VOLUMES: LazyLock<Mutex<HashMap<VolumeKey, VolumeKind>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A mounted volume, as the rename checks need it.
 struct Volume {
@@ -429,8 +428,8 @@ type RenameKey = (VolumeKey, bool);
 /// What renames on volumes other than APFS were seen to do, per direction: `true`
 /// when the new name was kept (the directory listing is not read again after each
 /// rename that way), `false` when the old name stayed (such renames are not done).
-static RENAMES_SEEN: Lazy<Mutex<HashMap<RenameKey, bool>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static RENAMES_SEEN: LazyLock<Mutex<HashMap<RenameKey, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn seen_kept(key: &RenameKey) -> Option<bool> {
     RENAMES_SEEN

@@ -1179,7 +1179,6 @@ dependencies = [
  "dirs",
  "libc",
  "log",
- "once_cell",
  "oslog",
  "rayon",
  "serde",
@@ -1198,7 +1197,6 @@ dependencies = [
  "libc",
  "log",
  "nfd2nfc-core",
- "once_cell",
  "tempfile",
  "tokio",
 ]

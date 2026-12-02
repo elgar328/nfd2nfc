@@ -1,11 +1,13 @@
 use crate::constants::CONFIG_PATH;
 use crate::protect::{self, ProtectPattern, ProtectRules};
 use crate::utils::{expand_tilde, prefer_firmlink_path};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex};
 use thiserror::Error;
 
 mod versions;
@@ -490,8 +492,7 @@ pub fn kept_for_entry(path: &Path, entries: &[ActiveEntry], rules: &ProtectRules
 }
 
 /// Folders already reported by [`note_kept_folder`].
-static KEPT_REPORTED: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-    once_cell::sync::Lazy::new(Default::default);
+static KEPT_REPORTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 /// Log once per folder that an NFD name is kept because the folder holds a
 /// configured path.

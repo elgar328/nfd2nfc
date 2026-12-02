@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use crate::utils::expand_tilde;
-use once_cell::sync::Lazy;
 use std::path::PathBuf;
 use std::process;
+use std::sync::LazyLock;
 
 pub const NFD2NFC_SERVICE_LABEL: &str = "io.github.elgar328.nfd2nfc";
 
@@ -17,9 +17,10 @@ pub const HEARTBEAT_MAX_AGE: Duration = Duration::from_millis(HEARTBEAT_BASE_MS 
 /// How often the TUI checks the heartbeat file (same as base interval).
 pub const HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_millis(HEARTBEAT_BASE_MS);
 
-pub static CONFIG_PATH: Lazy<PathBuf> = Lazy::new(|| expand_tilde("~/.config/nfd2nfc/config.toml"));
+pub static CONFIG_PATH: LazyLock<PathBuf> =
+    LazyLock::new(|| expand_tilde("~/.config/nfd2nfc/config.toml"));
 
-pub static HEARTBEAT_PATH: Lazy<PathBuf> = Lazy::new(|| {
+pub static HEARTBEAT_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("nfd2nfc")
@@ -28,16 +29,16 @@ pub static HEARTBEAT_PATH: Lazy<PathBuf> = Lazy::new(|| {
 
 /// Present while a watcher runs; one left behind at start means the last run ended
 /// without a clean stop.
-pub static RUNNING_MARKER_PATH: Lazy<PathBuf> =
-    Lazy::new(|| HEARTBEAT_PATH.with_file_name("running"));
+pub static RUNNING_MARKER_PATH: LazyLock<PathBuf> =
+    LazyLock::new(|| HEARTBEAT_PATH.with_file_name("running"));
 
 /// Times (unix seconds) of recent runs that ended without a clean stop. The watcher
 /// stops being started again after a few in a short time; starting it on purpose
 /// clears the list.
-pub static UNCLEAN_EXITS_PATH: Lazy<PathBuf> =
-    Lazy::new(|| HEARTBEAT_PATH.with_file_name("unclean-exits"));
+pub static UNCLEAN_EXITS_PATH: LazyLock<PathBuf> =
+    LazyLock::new(|| HEARTBEAT_PATH.with_file_name("unclean-exits"));
 
-pub static HOME_DIR: Lazy<PathBuf> = Lazy::new(|| match dirs::home_dir() {
+pub static HOME_DIR: LazyLock<PathBuf> = LazyLock::new(|| match dirs::home_dir() {
     Some(path) => path,
     None => {
         eprintln!("HOME environment variable is not set.");
@@ -47,14 +48,14 @@ pub static HOME_DIR: Lazy<PathBuf> = Lazy::new(|| match dirs::home_dir() {
 });
 
 /// Plist path for the current service label.
-pub static PLIST_PATH: Lazy<PathBuf> = Lazy::new(|| {
+pub static PLIST_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     HOME_DIR
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", NFD2NFC_SERVICE_LABEL))
 });
 
 /// Legacy plist path for migration from Homebrew-managed service.
-pub static LEGACY_PLIST_PATH: Lazy<PathBuf> = Lazy::new(|| {
+pub static LEGACY_PLIST_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     HOME_DIR
         .join("Library/LaunchAgents")
         .join("homebrew.mxcl.nfd2nfc.plist")
