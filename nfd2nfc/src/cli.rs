@@ -1189,6 +1189,11 @@ fn cmd_convert(
     if !found {
         return Err(format!("Path does not exist: {}", path).into());
     }
+    if !matches!(mode_val, ConvertMode::Name) && !expanded.is_dir() {
+        return Err(
+            format!("Not a directory: {path}; use --mode name to convert its own name").into(),
+        );
+    }
 
     // Folder conversions apply protect patterns below the (canonical) target folder.
     let (path_val, rules) = match mode_val {

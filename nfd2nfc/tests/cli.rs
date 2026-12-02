@@ -452,6 +452,29 @@ fn convert_dry_run_matches_conversion() {
     assert_eq!(again["count"], 0);
 }
 
+/// Folder modes refuse a file and point at Name mode, also in dry runs.
+#[test]
+fn convert_folder_mode_on_a_file() {
+    let home = Home::new();
+    fs::write(home.join(&nfd("파일.txt")), "").unwrap();
+    let typed = format!("~/{}", nfd("파일.txt"));
+    for mode in ["top_level", "recursive"] {
+        for dry_run in [false, true] {
+            let mut args = vec!["convert", typed.as_str(), "--mode", mode];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let err = home.fails(&args);
+            assert!(
+                err.contains(&format!("Not a directory: {typed}; use --mode name")),
+                "{args:?}: {err}"
+            );
+        }
+    }
+    // The file is left as it was.
+    assert!(home.join(&nfd("파일.txt")).exists());
+}
+
 #[test]
 fn convert_errors_exit_with_1() {
     use std::os::unix::fs::PermissionsExt;

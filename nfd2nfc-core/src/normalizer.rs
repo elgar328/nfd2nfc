@@ -64,6 +64,9 @@ pub enum NormalizerError {
     #[error("Failed to read directory '{0}': {1}")]
     ReadDirError(String, std::io::Error),
 
+    #[error("Not a directory: '{0}'")]
+    NotADirectory(String),
+
     #[error("Failed to look up '{0}': {1}")]
     LookupError(String, std::io::Error),
 
@@ -90,6 +93,7 @@ impl NormalizerError {
             | NormalizerError::ReadDirError(_, e)
             | NormalizerError::LookupError(_, e) => e.to_string(),
             NormalizerError::InvalidName(_) => "Invalid file/folder name".to_string(),
+            NormalizerError::NotADirectory(_) => "Not a directory".to_string(),
             NormalizerError::Utf8Error => self.to_string(),
         }
     }
@@ -770,6 +774,12 @@ pub fn normalize_directory(
     let root =
         crate::utils::prefer_firmlink_path(fs::canonicalize(target_folder).map_err(read_error)?);
     let root_meta = fs::symlink_metadata(&root).map_err(read_error)?;
+    // Canonical, so never a symlink: anything but a folder has no contents to convert.
+    if !root_meta.file_type().is_dir() {
+        return Err(NormalizerError::NotADirectory(
+            target_folder.display().to_string(),
+        ));
+    }
     let walk = Walk {
         target,
         root: &root,
@@ -1329,6 +1339,25 @@ mod tests {
         .unwrap();
         assert!(result.skipped.is_empty());
         assert_eq!(nfd_names_under(temp.path()), 0);
+    }
+
+    /// A file has no contents to convert.
+    #[test]
+    fn normalize_directory_refuses_a_file() {
+        let temp = TempDir::new().unwrap();
+        let file = create_nfd_file(temp.path(), "파일.txt");
+        for dry_run in [false, true] {
+            let err = normalize_directory(
+                &file,
+                true,
+                NormalizationTarget::NFC,
+                &ProtectRules::empty(),
+                dry_run,
+            )
+            .unwrap_err();
+            assert!(matches!(err, NormalizerError::NotADirectory(_)), "{err}");
+        }
+        assert_eq!(nfd_names_under(temp.path()), 1);
     }
 
     #[test]
