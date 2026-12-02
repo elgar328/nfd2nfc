@@ -2029,6 +2029,20 @@ action = "exclude"
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             assert_eq!(file_names(temp.path()), vec!["config.toml"]);
         }
+
+        // A version that is not a whole number does not make a broken file newer: it
+        // is replaced, with a backup.
+        let text = "config_version = 4.0\nbad =\n";
+        fs::write(&path, text).unwrap();
+        assert!(matches!(
+            load_config_from(&path).1,
+            Some(ConfigError::Parse(_))
+        ));
+        Config::default().save_to_file(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path().join("config.toml.invalid.bak")).unwrap(),
+            text
+        );
     }
 
     #[test]

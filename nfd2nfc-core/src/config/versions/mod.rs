@@ -58,8 +58,9 @@ pub(super) fn detect_version(table: &toml::Table) -> Result<u32, ConfigError> {
 
 /// The `config_version` written at the top level of `text`, read from the text
 /// itself, for a file that does not parse. Only lines before the first table header
-/// are looked at. The key may be bare or quoted; a number too large for `u64` reads
-/// as `u64::MAX` (newer than any version).
+/// are looked at. The key may be bare or quoted; the value must be a whole number,
+/// optionally followed by a comment ("4.0" or "4abc" say nothing). A number too
+/// large for `u64` reads as `u64::MAX` (newer than any version).
 fn declared_version(text: &str) -> Option<u64> {
     let keys = [
         VERSION_KEY.to_string(),
@@ -72,11 +73,15 @@ fn declared_version(text: &str) -> Option<u64> {
         .find_map(|line| {
             let rest = keys.iter().find_map(|k| line.strip_prefix(k.as_str()))?;
             let rest = rest.trim_start().strip_prefix('=')?.trim_start();
-            let digits: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '_')
-                .filter(|c| *c != '_')
-                .collect();
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '_'))
+                .unwrap_or(rest.len());
+            let (number, after) = rest.split_at(end);
+            let after = after.trim_start();
+            if !(after.is_empty() || after.starts_with('#')) {
+                return None;
+            }
+            let digits: String = number.chars().filter(|c| *c != '_').collect();
             // All digits: parsing fails only when the number is too large.
             (!digits.is_empty()).then(|| digits.parse().unwrap_or(u64::MAX))
         })
@@ -182,6 +187,10 @@ mod tests {
             Err(ConfigError::TooNew(5))
         ));
         assert!(matches!(
+            version_of("config_version = 4\t# c\nbad =\n"),
+            Err(ConfigError::TooNew(4))
+        ));
+        assert!(matches!(
             version_of("config_version = 123456789012345678901234567890\n"),
             Err(ConfigError::TooNew(u64::MAX))
         ));
@@ -192,6 +201,10 @@ mod tests {
             "config_version = x\nbad =\n",
             "config_versions = 9\nbad =\n",
             "bad =\n",
+            // Not a whole number: says nothing about the version.
+            "config_version = 4.0\nbad =\n",
+            "config_version = 4abc\nbad =\n",
+            "config_version = 4 5\nbad =\n",
         ] {
             assert!(
                 matches!(version_of(text), Err(ConfigError::Parse(_))),
