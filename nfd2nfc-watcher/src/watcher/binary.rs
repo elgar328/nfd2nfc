@@ -45,6 +45,10 @@ const SIGTERM_GRACE: Duration = Duration::from_millis(50);
 /// Attempts to start the new executable, a second apart.
 const EXEC_ATTEMPTS: u32 = 5;
 
+/// Rounds of `EXEC_ATTEMPTS`: a binary that went missing and came back is tried again
+/// once.
+const EXEC_ROUNDS: u32 = 2;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Keep,
@@ -174,6 +178,23 @@ fn removed(path: &Path) -> ! {
     std::process::exit(exit_code::STOP);
 }
 
+/// Whether nothing is at `path` (an error other than not-found says nothing).
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// Wait up to `BINARY_GONE_AFTER` for a file at `path`. Whether one came.
+async fn comes_back(path: &Path) -> bool {
+    let deadline = Instant::now() + BINARY_GONE_AFTER;
+    while Instant::now() < deadline {
+        tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+        if !is_gone(path) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Start the new executable in place of this process (same process id, so launchd
 /// keeps tracking it). Call after stopping cleanly. A stop requested meanwhile wins.
 pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
@@ -195,23 +216,32 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
         error!("Could not restart on the new binary: its path is unknown. Stopping.");
         std::process::exit(exit_code::STOP);
     };
-    for attempt in 1..=EXEC_ATTEMPTS {
-        // Returns only on failure.
-        let e = std::process::Command::new(path)
-            .args(std::env::args_os().skip(1))
-            .exec();
-        warn!(
-            "Could not start the new binary (attempt {} of {}): {}",
-            attempt, EXEC_ATTEMPTS, e
-        );
-        if attempt < EXEC_ATTEMPTS {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+    for round in 1..=EXEC_ROUNDS {
+        for attempt in 1..=EXEC_ATTEMPTS {
+            // Returns only on failure.
+            let e = std::process::Command::new(path)
+                .args(std::env::args_os().skip(1))
+                .exec();
+            warn!(
+                "Could not start the new binary (attempt {} of {}): {}",
+                attempt, EXEC_ATTEMPTS, e
+            );
+            if attempt < EXEC_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
-    }
-    // Removed meanwhile: as when the watchdog finds it gone.
-    if matches!(path.try_exists(), Ok(false)) {
-        info!("Binary removed. Cleaning up plist and exiting.");
-        removed(path);
+        if !is_gone(path) {
+            break;
+        }
+        // Gone: given the same time to come back as the watchdog gives it (a
+        // reinstall moves it aside), then taken as removed.
+        if !comes_back(path).await {
+            info!("Binary removed. Cleaning up plist and exiting.");
+            removed(path);
+        }
+        if round < EXEC_ROUNDS {
+            info!("The new binary is back. Trying again to start it.");
+        }
     }
     error!("Could not restart on the new binary. Exiting to be started again.");
     // Stopping cleared the marker; this end counts towards the restart budget.
@@ -235,6 +265,22 @@ mod tests {
 
     fn missing() -> std::io::Result<ExeStamp> {
         Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    #[tokio::test]
+    async fn a_binary_that_comes_back_is_noticed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("nfd2nfc-watcher");
+        assert!(is_gone(&path));
+        let put_back = path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(&put_back, "new").unwrap();
+        });
+        let started = Instant::now();
+        assert!(comes_back(&path).await);
+        assert!(started.elapsed() < BINARY_GONE_AFTER);
+        assert!(!is_gone(&path));
     }
 
     #[test]
