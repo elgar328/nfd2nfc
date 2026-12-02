@@ -90,7 +90,8 @@ pub struct DirBrowser {
     pub entries: Vec<BrowserEntry>,
     pub list_state: ListState,
     pub show_hidden: bool,
-    pub render_offset: usize,
+    /// List folders only (the Add Path browser).
+    dirs_only: bool,
     /// Where the list items were drawn in the last render, for mouse hit tests.
     pub list_rows: Rect,
     auto_refresh_timer: TickTimer,
@@ -108,12 +109,21 @@ impl std::fmt::Debug for DirBrowser {
 
 impl DirBrowser {
     pub fn new() -> Self {
+        Self::with_dirs_only(false)
+    }
+
+    /// A browser that lists folders only.
+    pub fn folders() -> Self {
+        Self::with_dirs_only(true)
+    }
+
+    fn with_dirs_only(dirs_only: bool) -> Self {
         let mut browser = Self {
             current_dir: HOME_DIR.clone(),
             entries: Vec::new(),
             list_state: ListState::default(),
             show_hidden: false,
-            render_offset: 0,
+            dirs_only,
             list_rows: Rect::default(),
             auto_refresh_timer: TickTimer::new(AUTO_REFRESH_INTERVAL),
         };
@@ -147,8 +157,7 @@ impl DirBrowser {
                     }
                 }
                 self.current_dir = fallback;
-                self.list_state.select(Some(0));
-                self.render_offset = 0;
+                self.list_state = ListState::default().with_selected(Some(0));
             }
         }
 
@@ -161,11 +170,15 @@ impl DirBrowser {
         let read_result = fs::read_dir(&self.current_dir);
         if let Ok(entries) = read_result {
             let show_hidden = self.show_hidden;
+            let dirs_only = self.dirs_only;
             let mut items: Vec<BrowserEntry> = entries
                 .filter_map(|entry| entry.ok())
                 .filter_map(|entry| {
                     let path = entry.path();
                     let is_dir = path.is_dir();
+                    if dirs_only && !is_dir {
+                        return None;
+                    }
 
                     // Get the actual name from disk
                     let name = if let Ok(actual) = get_actual_file_name(&path) {
@@ -268,37 +281,6 @@ impl DirBrowser {
         }
     }
 
-    pub fn dir_indices(&self) -> Vec<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.is_dir)
-            .map(|(i, _)| i)
-            .collect()
-    }
-
-    pub fn select_next_dir(&mut self) {
-        let dirs = self.dir_indices();
-        if dirs.is_empty() {
-            return;
-        }
-        let current = self.list_state.selected().unwrap_or(0);
-        if let Some(&next) = dirs.iter().find(|&&i| i > current) {
-            self.list_state.select(Some(next));
-        }
-    }
-
-    pub fn select_previous_dir(&mut self) {
-        let dirs = self.dir_indices();
-        if dirs.is_empty() {
-            return;
-        }
-        let current = self.list_state.selected().unwrap_or(0);
-        if let Some(&prev) = dirs.iter().rev().find(|&&i| i < current) {
-            self.list_state.select(Some(prev));
-        }
-    }
-
     pub fn try_enter_selected(&mut self) {
         let path = self
             .selected_entry()
@@ -312,8 +294,7 @@ impl DirBrowser {
     pub fn enter_directory(&mut self, path: &std::path::Path) {
         if path.is_dir() {
             self.current_dir = path.to_path_buf();
-            self.list_state.select(Some(0));
-            self.render_offset = 0;
+            self.list_state = ListState::default().with_selected(Some(0));
             self.refresh();
         }
     }
@@ -322,7 +303,7 @@ impl DirBrowser {
         if let Some(parent) = self.current_dir.parent() {
             let old_dir = self.current_dir.clone();
             self.current_dir = parent.to_path_buf();
-            self.render_offset = 0;
+            *self.list_state.offset_mut() = 0;
             self.refresh();
 
             // Try to select the directory we came from
@@ -334,7 +315,12 @@ impl DirBrowser {
 
     /// The entry drawn at `pos` in the last render.
     pub fn clicked_index(&self, pos: Position) -> Option<usize> {
-        text_util::clicked_list_index(pos, self.list_rows, self.render_offset, self.entries.len())
+        text_util::clicked_list_index(
+            pos,
+            self.list_rows,
+            self.list_state.offset(),
+            self.entries.len(),
+        )
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -363,5 +349,37 @@ pub fn detect_unicode_form(name: &str) -> UnicodeForm {
         (false, true) => UnicodeForm::NFD,
         (true, true) => UnicodeForm::ASCII, // Both true means it's ASCII-compatible
         (false, false) => UnicodeForm::Mixed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_browser_never_selects_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".git", ".github", "src"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        for name in ["Cargo.toml", "README.md"] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let mut browser = DirBrowser::folders();
+        browser.enter_directory(dir.path());
+        assert!(browser.entries.iter().all(|e| e.is_dir));
+
+        // Select a hidden folder, then hide hidden items: the selection is clamped
+        // onto another folder, never onto a file.
+        browser.toggle_hidden();
+        let hidden = browser.entries.iter().position(|e| e.name == ".github");
+        browser.list_state.select(hidden);
+        browser.toggle_hidden();
+        let names: Vec<_> = browser.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "src"]);
+        assert_eq!(
+            browser.selected_entry().map(|e| e.name.as_str()),
+            Some("src")
+        );
     }
 }

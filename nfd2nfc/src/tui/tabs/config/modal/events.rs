@@ -6,7 +6,6 @@ use ratatui::layout::Position;
 use crate::tui::component::{Action, ScrollDirection};
 use crate::tui::dir_browser::SelectionKind;
 use crate::tui::tabs::config::modal::state::AddModalState;
-use crate::tui::text_util;
 use nfd2nfc_core::config::PathAction;
 
 /// Result from modal key handling that needs to be applied to ConfigState by the caller
@@ -27,11 +26,11 @@ pub fn handle_modal_key(
             (None, None)
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            modal.browser.select_previous_dir();
+            modal.browser.select_previous();
             (None, None)
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            modal.browser.select_next_dir();
+            modal.browser.select_next();
             (None, None)
         }
         KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
@@ -81,33 +80,21 @@ pub fn handle_modal_scroll(
     direction: ScrollDirection,
 ) -> Option<Action> {
     match direction {
-        ScrollDirection::Up => modal.browser.select_previous_dir(),
-        ScrollDirection::Down => modal.browser.select_next_dir(),
+        ScrollDirection::Up => modal.browser.select_previous(),
+        ScrollDirection::Down => modal.browser.select_next(),
     }
     None
 }
 
-/// Resolve a click to an entry index in the modal browser (its list shows folders only).
-fn resolve_click_index(modal: &AddModalState, x: u16, y: u16) -> Option<usize> {
-    let dir_entries = modal.browser.dir_indices();
-    let clicked = text_util::clicked_list_index(
-        Position { x, y },
-        modal.browser.list_rows,
-        modal.browser.render_offset,
-        dir_entries.len(),
-    )?;
-    dir_entries.get(clicked).copied()
-}
-
 pub fn handle_modal_mouse_click(modal: &mut AddModalState, x: u16, y: u16) -> Option<Action> {
-    if let Some(index) = resolve_click_index(modal, x, y) {
+    if let Some(index) = modal.browser.clicked_index(Position { x, y }) {
         modal.browser.list_state.select(Some(index));
     }
     None
 }
 
 pub fn handle_modal_double_click(modal: &mut AddModalState, x: u16, y: u16) -> Option<Action> {
-    if let Some(index) = resolve_click_index(modal, x, y)
+    if let Some(index) = modal.browser.clicked_index(Position { x, y })
         && let Some(entry) = modal.browser.entries.get(index)
     {
         if entry.is_parent {

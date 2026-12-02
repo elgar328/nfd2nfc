@@ -12,7 +12,7 @@ impl AddModalState {
     pub fn new() -> Self {
         Self {
             show: false,
-            browser: DirBrowser::new(),
+            browser: DirBrowser::folders(),
             action: PathAction::Watch,
         }
     }

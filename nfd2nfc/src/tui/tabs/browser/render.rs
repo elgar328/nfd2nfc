@@ -141,13 +141,7 @@ pub fn render(
         .block(list_block)
         .highlight_style(Style::default().bg(Color::DarkGray));
 
-    let mut adjusted_state = state.dir_browser.list_state;
-    *adjusted_state.offset_mut() = state.dir_browser.render_offset;
-
-    f.render_stateful_widget(list, chunks[1], &mut adjusted_state);
-
-    // Store rendered offset for mouse click calculations
-    state.dir_browser.render_offset = adjusted_state.offset();
+    f.render_stateful_widget(list, chunks[1], &mut state.dir_browser.list_state);
 
     // Bottom menu logic based on SelectionKind
     let selected_form = state.dir_browser.selected_entry().map(|e| e.form);

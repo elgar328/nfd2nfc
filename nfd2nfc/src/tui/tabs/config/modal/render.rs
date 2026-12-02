@@ -101,12 +101,11 @@ pub fn render_add_modal(
 
     f.render_widget(path_para, chunks[0]);
 
-    // File browser list (directories only)
+    // File browser list (the browser lists folders only)
     let items: Vec<ListItem> = modal
         .browser
         .entries
         .iter()
-        .filter(|e| e.is_dir)
         .map(|entry| {
             if entry.is_parent {
                 ListItem::new(Line::from(vec![
@@ -132,20 +131,7 @@ pub fn render_add_modal(
         .block(list_block)
         .highlight_style(Style::default().bg(Color::DarkGray));
 
-    // Adjust list state: map from entries index to filtered dir-only index
-    let dir_indices = modal.browser.dir_indices();
-
-    let mut adjusted_state = ratatui::widgets::ListState::default();
-    *adjusted_state.offset_mut() = modal.browser.render_offset;
-    if let Some(selected_entry_idx) = modal.browser.list_state.selected()
-        && let Some(pos) = dir_indices.iter().position(|&i| i == selected_entry_idx)
-    {
-        adjusted_state.select(Some(pos));
-    }
-
-    f.render_stateful_widget(list, chunks[1], &mut adjusted_state);
-
-    modal.browser.render_offset = adjusted_state.offset();
+    f.render_stateful_widget(list, chunks[1], &mut modal.browser.list_state);
 
     // Options line
     let options_area = chunks[2];
