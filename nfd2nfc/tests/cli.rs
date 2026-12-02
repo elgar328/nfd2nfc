@@ -1080,6 +1080,15 @@ fn refuses_to_change_a_newer_config() {
     }
     assert_eq!(fs::read_to_string(home.config_file()).unwrap(), newer);
 
+    // The file is fine for the newer version: `config check` asks for an upgrade.
+    let err = home.fails(&["config", "check", "~/a", "--json"]);
+    assert!(
+        err.contains("written by a newer version of nfd2nfc")
+            && err.contains("Upgrade nfd2nfc first.")
+            && !err.contains("Fix "),
+        "{err}"
+    );
+
     let out = home.run(&["config", "list"]);
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);

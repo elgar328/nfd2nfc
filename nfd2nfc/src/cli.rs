@@ -683,6 +683,9 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
     // With a broken file the watcher keeps an earlier config, which is not known here.
     let config = match config::load_config() {
         (config, None) => config,
+        (_, Some(e @ config::ConfigError::TooNew(_))) => {
+            return Err(format!("{} ({}). Upgrade nfd2nfc first.", e.user_message(), e).into());
+        }
         (_, Some(e)) => {
             return Err(format!(
                 "{} ({}). Fix {} first.",
