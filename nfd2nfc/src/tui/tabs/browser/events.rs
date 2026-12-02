@@ -224,6 +224,8 @@ mod tests {
         state.dir_browser.list_state.select(idx);
         state.mode = BrowserMode::TopLevel;
         state.action = BrowserAction::Convert;
+        // Not the protect patterns of whoever runs the test.
+        state.rules = nfd2nfc_core::protect::ProtectRules::empty();
 
         assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
         assert!(state.converting.is_some());

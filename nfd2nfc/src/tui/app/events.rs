@@ -39,8 +39,10 @@ pub struct MouseState {
     areas: Vec<ClickableArea>,
     /// The last click outside any area, for double-click detection.
     last_click: Option<(u16, u16, Instant)>,
-    /// The last click on an area, to tell a quick second click on it.
-    last_area_click: Option<(Rect, Instant)>,
+    /// The key of the last click on an area, to tell a quick second click on it. By
+    /// key, not by place: a shortcut that changes its label (Mode, Protect, Action)
+    /// moves or resizes its area in the redraw between the clicks.
+    last_area_click: Option<(KeyCode, Instant)>,
 }
 
 /// Whether a quick second click on a shortcut repeats it: only for moving through a
@@ -116,8 +118,8 @@ impl MouseState {
             let now = Instant::now();
             let again = self
                 .last_area_click
-                .is_some_and(|(rect, t)| rect == area.rect && within_double_click(t, now));
-            self.last_area_click = Some((area.rect, now));
+                .is_some_and(|(key, t)| key == area.action && within_double_click(t, now));
+            self.last_area_click = Some((area.action, now));
             self.last_click = None;
             if again && !repeats_on_click(area.action) {
                 return ClickResult::Ignored;
@@ -426,6 +428,24 @@ mod tests {
         assert!(matches!(
             mouse.resolve_click(11, 0),
             ClickResult::AreaAction(KeyCode::Char('s'))
+        ));
+    }
+
+    #[test]
+    fn a_shortcut_that_moved_after_the_first_click_is_still_the_same() {
+        let mut mouse = MouseState::default();
+        mouse.add(Rect::new(10, 0, 15, 1), KeyCode::Char('m'));
+        let first = mouse.resolve_click(12, 0);
+        // Redrawn with a longer label: the area moved left and grew.
+        mouse.clear();
+        mouse.add(Rect::new(8, 0, 20, 1), KeyCode::Char('m'));
+        let second = mouse.resolve_click(12, 0);
+        assert!(matches!(
+            [first, second],
+            [
+                ClickResult::AreaAction(KeyCode::Char('m')),
+                ClickResult::Ignored
+            ]
         ));
     }
 
