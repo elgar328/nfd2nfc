@@ -155,6 +155,36 @@ mod tests {
     }
 
     #[test]
+    fn convert_is_shown_only_where_enter_converts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("plain")).unwrap();
+        std::fs::write(dir.path().join("\u{1100}\u{1161}.txt"), "").unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = no_patterns_config(dir.path());
+        state.reload_rules();
+        state.dir_browser.enter_directory(dir.path());
+        let convert = |state: &mut BrowserState| draw(state, 80, 24).contains("[↵]Convert");
+
+        // "..", no selection, and a folder whose name has nothing to convert in Name
+        // only mode: Enter does nothing.
+        assert!(!convert(&mut state));
+        state.dir_browser.list_state.select(None);
+        assert!(!convert(&mut state));
+        let plain = state
+            .dir_browser
+            .entries
+            .iter()
+            .position(|e| e.name == "plain");
+        state.dir_browser.list_state.select(plain);
+        state.mode = BrowserMode::NameOnly;
+        assert!(!convert(&mut state));
+        state.mode = BrowserMode::TopLevel;
+        assert!(convert(&mut state));
+        select(&mut state, "\u{1100}\u{1161}.txt");
+        assert!(convert(&mut state));
+    }
+
+    #[test]
     fn says_why_a_folder_cannot_be_read() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

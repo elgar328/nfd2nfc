@@ -187,8 +187,9 @@ mod tests {
         });
     }
 
-    /// The header, every tab (the Config modals, a Browser converting, Logs with
-    /// entries and still loading) and a toast draw at any size, down to an empty
+    /// The header, every tab (the Config modals, a Browser converting, showing the
+    /// protect notice or a folder it cannot read, Logs with entries and still
+    /// loading) and a toast draw at any size, down to an empty
     /// terminal, without panicking (overflow checks are on in tests).
     #[test]
     fn draws_at_tiny_sizes() {
@@ -197,6 +198,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("a")).unwrap();
+        // A protected folder (after ".." and "a"), for the protect notice.
+        std::fs::create_dir(dir.path().join("가나다라마바사")).unwrap();
         let mut config = Config::default();
         config
             .paths
@@ -205,6 +208,19 @@ mod tests {
         let mut home = HomeState::offline();
         let mut browser = BrowserState::new();
         browser.dir_browser.enter_directory(dir.path());
+        // The protect notice, with a pattern cut to the width.
+        let mut noticed = BrowserState::new();
+        noticed.config_path = dir.path().join("notice.toml");
+        std::fs::write(
+            &noticed.config_path,
+            "protect_patterns = [\"가나다라마바사\"]\n",
+        )
+        .unwrap();
+        noticed.reload_rules();
+        noticed.dir_browser.enter_directory(dir.path());
+        noticed.dir_browser.list_state.select(Some(2));
+        noticed.mode = BrowserMode::TopLevel;
+        assert!(noticed.protect_notice(80).is_some());
         // A folder that cannot be read: only ".." is listed, and the reason under it
         // (also with nothing listed, as for "/"). Set after reading the folder,
         // which clears the error.
@@ -299,6 +315,7 @@ mod tests {
                         app::render::render_header(f, layout.header, &shared, &mut mouse);
                         home.render(f, area, &shared, &mut mouse);
                         browser.render(f, area, &shared, &mut mouse);
+                        noticed.render(f, area, &shared, &mut mouse);
                         converting.render(f, area, &shared, &mut mouse);
                         logs.render(f, area, &shared, &mut mouse);
                         not_started_logs.render(f, area, &shared, &mut mouse);

@@ -94,6 +94,21 @@ pub fn truncate_end(text: &str, max_width: usize) -> String {
         .collect()
 }
 
+/// The start of `text` within `max_width` columns, ending with "…" when cut. Shown
+/// in NFC, so a cut never splits a composed character.
+pub fn ellipsize_end(text: &str, max_width: usize) -> String {
+    let text: String = text.nfc().collect();
+    if text.width() <= max_width {
+        return text;
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut head = truncate_end(&text, max_width - 1);
+    head.push('…');
+    head
+}
+
 /// Resolve a mouse click to a list item index.
 ///
 /// `rows` is the area the list items were drawn in (one line each), `offset` the
@@ -110,6 +125,17 @@ pub fn clicked_list_index(pos: Position, rows: Rect, offset: usize, count: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ellipsize_end_keeps_the_start_in_nfc() {
+        assert_eq!(ellipsize_end("가나다", 5), "가나…");
+        assert_eq!(ellipsize_end("가나다", 4), "가…");
+        assert_eq!(ellipsize_end("\u{1100}\u{1161}\u{1102}\u{1161}", 4), "가나");
+        assert_eq!(ellipsize_end("\u{1100}\u{1161}\u{1102}\u{1161}", 3), "가…");
+        assert_eq!(ellipsize_end("abc", 3), "abc");
+        assert_eq!(ellipsize_end("abc", 0), "");
+        assert_eq!(ellipsize_end("abc", 1), "…");
+    }
 
     #[test]
     fn truncate_start_keeps_the_end_by_display_width() {

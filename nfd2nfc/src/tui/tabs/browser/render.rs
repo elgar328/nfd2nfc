@@ -29,9 +29,9 @@ pub fn render(
     _shared: &SharedState,
     mouse: &mut MouseState,
 ) {
-    // Hide Convert button for Parent and files with nothing to convert
+    // No Convert where Enter does nothing (see `current_action`).
     let kind = state.dir_browser.selection_kind();
-    let hide_convert = matches!(kind, SelectionKind::Parent | SelectionKind::FileInvariant);
+    let hide_convert = state.current_action().is_none();
 
     // While a conversion runs, Convert and the options cannot be used.
     let busy = state.converting.is_some();
@@ -294,7 +294,7 @@ pub fn render(
             let name = text_util::truncate_end(&job.name, room);
             Some((format!("{prefix}{name}{suffix}"), false))
         }
-        None => state.protect_notice(),
+        None => state.protect_notice(usize::from(options_area.width)),
     };
     if let Some((message, danger)) = notice {
         let style = if danger {

@@ -13,7 +13,9 @@ use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
 use crate::tui::terminal;
+use crate::tui::text_util;
 use crate::tui::tick_timer::TickTimer;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserAction {
@@ -115,18 +117,6 @@ pub struct ConversionRequest {
 /// How often the config file is looked at for changed protect patterns.
 const RULES_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Maximum characters of a pattern shown in a notice line.
-const NOTICE_PATTERN_MAX: usize = 24;
-
-fn shorten(s: &str) -> String {
-    if s.chars().count() <= NOTICE_PATTERN_MAX {
-        s.to_string()
-    } else {
-        let head: String = s.chars().take(NOTICE_PATTERN_MAX - 1).collect();
-        format!("{}…", head)
-    }
-}
-
 impl std::fmt::Debug for BrowserState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserState")
@@ -189,8 +179,10 @@ impl BrowserState {
         }
     }
 
-    /// Warning shown above the options: (message, is_danger).
-    pub fn protect_notice(&self) -> Option<(String, bool)> {
+    /// Warning shown above the options, `width` columns wide: (message, is_danger).
+    /// A protected pattern is cut to fit; protection is said to be bypassed only when
+    /// Enter would convert something.
+    pub fn protect_notice(&self, width: usize) -> Option<(String, bool)> {
         if !self.protect && self.protect_applicable() {
             return Some((
                 "⚠ Protect off: protected items will be renamed. Apps may break.".to_string(),
@@ -209,25 +201,25 @@ impl BrowserState {
             }
             Err(_) => return None,
         };
+        let bypass = if self.current_action().is_some() {
+            ": conversion bypasses protection"
+        } else {
+            ""
+        };
+        let notice = |before: &str, after: &str, pattern: &str| {
+            let room = width
+                .saturating_sub(before.width() + after.width() + bypass.width())
+                .max(1);
+            let pattern = text_util::ellipsize_end(pattern, room);
+            format!("{before}{pattern}{after}{bypass}")
+        };
         let root = Path::new("/");
         if let Some(pattern) = rules.check(root, &self.dir_browser.current_dir) {
-            return Some((
-                format!(
-                    "⚠ Inside protected \"{}\": conversion bypasses protection",
-                    shorten(pattern)
-                ),
-                false,
-            ));
+            return Some((notice("⚠ Inside protected \"", "\"", pattern), false));
         }
         let entry = self.dir_browser.selected_entry().filter(|e| !e.is_parent)?;
         let pattern = rules.check(root, &entry.path)?;
-        Some((
-            format!(
-                "⚠ Protected item (\"{}\"): conversion bypasses protection",
-                shorten(pattern)
-            ),
-            false,
-        ))
+        Some((notice("⚠ Protected item (\"", "\")", pattern), false))
     }
 
     /// The action Enter takes on the selection, and whether `t` may change it: a
@@ -310,10 +302,10 @@ impl BrowserState {
     pub fn poll_conversion(&mut self) -> Option<(String, bool)> {
         let job = self.converting.as_ref()?;
         let result = match job.rx.try_recv() {
-            Ok(result) => result,
+            Ok(result) => result.map_err(|e| format!("Conversion failed: {e}")),
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(format!(
-                "the conversion ended unexpectedly{}",
+                "The conversion ended unexpectedly{}",
                 terminal::worker_panic_note(terminal::CONVERSION_THREAD)
             )),
         };
@@ -322,7 +314,7 @@ impl BrowserState {
         self.auto_adjust_mode();
         Some(match result {
             Ok(summary) => summary_message(&summary, &job.base),
-            Err(e) => (format!("Conversion failed: {e}"), true),
+            Err(message) => (message, true),
         })
     }
 }
@@ -440,6 +432,84 @@ mod tests {
             target: NormalizationTarget::NFC,
             rules: ProtectRules::empty(),
         }
+    }
+
+    #[test]
+    fn the_protect_notice_fits_and_shows_the_pattern_composed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("가".repeat(30));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("\u{1100}\u{1161}.txt"), "").unwrap();
+        // A name pattern in NFD: names are compared in one form.
+        let config = dir.path().join("config.toml");
+        let pattern = "\u{1100}\u{1161}".repeat(30);
+        std::fs::write(&config, format!("protect_patterns = [\"{pattern}\"]\n")).unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = config;
+        state.reload_rules();
+        state.dir_browser.enter_directory(&folder);
+
+        // ".." selected: nothing to convert, so nothing is bypassed.
+        let (notice, _) = state.protect_notice(60).unwrap();
+        assert!(!notice.contains("bypasses"), "{notice}");
+        assert!(!notice.contains('\u{1100}'), "{notice}");
+        assert!(notice.width() <= 60, "{notice}");
+        assert!(notice.contains("가…\""), "{notice}");
+
+        let idx = state
+            .dir_browser
+            .entries
+            .iter()
+            .position(|e| e.name == "\u{1100}\u{1161}.txt");
+        state.dir_browser.list_state.select(idx);
+        let (notice, _) = state.protect_notice(60).unwrap();
+        assert!(
+            notice.ends_with(": conversion bypasses protection"),
+            "{notice}"
+        );
+        assert!(notice.width() <= 60, "{notice}");
+        assert!(notice.contains("가가…\""), "{notice}");
+    }
+
+    #[test]
+    fn a_conversion_that_ended_without_a_result_says_so() {
+        let _lock = terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(dir.path());
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        state.converting = Some(ConvertJob {
+            name: "x".to_string(),
+            base: PathBuf::new(),
+            started: Instant::now(),
+            rx,
+        });
+        assert_eq!(
+            state.poll_conversion(),
+            Some(("The conversion ended unexpectedly".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn a_failed_conversion_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(dir.path());
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("x".to_string())).unwrap();
+        state.converting = Some(ConvertJob {
+            name: "x".to_string(),
+            base: PathBuf::new(),
+            started: Instant::now(),
+            rx,
+        });
+        assert_eq!(
+            state.poll_conversion(),
+            Some(("Conversion failed: x".to_string(), true))
+        );
     }
 
     #[test]
