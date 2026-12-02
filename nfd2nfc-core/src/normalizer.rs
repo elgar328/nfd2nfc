@@ -147,8 +147,9 @@ pub fn get_actual_file_name_os(path: &Path) -> Result<OsString, NormalizerError>
     request.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     request.commonattr = libc::ATTR_CMN_NAME;
 
-    /// u32 total length + attrreference_t + the name (NAME_MAX is 255 UTF-16 units,
-    /// up to 765 UTF-8 bytes, + NUL), with room to spare.
+    /// u32 total length + attrreference_t + the name + NUL. A name is at most 255
+    /// UTF-16 units on HFS+ and APFS, up to 765 UTF-8 bytes (more than NAME_MAX, 255
+    /// bytes), so there is room to spare.
     #[repr(C, align(8))]
     struct NameBuf([u8; 4 + 8 + 1024 + 8]);
     let mut buf = NameBuf([0; 4 + 8 + 1024 + 8]);
@@ -258,7 +259,7 @@ impl std::fmt::Display for SkipReason {
             }
             SkipReason::NotKept => "the volume does not keep a name changed between NFC and NFD",
             SkipReason::MountPoint => {
-                "it is a mount point (its name belongs to the volume mounted there)"
+                "the item is a mount point (its name belongs to the volume mounted there)"
             }
         })
     }
@@ -332,13 +333,14 @@ impl VolumeKind {
 static VOLUMES: Lazy<Mutex<HashMap<VolumeKey, VolumeKind>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// The volume holding `dir` (on device `dev`), or `None` if it cannot be told.
+/// A mounted volume, as the rename checks need it.
 struct Volume {
     key: VolumeKey,
     /// Mounted from this computer (not over the network).
     local: bool,
 }
 
+/// The volume holding `dir` (on device `dev`), or `None` if it cannot be told.
 fn volume_of(dev: u64, dir: &Path) -> Option<Volume> {
     let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: statfs is a plain C struct filled by the call.
@@ -652,8 +654,10 @@ enum Refused {
 /// path (the items themselves may be symlinks). Not in the `libc` crate.
 const RENAME_NOFOLLOW_ANY: libc::c_uint = 0x0000_0010;
 
-/// `renamex_np` without following symlinks in the paths. Where the flag is not
-/// known (`EINVAL` before macOS 11), a plain rename.
+/// `renamex_np` without following symlinks in the paths. Where that flag is not known
+/// (`EINVAL` before macOS 11), a call without other `flags` falls back to a plain
+/// rename; with other flags the error is returned, and `rename_no_replace` then
+/// checks the target itself.
 fn rename_nofollow(from: &CStr, to: &CStr, flags: libc::c_uint) -> std::io::Result<()> {
     // SAFETY: both are valid C strings.
     let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags | RENAME_NOFOLLOW_ANY) };
@@ -1508,6 +1512,10 @@ mod tests {
             rename_checked(Path::new("/dev"), "dev2"),
             RenameOutcome::Skipped(SkipReason::MountPoint)
         ));
+        assert_eq!(
+            SkipReason::MountPoint.to_string(),
+            "the item is a mount point (its name belongs to the volume mounted there)"
+        );
         // An ordinary folder is not one.
         let temp = TempDir::new().unwrap();
         let dir = fs::canonicalize(temp.path()).unwrap();
