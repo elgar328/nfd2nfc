@@ -52,21 +52,36 @@ use std::path::Path;
 const PROTECT_SUFFIX: &str =
     "never renamed by the watcher, or by Browser/CLI conversion while Protect is on.";
 
+/// Whether the entry's folder name, as written and as found, is NFC.
+fn own_name_is_nfc(entry: &PathEntry) -> bool {
+    let name_is_nfc = |path: &Path| {
+        path.file_name()
+            .is_none_or(|n| unicode_normalization::is_nfc(&n.to_string_lossy()))
+    };
+    name_is_nfc(Path::new(&entry.raw)) && entry.canonical.as_deref().is_none_or(name_is_nfc)
+}
+
 fn path_description(idx: usize, entries: &[PathEntry]) -> String {
     let entry = &entries[idx];
     let desc = match &entry.status {
         PathStatus::Active => {
-            let desc = match entry.action {
+            let mut desc = match entry.action {
                 PathAction::Watch => {
-                    "Watches this directory and all subdirectories and auto-converts NFD names to NFC, including existing ones when the watcher starts. The directory's own name and the folders containing it are not changed."
+                    "Converts NFD names to NFC in this folder and all its subfolders.".to_string()
                 }
                 PathAction::WatchTopLevel => {
-                    "Watches this directory only, not subdirectories, and auto-converts NFD names to NFC, including existing ones when the watcher starts. The directory's own name and the folders containing it are not changed."
+                    "Converts NFD names to NFC directly in this folder, not in its subfolders."
+                        .to_string()
                 }
                 PathAction::Exclude => {
-                    "Excludes this directory, including its own name, and everything inside it from watching."
+                    "The watcher leaves this folder, its own name and everything inside it unchanged."
+                        .to_string()
                 }
             };
+            // Said only where it shows: a watched folder whose own name is not NFC.
+            if entry.action.is_watch() && !own_name_is_nfc(entry) {
+                desc.push_str(" This folder's own name is not converted.");
+            }
             match (entry.other_volume_in, entry.overrides) {
                 (Some(p), _) => format!(
                     "On another volume inside #{}, so it is watched on its own. {}",
@@ -83,7 +98,7 @@ fn path_description(idx: usize, entries: &[PathEntry]) -> String {
                     )
                 }
                 (None, Some(p)) => format!("Overrides #{}. {}", p + 1, desc),
-                (None, None) => desc.to_string(),
+                (None, None) => desc,
             }
         }
         PathStatus::Redundant(n) => {
@@ -558,6 +573,33 @@ mod tests {
         let out = draw_at(&mut state, width, 24);
         // In the path box and in the list.
         assert_eq!(out.matches("TAIL").count(), 2, "{out}");
+    }
+
+    /// A watched folder's own name is mentioned only where it is not NFC.
+    #[test]
+    fn the_own_name_note_shows_only_for_a_name_not_in_nfc() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        let decomposed = dir.path().join("\u{1100}\u{1161}");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::create_dir(&decomposed).unwrap();
+        let mut config = Config::default();
+        config.paths.push(PathEntry::new(plain, PathAction::Watch));
+        config
+            .paths
+            .push(PathEntry::new(decomposed, PathAction::WatchTopLevel));
+        config.refresh_statuses();
+        let note = "This folder's own name is not converted.";
+        let descriptions: Vec<String> = (0..config.paths.len())
+            .map(|i| path_description(i, &config.paths))
+            .collect();
+        for (entry, desc) in config.paths.iter().zip(&descriptions) {
+            assert_eq!(
+                desc.contains(note),
+                entry.raw.ends_with("\u{1161}"),
+                "{desc}"
+            );
+        }
     }
 
     #[test]
