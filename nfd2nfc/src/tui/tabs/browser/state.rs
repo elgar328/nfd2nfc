@@ -128,7 +128,7 @@ pub struct ConversionRequest {
 /// and the `rules_generation`.
 type ProtectionKey = (PathBuf, bool, u64);
 
-/// A protection as `selection_protection` gives it: (pattern, inside).
+/// A protection as `ProtectRules::protecting` judges it: (pattern, inside).
 type Protected = Option<(String, bool)>;
 
 /// How often the config file is looked at for changed protect patterns.
@@ -255,18 +255,23 @@ impl BrowserState {
             None => (self.dir_browser.current_dir.clone(), true),
         };
         let key = (path, folder, self.rules_generation);
-        if let Some((cached, value)) = &*self.protection_cache.borrow()
-            && *cached == key
-        {
-            return value.clone();
-        }
-        let value = conversion_target(&key.0, folder).ok().and_then(|target| {
-            rules
-                .protecting(&target, !folder)
-                .map(|p| (p.pattern.to_string(), p.inside || selected.is_none()))
+        let cached = match &*self.protection_cache.borrow() {
+            Some((cached_key, value)) if *cached_key == key => Some(value.clone()),
+            _ => None,
+        };
+        // The cache holds the judgment of the path alone: the same folder is the
+        // selection outside it and the location shown inside it.
+        let judged = cached.unwrap_or_else(|| {
+            let value = conversion_target(&key.0, folder).ok().and_then(|target| {
+                rules
+                    .protecting(&target, !folder)
+                    .map(|p| (p.pattern.to_string(), p.inside))
+            });
+            *self.protection_cache.borrow_mut() = Some((key, value.clone()));
+            value
         });
-        *self.protection_cache.borrow_mut() = Some((key, value.clone()));
-        value
+        // The location shown: whatever protects it, the user is inside it.
+        judged.map(|(pattern, inside)| (pattern, inside || selected.is_none()))
     }
 
     /// The action Enter takes on the selection, and whether `t` may change it: a
@@ -551,6 +556,39 @@ mod tests {
         );
         assert!(notice.width() <= 60, "{notice}");
         assert!(notice.contains("\"가…\""), "{notice}");
+    }
+
+    /// A folder is judged as the selection outside it and as the location shown
+    /// inside it, whichever was drawn before.
+    #[test]
+    fn the_protect_notice_follows_into_and_out_of_a_protected_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // Canonical, as the Browser shows it.
+        let app = std::fs::canonicalize(dir.path()).unwrap().join("Foo.app");
+        std::fs::create_dir(&app).unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "protect_patterns = [\"*.app\"]\n").unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = config;
+        state.reload_rules();
+        state.mode = BrowserMode::TopLevel;
+        let selected = "⚠ Protected by \"*.app\": not converted while Protect is on";
+        let inside = "⚠ Inside protected \"*.app\"";
+        let notice = |state: &BrowserState| state.protect_notice(80).unwrap().0;
+        // Drawn inside first, then the folder selected from outside, and back in.
+        state.dir_browser.enter_directory(&app);
+        assert!(
+            state
+                .dir_browser
+                .selected_entry()
+                .is_some_and(|e| e.is_parent)
+        );
+        assert_eq!(notice(&state), inside);
+        state.dir_browser.go_parent();
+        assert_eq!(state.dir_browser.selected_entry().unwrap().path, app);
+        assert_eq!(notice(&state), selected);
+        state.dir_browser.try_enter_selected();
+        assert_eq!(notice(&state), inside);
     }
 
     #[test]
