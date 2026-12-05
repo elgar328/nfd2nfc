@@ -262,7 +262,7 @@ mod tests {
             entry("Watcher started"),
             entry("A message long enough to wrap on a narrow terminal"),
         ]);
-        // Still loading: nothing is read before the tab is shown.
+        // Not started yet (before the first tick).
         let mut not_started_logs = LogsState::new();
         let mut toast = ToastState::new();
         toast.push(

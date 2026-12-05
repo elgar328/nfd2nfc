@@ -212,7 +212,7 @@ pub struct LogsState {
     /// The entry at entries[0] has absolute index = next_entry_index - entries.len().
     next_entry_index: usize,
 
-    /// Reading has started (`start`): the first time the tab was shown.
+    /// Reading has started (`start`), on the first tick.
     started: bool,
     /// The result of reading past logs, until it has come. A channel of its own: a
     /// reading thread that ends without a result disconnects it.
@@ -269,7 +269,7 @@ impl LogsState {
         self.stream_notice.take()
     }
 
-    /// Start reading, once: the stream first, so no entry falls between it and the
+    /// Start reading, once (on the first tick): the stream first, so no entry falls between it and the
     /// past logs (`merge_initial` drops what both have), then `log show` on a thread
     /// of its own.
     pub fn start(&mut self) {
