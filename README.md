@@ -69,7 +69,7 @@ A watched directory does not extend into another volume mounted inside it, such 
 - a **name** such as `*.app` or `.*` (`*` and `?` are wildcards), matched against every file and folder name, or
 - a **path** starting with `/` or `~/` such as `~/Library`, which protects that folder and everything inside it.
 
-Matching ignores letter case and Unicode normalization. Patterns only apply inside a watched directory or conversion target, so you can still watch a folder inside a protected location, for example iCloud Drive inside `~/Library`. The defaults protect `~/Library`, macOS system folders, hidden items, app bundles, and media libraries. Press `r` to restore them.
+Matching ignores letter case and Unicode normalization. Patterns are judged inside a watched directory, so you can still watch a folder inside a protected location, for example iCloud Drive inside `~/Library`. With Protect on, a manual conversion also refuses a target that is protected or lies inside a protected location, judged the same way: from the watched directory that contains it, otherwise from `/`. The defaults protect `~/Library`, macOS system folders, hidden items, app bundles, and media libraries. Press `r` to restore them.
 
 `exclude` only limits what the watcher monitors, while protect patterns also apply to manual conversion. An exclude path keeps applying while its folder does not exist, so a folder created there later is left alone too.
 
@@ -107,7 +107,7 @@ The Logs tab lets you browse past watcher logs and follow new entries in real ti
 
 The Browser tab lets you inspect files and directories for their Unicode normalization form and convert them directly. The watcher also converts existing names in watched directories when it starts, so use this tab for places it does not watch or to convert names to NFD.
 
-Folder conversions skip items that match protect patterns while **Protect** is on. Press `p` to turn it off and convert protected items as well. It turns back on when you leave the tab. If the config file cannot be read, folder conversions with Protect on are refused instead of falling back to the default patterns: fix the file, or turn Protect off (`--no-protect` in the CLI).
+While **Protect** is on, conversions skip items that match protect patterns, and a selection that is itself protected is not converted (for example in `~/Library` outside your watched directories, or in `/tmp`). Press `p` to turn it off and convert protected items as well. It turns back on when you leave the tab. If the config file cannot be read, conversions with Protect on are refused instead of falling back to the default patterns: fix the file, or turn Protect off (`--no-protect` in the CLI).
 
 Names that mix composed and decomposed characters are shown as **Mixed** and convert to NFC.
 
@@ -132,7 +132,7 @@ nfd2nfc log show [--last 30m] [--json]
 nfd2nfc log stream [--json]
 ```
 
-Commands exit with status 1 on an error, including a conversion that leaves some items unconverted (the report, or JSON, is still printed). Arguments that cannot be parsed (an unknown option, or a value such as `--mode bogus`, `config remove 0` or `log show --last 1x`) exit with status 2.
+Commands exit with status 1 on an error, including a conversion that leaves some items unconverted (the report, or JSON, is still printed). A conversion refused as protected also exits with status 1 and prints nothing to stdout. Arguments that cannot be parsed (an unknown option, or a value such as `--mode bogus`, `config remove 0` or `log show --last 1x`) exit with status 2.
 
 Example:
 

@@ -191,7 +191,7 @@ pub fn render(
     };
 
     // Click areas, none while a conversion runs: Action where `t` changes it (a
-    // folder conversion); Mode for folders; Protect where it applies.
+    // folder conversion); Mode for folders; Protect where a conversion would use it.
     let action_clickable = !busy && matches!(current, Some((_, true)));
     let mode_clickable = !busy && kind.is_dir();
 
@@ -215,7 +215,7 @@ pub fn render(
         Span::styled(mode_text, mode_text_style),
     ];
 
-    // Protect: applies to folder conversions only
+    // Protect: N/A where Enter converts nothing
     let protect_applicable = state.protect_applicable();
     let protect_clickable = !busy && protect_applicable;
     let protect_spans = if protect_applicable {

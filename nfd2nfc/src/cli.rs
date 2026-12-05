@@ -783,8 +783,8 @@ fn load_config_for_read() -> Config {
     config
 }
 
-/// Protect rules for a folder conversion. Refuses when the config cannot be read:
-/// the default patterns would leave out the user's own.
+/// Protect rules for a conversion with protection. Refuses when the config cannot be
+/// read: the default patterns would leave out the user's own.
 fn protect_rules_for_convert() -> Result<ProtectRules, String> {
     config::load_protect_rules().map_err(|e| {
         let hint = match e {
@@ -1481,23 +1481,22 @@ fn cmd_convert(
         );
     }
 
-    // Folder conversions apply protect patterns below the (canonical) target folder.
-    let (path_val, rules) = match mode_val {
-        ConvertMode::Name => (expanded, ProtectRules::empty()),
+    // With protection, a target that is protected or lies inside a protected location
+    // is refused (judged from the watched folder that contains it, otherwise from
+    // `/`), and folder conversions skip the protected items below it.
+    let rules = if no_protect {
+        ProtectRules::empty()
+    } else {
+        protect_rules_for_convert()?
+    };
+    let path_val = match mode_val {
+        ConvertMode::Name => expanded,
         ConvertMode::TopLevel | ConvertMode::Recursive => {
-            let rules = if no_protect {
-                ProtectRules::empty()
-            } else {
-                protect_rules_for_convert()?
-            };
-            (
-                fs::canonicalize(&expanded).map_err(|e| path_error(path, &e))?,
-                rules,
-            )
+            fs::canonicalize(&expanded).map_err(|e| path_error(path, &e))?
         }
     };
 
-    let outcome = run_conversion(&path_val, mode_val, target_val, &rules, dry_run)?;
+    let outcome = run_conversion(&path_val, path, mode_val, target_val, &rules, dry_run)?;
     if json {
         let key = if dry_run {
             "would_convert"
@@ -1535,9 +1534,11 @@ struct Outcome {
 }
 
 /// Convert `path` (or with `dry_run`, find what would be converted: folder modes walk
-/// exactly as the conversion does, without renaming).
+/// exactly as the conversion does, without renaming). A protected target is refused,
+/// named as `typed`.
 fn run_conversion(
     path: &Path,
+    typed: &str,
     mode: ConvertMode,
     target: NormalizationTarget,
     rules: &ProtectRules,
@@ -1549,12 +1550,15 @@ fn run_conversion(
     let recursive = match mode {
         ConvertMode::Name => {
             let result = if dry_run {
-                normalizer::preview_single_file(path, target)
+                normalizer::preview_single_file(path, target, rules)
             } else {
-                normalizer::normalize_single_file(path, target)
+                normalizer::normalize_single_file(path, target, rules)
             };
             let (items, errors) = match result {
                 Ok(result) => (result.iter().map(shown).collect(), Vec::new()),
+                Err(normalizer::NormalizerError::Protected {
+                    pattern, inside, ..
+                }) => return Err(protected_refusal(typed, &pattern, inside).into()),
                 Err(e) => (Vec::new(), vec![single_error(path, e)]),
             };
             return Ok(Outcome {
@@ -1567,13 +1571,28 @@ fn run_conversion(
         ConvertMode::TopLevel => false,
         ConvertMode::Recursive => true,
     };
-    let result = normalizer::normalize_directory(path, recursive, target, rules, dry_run)?;
+    let result = match normalizer::normalize_directory(path, recursive, target, rules, dry_run) {
+        Err(normalizer::NormalizerError::Protected {
+            pattern, inside, ..
+        }) => return Err(protected_refusal(typed, &pattern, inside).into()),
+        result => result?,
+    };
     Ok(Outcome {
         items: result.converted.iter().map(shown).collect(),
         errors: result.errors,
         skipped: display_paths(&result.skipped),
         not_downloaded: display_paths(&result.not_downloaded),
     })
+}
+
+/// Why a protected target is not converted, and how to convert it anyway.
+fn protected_refusal(typed: &str, pattern: &str, inside: bool) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    format!(
+        "{typed} is {} \"{}\"; use --no-protect to convert it",
+        normalizer::protected_by(inside),
+        pattern.nfc().collect::<String>()
+    )
 }
 
 fn print_skipped(skipped: &[String], not_downloaded: &[String]) {

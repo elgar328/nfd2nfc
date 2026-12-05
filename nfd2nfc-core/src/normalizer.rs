@@ -74,6 +74,24 @@ pub enum NormalizerError {
 
     #[error("Not renamed '{0}': {1}")]
     NotRenamed(String, SkipReason),
+
+    /// The target of a manual conversion is protected (see `ProtectRules::protecting`).
+    #[error("'{path}' is {} \"{pattern}\"", protected_by(*inside))]
+    Protected {
+        path: String,
+        pattern: String,
+        inside: bool,
+    },
+}
+
+/// How a protected target relates to the pattern: "protected by", or "inside a
+/// location protected by" when the pattern matches a folder the target lies in.
+pub fn protected_by(inside: bool) -> &'static str {
+    if inside {
+        "inside a location protected by"
+    } else {
+        "protected by"
+    }
 }
 
 impl NormalizerError {
@@ -94,6 +112,13 @@ impl NormalizerError {
             NormalizerError::InvalidName(_) => "Invalid file/folder name".to_string(),
             NormalizerError::NotADirectory(_) => "Not a directory".to_string(),
             NormalizerError::Utf8Error => self.to_string(),
+            NormalizerError::Protected {
+                pattern, inside, ..
+            } => {
+                let mut text = protected_by(*inside).to_string();
+                text[..1].make_ascii_uppercase();
+                format!("{text} \"{pattern}\"")
+            }
         }
     }
 }
@@ -833,16 +858,50 @@ fn rename_after_check(
     }
 }
 
+/// The item a manual conversion works on, as its protection is judged: for a
+/// folder conversion (`folder`) the folder `path` leads to, canonical in firmlink
+/// form; for a name conversion the item `stored_path` finds.
+pub fn conversion_target(path: &Path, folder: bool) -> Result<PathBuf, NormalizerError> {
+    if folder {
+        fs::canonicalize(path)
+            .map(crate::utils::prefer_firmlink_path)
+            .map_err(|e| NormalizerError::ReadDirError(path.display().to_string(), e))
+    } else {
+        stored_path(path)
+    }
+}
+
+/// The error refusing a conversion of `target` (shown as `path`) that `protect`
+/// protects; `own_name` for a name conversion.
+fn refuse_protected(
+    protect: &ProtectRules,
+    target: &Path,
+    own_name: bool,
+    path: &Path,
+) -> Result<(), NormalizerError> {
+    match protect.protecting(target, own_name) {
+        Some(p) => Err(NormalizerError::Protected {
+            path: path.display().to_string(),
+            pattern: p.pattern.to_string(),
+            inside: p.inside,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Normalize a single file/folder name to the target normalization form.
 ///
 /// The item is found with [`stored_path`] (its folder resolved, its own name as
 /// stored, a symlink at the end not followed), then renamed with [`rename_checked`]
-/// if its name needs conversion.
+/// if its name needs conversion. An item that `protect` protects is refused
+/// (`Protected`), whether or not its name needs conversion; pass
+/// `ProtectRules::empty()` to convert it anyway.
 pub fn normalize_single_file(
     target_path: &Path,
     target: NormalizationTarget,
+    protect: &ProtectRules,
 ) -> Result<Option<ConversionResult>, NormalizerError> {
-    single_file(target_path, target, false)
+    single_file(target_path, target, protect, false)
 }
 
 /// What [`normalize_single_file`] would do, without renaming: the same result,
@@ -850,23 +909,26 @@ pub fn normalize_single_file(
 pub fn preview_single_file(
     target_path: &Path,
     target: NormalizationTarget,
+    protect: &ProtectRules,
 ) -> Result<Option<ConversionResult>, NormalizerError> {
-    single_file(target_path, target, true)
+    single_file(target_path, target, protect, true)
 }
 
 fn single_file(
     target_path: &Path,
     target: NormalizationTarget,
+    protect: &ProtectRules,
     dry_run: bool,
 ) -> Result<Option<ConversionResult>, NormalizerError> {
     // `dir/..`, `.`, `link/` and `link/.` name no item of their own: `stored_path`
     // works on the folder they lead to (not on a symlink's own name). The rename
     // follows no symlink in the path, so start from the real folder.
-    let actual_path = stored_path(target_path)?;
+    let actual_path = conversion_target(target_path, false)?;
     // `/` has no name of its own (getattrlist gives the startup volume's name).
     if actual_path.parent().is_none() {
         return Ok(None);
     }
+    refuse_protected(protect, &actual_path, true, target_path)?;
     let actual_name = actual_path
         .file_name()
         .and_then(OsStr::to_str)
@@ -1006,9 +1068,10 @@ fn process_entry(dir: &Path, item: &DirItem, walk: &Walk) -> EntryOutcome {
 /// only if it is still the one that was found (not replaced by a symlink or by
 /// another folder meanwhile), and folders whose contents are not downloaded are not
 /// read at all; they are reported in `not_downloaded`.
-/// Items matching `protect` (judged relative to `target_folder`) are neither renamed
-/// nor descended into; they are reported in `skipped`. Pass `ProtectRules::empty()`
-/// to disable protection.
+/// A target folder that `protect` protects is refused (`Protected`; see
+/// `ProtectRules::protecting`). Below it, items matching `protect` are neither
+/// renamed nor descended into; they are reported in `skipped`. Pass
+/// `ProtectRules::empty()` to disable protection.
 /// With `dry_run`, nothing is renamed: `converted` lists what would be, and `errors`
 /// the items that would be skipped for their volume or an existing name, or whose
 /// new name cannot be looked up.
@@ -1029,8 +1092,7 @@ pub fn normalize_directory(
     // Walk from the canonical path so that path patterns (stored canonically) match
     // even for relative or symlinked targets.
     let read_error = |e| NormalizerError::ReadDirError(target_folder.display().to_string(), e);
-    let root =
-        crate::utils::prefer_firmlink_path(fs::canonicalize(target_folder).map_err(read_error)?);
+    let root = conversion_target(target_folder, true)?;
     let root_meta = fs::symlink_metadata(&root).map_err(read_error)?;
     // Canonical, so never a symlink: anything but a folder has no contents to convert.
     if !root_meta.file_type().is_dir() {
@@ -1038,6 +1100,7 @@ pub fn normalize_directory(
             target_folder.display().to_string(),
         ));
     }
+    refuse_protected(protect, &root, false, target_folder)?;
     let walk = Walk {
         target,
         root: &root,
@@ -1269,7 +1332,8 @@ mod tests {
     /// A dry run lists exactly what the conversion then renames.
     #[test]
     fn dry_run_lists_what_is_converted() {
-        let t = TempDir::new().unwrap();
+        // Not `.tmpXXXX`, which `.*` would protect.
+        let t = protect_tempdir();
         let root = fs::canonicalize(t.path()).unwrap();
         build_protect_tree(&root);
         let sub = root.join(nfd("폴더")).join(nfd("안쪽"));
@@ -1312,7 +1376,7 @@ mod tests {
             rename_checked(&via_link, "안.txt"),
             RenameOutcome::Gone
         ));
-        let r = normalize_single_file(&via_link, NormalizationTarget::NFC)
+        let r = normalize_single_file(&via_link, NormalizationTarget::NFC, &ProtectRules::empty())
             .unwrap()
             .expect("renamed");
         assert_eq!(r.to, real.join("안.txt"));
@@ -1332,9 +1396,13 @@ mod tests {
         let link = root.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         for form in ["link/", "link/."] {
-            let r = normalize_single_file(&root.join(form), NormalizationTarget::NFC)
-                .unwrap()
-                .expect("renamed");
+            let r = normalize_single_file(
+                &root.join(form),
+                NormalizationTarget::NFC,
+                &ProtectRules::empty(),
+            )
+            .unwrap()
+            .expect("renamed");
             assert_eq!(r.to, root.join("a").join("폴더"));
             // Back to NFD for the next form.
             fs::rename(&r.to, &target).unwrap();
@@ -1368,9 +1436,13 @@ mod tests {
         fs::create_dir(&nfd_dir).unwrap();
         let sub = nfd_dir.join("sub");
         fs::create_dir(&sub).unwrap();
-        let result = normalize_single_file(&sub.join(".."), NormalizationTarget::NFC)
-            .unwrap()
-            .expect("renamed");
+        let result = normalize_single_file(
+            &sub.join(".."),
+            NormalizationTarget::NFC,
+            &ProtectRules::empty(),
+        )
+        .unwrap()
+        .expect("renamed");
         assert_eq!(result.to.file_name().unwrap(), "폴더");
         let names: Vec<String> = fs::read_dir(temp.path())
             .unwrap()
@@ -1503,12 +1575,12 @@ mod tests {
         for p in ["/", "/.."] {
             let p = Path::new(p);
             assert!(
-                normalize_single_file(p, NormalizationTarget::NFC)
+                normalize_single_file(p, NormalizationTarget::NFC, &ProtectRules::empty())
                     .unwrap()
                     .is_none()
             );
             assert!(
-                preview_single_file(p, NormalizationTarget::NFD)
+                preview_single_file(p, NormalizationTarget::NFD, &ProtectRules::empty())
                     .unwrap()
                     .is_none()
             );
@@ -1732,7 +1804,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = create_nfd_file(temp.path(), "테스트.txt");
 
-        normalize_single_file(&path, NormalizationTarget::NFC).unwrap();
+        normalize_single_file(&path, NormalizationTarget::NFC, &ProtectRules::empty()).unwrap();
 
         let entries: Vec<_> = fs::read_dir(temp.path())
             .unwrap()
@@ -1788,7 +1860,7 @@ mod tests {
         File::create(&path).unwrap();
 
         // Should succeed without error
-        normalize_single_file(&path, NormalizationTarget::NFC).unwrap();
+        normalize_single_file(&path, NormalizationTarget::NFC, &ProtectRules::empty()).unwrap();
 
         // File should still exist with same name
         assert!(path.exists());
@@ -1830,7 +1902,7 @@ mod tests {
 
     #[test]
     fn test_normalize_directory_skips_protected() {
-        let temp = TempDir::new().unwrap();
+        let temp = protect_tempdir();
         build_protect_tree(temp.path());
 
         let rules = protect_rules(&["*.app", ".*"]);
@@ -1861,6 +1933,110 @@ mod tests {
         .unwrap();
         assert!(result.skipped.is_empty());
         assert_eq!(nfd_names_under(temp.path()), 0);
+    }
+
+    /// A temporary folder whose own name no test pattern matches (`TempDir::new`
+    /// names it `.tmpXXXX`, which `.*` protects).
+    fn protect_tempdir() -> TempDir {
+        tempfile::Builder::new()
+            .prefix("nfd2nfc-")
+            .tempdir()
+            .unwrap()
+    }
+
+    fn refusal(err: NormalizerError) -> (String, bool) {
+        match err {
+            NormalizerError::Protected {
+                pattern, inside, ..
+            } => (pattern, inside),
+            other => panic!("not refused as protected: {other}"),
+        }
+    }
+
+    /// With protection, a target that is protected or lies inside a protected
+    /// location is refused, dry run too, and nothing is renamed.
+    #[test]
+    fn a_protected_target_is_refused() {
+        let t = protect_tempdir();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let app = root.join("Foo.app");
+        let sub = app.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file = create_nfd_file(&app, "한글.txt");
+        create_nfd_file(&sub, "안.txt");
+        let rules = protect_rules(&["*.app"]);
+        let folder = |path: &Path, rules: &ProtectRules, dry_run| {
+            normalize_directory(path, true, NormalizationTarget::NFC, rules, dry_run)
+        };
+        for dry_run in [false, true] {
+            let err = folder(&app, &rules, dry_run).unwrap_err();
+            assert_eq!(refusal(err), ("*.app".to_string(), false));
+            let err = folder(&sub, &rules, dry_run).unwrap_err();
+            assert_eq!(refusal(err), ("*.app".to_string(), true));
+        }
+        // A path pattern naming the target itself.
+        let app_text = app.to_str().unwrap();
+        let err = folder(&app, &protect_rules(&[app_text]), false).unwrap_err();
+        assert_eq!(refusal(err), (app_text.to_string(), false));
+        // Name mode: the file lies in a protected folder; the folder is protected.
+        let name = |path: &Path, rules: &ProtectRules| {
+            normalize_single_file(path, NormalizationTarget::NFC, rules)
+        };
+        let err = name(&file, &rules).unwrap_err();
+        assert_eq!(refusal(err), ("*.app".to_string(), true));
+        let err = preview_single_file(&file, NormalizationTarget::NFC, &rules).unwrap_err();
+        assert_eq!(refusal(err), ("*.app".to_string(), true));
+        let err = name(&app, &rules).unwrap_err();
+        assert_eq!(refusal(err), ("*.app".to_string(), false));
+        assert_eq!(nfd_names_under(&root), 2);
+        // Without protection, it converts.
+        assert!(name(&file, &ProtectRules::empty()).unwrap().is_some());
+        let r = folder(&app, &ProtectRules::empty(), false).unwrap();
+        assert_eq!(r.converted.len(), 1);
+        assert_eq!(nfd_names_under(&root), 0);
+    }
+
+    /// Inside a watched folder, a target is judged from that folder, as the
+    /// watcher judges it; a watched folder's own name from the folder it lies in.
+    #[test]
+    fn a_target_inside_a_watch_root_is_judged_from_it() {
+        let t = protect_tempdir();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let w = root.join("w");
+        let watched = w.join(nfd("감시"));
+        let other = w.join("other");
+        fs::create_dir_all(&watched).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        create_nfd_file(&watched, "안.txt");
+        create_nfd_file(&other, "밖.txt");
+        let w_text = w.to_str().unwrap();
+        let rules = protect_rules(&[w_text]).with_watch_roots([watched.clone()]);
+        let folder = |path: &Path, dry_run| {
+            normalize_directory(path, true, NormalizationTarget::NFC, &rules, dry_run)
+        };
+        let err = folder(&other, false).unwrap_err();
+        assert_eq!(refusal(err), (w_text.to_string(), true));
+        // Its own name follows the rules of the folder it lies in.
+        let err = normalize_single_file(&watched, NormalizationTarget::NFC, &rules).unwrap_err();
+        assert_eq!(refusal(err), (w_text.to_string(), true));
+        assert_eq!(nfd_names_under(&root), 3);
+        assert_eq!(folder(&watched, true).unwrap().converted.len(), 1);
+        let inner = watched.join(nfd("안.txt"));
+        let r = normalize_single_file(&inner, NormalizationTarget::NFC, &rules).unwrap();
+        assert!(r.is_some());
+        assert_eq!(nfd_names_under(&root), 2);
+    }
+
+    /// A target that is not protected still skips the protected items inside it.
+    #[test]
+    fn an_unprotected_target_keeps_skipping_inside() {
+        let t = protect_tempdir();
+        let root = fs::canonicalize(t.path()).unwrap();
+        build_protect_tree(&root);
+        let rules = protect_rules(&["*.app"]);
+        let r = normalize_directory(&root, true, NormalizationTarget::NFC, &rules, false).unwrap();
+        assert_eq!(r.skipped, vec![root.join("Foo.app")]);
+        assert_eq!(nfd_names_under(&root), 1);
     }
 
     /// A file has no contents to convert.

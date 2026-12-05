@@ -237,7 +237,7 @@ impl ConfigError {
     }
 
     /// `"<user message> (<details>)"` on one line: how a load error is shown, e.g. when
-    /// a folder conversion is refused (see `load_protect_rules`) in the CLI and the TUI.
+    /// a conversion is refused (see `load_protect_rules`) in the CLI and the TUI.
     pub fn describe(&self) -> String {
         match self {
             // toml's own text quotes the offending line under a caret: keep only where
@@ -756,8 +756,10 @@ pub fn load_config_from(path: &Path) -> (Config, Option<ConfigError>) {
     }
 }
 
-/// Protect rules for a manual folder conversion (Browser, `nfd2nfc convert`): the
-/// saved patterns, or the defaults when there is no config file. A file that cannot
+/// Protect rules for a manual conversion (Browser, `nfd2nfc convert`): the saved
+/// patterns, or the defaults when there is no config file, plus the active watch
+/// folders, from which a target inside one is judged (`ProtectRules::protecting`).
+/// A file that cannot
 /// be read (any load error, `TooNew` included) is an error, not the defaults: the
 /// user's own patterns would be missing. Callers refuse the conversion with
 /// `ConfigError::describe` and a hint (fix the file, or convert without protection).
@@ -768,7 +770,13 @@ pub fn load_protect_rules() -> Result<ProtectRules, ConfigError> {
 /// `load_protect_rules` for the config file at `path`.
 pub fn load_protect_rules_from(path: &Path) -> Result<ProtectRules, ConfigError> {
     match load_config_from(path) {
-        (config, None) => Ok(config.protect_rules()),
+        (config, None) => Ok(config.protect_rules().with_watch_roots(
+            config
+                .active_entries()
+                .into_iter()
+                .filter(|e| e.action.is_watch())
+                .map(|e| e.canonical),
+        )),
         (_, Some(e)) => Err(e),
     }
 }
@@ -2212,8 +2220,9 @@ action = "exclude"
         }
     }
 
-    /// Manual folder conversions get the saved patterns, the defaults without a file,
-    /// and an error (never the defaults) when the file cannot be read.
+    /// Manual conversions get the saved patterns, the defaults without a file, and an
+    /// error (never the defaults) when the file cannot be read; a target inside an
+    /// active watch folder is judged from that folder.
     #[test]
     fn load_protect_rules_needs_a_readable_config() {
         let temp = TempDir::new().unwrap();
@@ -2231,6 +2240,23 @@ action = "exclude"
         let rules = load_protect_rules_from(&path).unwrap();
         assert!(rules.check(root, &root.join("a.foo")).is_some());
         assert!(rules.check(root, &root.join(".x")).is_none());
+
+        // A watched folder inside a protected one: what lies in it is judged from it.
+        let watched = fs::canonicalize(temp.path()).unwrap().join("in.foo");
+        fs::create_dir(&watched).unwrap();
+        let target = watched.join("x");
+        assert!(rules.protecting(&target, false).is_some());
+        fs::write(
+            &path,
+            format!(
+                "config_version = 3\nprotect_patterns = [\"*.foo\"]\n\n[[paths]]\npath = \"{}\"\naction = \"watch\"\n",
+                watched.display()
+            ),
+        )
+        .unwrap();
+        let rules = load_protect_rules_from(&path).unwrap();
+        assert!(rules.protecting(&target, false).is_none());
+        assert!(rules.protecting(&watched, true).is_some());
 
         fs::write(&path, "garbage = [").unwrap();
         let err = load_protect_rules_from(&path).unwrap_err();

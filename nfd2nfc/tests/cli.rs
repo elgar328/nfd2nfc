@@ -23,7 +23,11 @@ struct Home {
 
 impl Home {
     fn new() -> Home {
-        let dir = TempDir::new().unwrap();
+        // Not `.tmpXXXX`, which the default `.*` would protect.
+        let dir = tempfile::Builder::new()
+            .prefix("nfd2nfc-home-")
+            .tempdir()
+            .unwrap();
         let path = fs::canonicalize(dir.path()).unwrap();
         let home = Home { _dir: dir, path };
         // Before the tests write anything: the binary must take this folder as home.
@@ -34,6 +38,19 @@ impl Home {
         let out = home.json(&["config", "check", probe.to_str().unwrap(), "--json"]);
         assert_eq!(out[0]["path"], "~/probe", "the binary does not use HOME");
         home
+    }
+
+    /// A config with only these protect patterns: the home lies under `/private`,
+    /// which the defaults protect, so a conversion in it with Protect on would be
+    /// refused.
+    fn protect_only(&self, patterns: &[&str]) {
+        let list: Vec<String> = patterns.iter().map(|p| format!("{p:?}")).collect();
+        fs::create_dir_all(self.config_dir()).unwrap();
+        fs::write(
+            self.config_file(),
+            format!("protect_patterns = [{}]\n", list.join(", ")),
+        )
+        .unwrap();
     }
 
     fn join(&self, rel: &str) -> PathBuf {
@@ -602,6 +619,7 @@ fn config_check_decisions() {
 #[test]
 fn convert_dry_run_matches_conversion() {
     let home = Home::new();
+    home.protect_only(&[".*"]);
     let w = home.join("w");
     fs::create_dir_all(w.join(".hid")).unwrap();
     fs::write(w.join(nfd("한글.txt")), "").unwrap();
@@ -748,9 +766,9 @@ fn convert_folder_mode_on_a_file() {
     assert!(home.join(&nfd("파일.txt")).exists());
 }
 
-/// With protection on, a folder conversion needs the user's protect patterns: a config
-/// that cannot be read is refused (dry runs too), not replaced by the defaults.
-/// `--no-protect` and Name mode do not read the patterns.
+/// With protection on, a conversion needs the user's protect patterns: a config that
+/// cannot be read is refused (dry runs and Name mode too), not replaced by the
+/// defaults. `--no-protect` does not read the patterns.
 #[test]
 fn convert_refuses_unreadable_config_with_protect() {
     use std::os::unix::fs::PermissionsExt;
@@ -819,7 +837,12 @@ fn convert_refuses_unreadable_config_with_protect() {
     ]);
     assert_eq!(unprotected["count"], 2);
     let one = format!("~/w/{}", nfd("한글.txt"));
-    let name = home.json(&["convert", &one, "--dry-run", "--json"]);
+    let out = home.run(&["convert", &one, "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("or use --no-protect"), "{err}");
+    let name = home.json(&["convert", &one, "--no-protect", "--dry-run", "--json"]);
     assert_eq!(name["count"], 1);
     assert_eq!(names_in(&w), before);
 }
@@ -828,6 +851,7 @@ fn convert_refuses_unreadable_config_with_protect() {
 fn convert_errors_exit_with_1() {
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
+    home.protect_only(&[".*"]);
     let w = home.join("w");
     let ro = w.join("ro");
     fs::create_dir_all(&ro).unwrap();
@@ -898,6 +922,7 @@ fn convert_errors_exit_with_1() {
 #[test]
 fn convert_dangling_symlink_name_mode() {
     let home = Home::new();
+    home.protect_only(&[".*"]);
     let w = home.join("w");
     fs::create_dir_all(&w).unwrap();
     let link = format!("~/w/{}", nfd("링크"));
@@ -923,6 +948,7 @@ fn convert_dangling_symlink_name_mode() {
 #[test]
 fn convert_name_mode() {
     let home = Home::new();
+    home.protect_only(&[".*"]);
     fs::write(home.path.join(nfd("파일.txt")), "").unwrap();
     let typed = format!("~/{}", nfc("파일.txt"));
 
@@ -979,6 +1005,81 @@ fn convert_name_mode() {
     assert_eq!(back["target"], "nfd");
     assert_eq!(back["count"], 1);
     assert!(names_in(&home.path).contains(&nfd("파일.txt")));
+}
+
+/// With protection on, a target that is protected or lies inside a protected
+/// location is refused (dry runs and JSON too), judged from the watch folder that
+/// contains it; `--no-protect` converts it.
+#[test]
+fn convert_refuses_a_protected_target() {
+    let home = Home::new();
+    home.protect_only(&["*.app"]);
+    let app = home.join("w/Foo.app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join(nfd("한글.txt")), "").unwrap();
+    let before = names_in(&app);
+    let refused = |args: &[&str], expected: &str| {
+        let out = home.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err, format!("Error: {expected}\n"), "{args:?}");
+    };
+    let folder_refusal = "~/w/Foo.app is protected by \"*.app\"; use --no-protect to convert it";
+    refused(
+        &["convert", "~/w/Foo.app", "--mode", "recursive"],
+        folder_refusal,
+    );
+    refused(
+        &["convert", "~/w/Foo.app", "--mode", "top_level", "--dry-run"],
+        folder_refusal,
+    );
+    refused(
+        &["convert", "~/w/Foo.app", "--mode", "recursive", "--json"],
+        folder_refusal,
+    );
+    let one = format!("~/w/Foo.app/{}", nfd("한글.txt"));
+    refused(
+        &["convert", &one, "--dry-run"],
+        &format!(
+            "{one} is inside a location protected by \"*.app\"; use --no-protect to convert it"
+        ),
+    );
+    assert_eq!(names_in(&app), before);
+
+    // Below the target, protected items are skipped as before.
+    let out = home.json(&["convert", "~/w", "--mode", "recursive", "--json"]);
+    assert_eq!(out["count"], 0);
+    assert_eq!(strings(&out["skipped"]), ["~/w/Foo.app"]);
+
+    // Inside a watch folder, judged from it, as the watcher judges it.
+    fs::write(
+        home.config_file(),
+        format!(
+            "protect_patterns = [\"*.app\"]\n[[paths]]\npath = {:?}\naction = \"watch\"\n",
+            app.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let out = home.json(&["convert", "~/w/Foo.app", "--mode", "recursive", "--json"]);
+    assert_eq!(out["count"], 1);
+
+    home.protect_only(&["*.app"]);
+    fs::write(app.join(nfd("둘.txt")), "").unwrap();
+    let out = home.json(&[
+        "convert",
+        "~/w/Foo.app",
+        "--mode",
+        "top_level",
+        "--no-protect",
+        "--json",
+    ]);
+    assert_eq!(out["count"], 1);
+    assert!(
+        names_in(&app).iter().all(|n| *n == nfc(n)),
+        "{:?}",
+        names_in(&app)
+    );
 }
 
 #[test]
@@ -1127,6 +1228,7 @@ fn invalid_option_values() {
         "Top_Level",
         "--target",
         "NFD",
+        "--no-protect",
         "--dry-run",
         "--json",
     ]);

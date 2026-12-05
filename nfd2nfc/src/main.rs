@@ -47,7 +47,7 @@ enum Command {
         /// Target form
         #[arg(long, value_enum, default_value_t = TargetArg::Nfc, ignore_case = true)]
         target: TargetArg,
-        /// Also convert items matching protect patterns in folder modes (same as Protect: Off in the TUI)
+        /// Also convert protected items, the target itself included (same as Protect: Off in the TUI)
         #[arg(long)]
         no_protect: bool,
         /// Preview changes without converting

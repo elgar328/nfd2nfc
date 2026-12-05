@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -6,7 +7,8 @@ use nfd2nfc_core::config::{ConfigError, load_protect_rules_from};
 use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::file_stamp::FileStamp;
 use nfd2nfc_core::normalizer::{
-    ConversionError, NormalizationTarget, normalize_directory, normalize_single_file,
+    ConversionError, NormalizationTarget, NormalizerError, conversion_target, normalize_directory,
+    normalize_single_file, protected_by,
 };
 use nfd2nfc_core::protect::ProtectRules;
 use nfd2nfc_core::utils::{abbreviate_home_path, count};
@@ -77,11 +79,18 @@ pub struct BrowserState {
     pub dir_browser: DirBrowser,
     pub action: BrowserAction,
     pub mode: BrowserMode,
-    /// Skip items matching protect patterns in folder conversions. Not persisted.
+    /// Skip protected items, the selection itself and its location included. Not
+    /// persisted.
     pub protect: bool,
-    /// The saved protect patterns, or why a folder conversion with Protect on is
-    /// refused (the config cannot be read, so the user's own patterns are unknown).
+    /// The saved protect patterns with the watch folders, or why a conversion with
+    /// Protect on is refused (the config cannot be read, so the user's own patterns
+    /// are unknown).
     pub rules: Result<ProtectRules, String>,
+    /// Counts the reads of `rules`, so that `protection_cache` knows its rules.
+    rules_generation: u64,
+    /// The last `selection_protection` result, so that drawing does not look at
+    /// the disk every frame.
+    protection_cache: RefCell<Option<(ProtectionKey, Protected)>>,
     /// The config file the rules are read from.
     pub config_path: PathBuf,
     /// The config file's stamp when the rules were read.
@@ -110,9 +119,17 @@ pub struct ConversionRequest {
     pub path: PathBuf,
     pub mode: BrowserMode,
     pub target: NormalizationTarget,
-    /// The protect rules, or none while Protect is off.
+    /// The protect rules, or none while Protect is off (a protected target was
+    /// refused before the request was made; the worker refuses it again).
     pub rules: ProtectRules,
 }
+
+/// What a protection was judged for: the path, whether as a folder conversion,
+/// and the `rules_generation`.
+type ProtectionKey = (PathBuf, bool, u64);
+
+/// A protection as `selection_protection` gives it: (pattern, inside).
+type Protected = Option<(String, bool)>;
 
 /// How often the config file is looked at for changed protect patterns.
 const RULES_CHECK_INTERVAL: Duration = Duration::from_millis(500);
@@ -136,6 +153,8 @@ impl BrowserState {
             mode: BrowserMode::NameOnly,
             protect: true,
             rules: Ok(ProtectRules::empty()),
+            rules_generation: 0,
+            protection_cache: RefCell::new(None),
             config_path: CONFIG_PATH.clone(),
             rules_stamp: None,
             rules_timer: TickTimer::new(RULES_CHECK_INTERVAL),
@@ -151,6 +170,7 @@ impl BrowserState {
         // Taken before reading, so that a change during the read is seen next time.
         self.rules_stamp = FileStamp::of(&self.config_path);
         self.rules = load_rules(&self.config_path);
+        self.rules_generation += 1;
     }
 
     /// Reload protect patterns if the config file changed since they were read.
@@ -168,9 +188,9 @@ impl BrowserState {
         }
     }
 
-    /// Protection applies to folder conversions (Top level only / Recursive).
+    /// Protection applies wherever Enter converts something.
     pub fn protect_applicable(&self) -> bool {
-        self.dir_browser.selection_kind().is_dir() && self.mode != BrowserMode::NameOnly
+        self.current_action().is_some()
     }
 
     pub fn toggle_protect(&mut self) {
@@ -180,8 +200,8 @@ impl BrowserState {
     }
 
     /// Warning shown above the options, `width` columns wide: (message, is_danger).
-    /// A protected pattern is cut to fit; protection is said to be bypassed only when
-    /// Enter would convert something.
+    /// A protected pattern is cut to fit; the conversion is said to be refused only
+    /// when Enter would convert something.
     pub fn protect_notice(&self, width: usize) -> Option<(String, bool)> {
         if !self.protect && self.protect_applicable() {
             return Some((
@@ -189,8 +209,8 @@ impl BrowserState {
                 true,
             ));
         }
-        // Without the saved patterns nothing can be told about protected items (in
-        // Name only mode, where protection does not apply, nothing is shown).
+        // Without the saved patterns nothing can be told about protected items
+        // (where Enter converts nothing, nothing is shown).
         let rules = match &self.rules {
             Ok(rules) => rules,
             Err(_) if self.protect_applicable() => {
@@ -201,25 +221,52 @@ impl BrowserState {
             }
             Err(_) => return None,
         };
-        let bypass = if self.current_action().is_some() {
-            ": conversion bypasses protection"
+        let (pattern, inside) = self.selection_protection(rules)?;
+        let refused = if self.current_action().is_some() {
+            ": not converted while Protect is on"
         } else {
             ""
         };
-        let notice = |before: &str, after: &str, pattern: &str| {
-            let room = width
-                .saturating_sub(before.width() + after.width() + bypass.width())
-                .max(1);
-            let pattern = text_util::ellipsize_end(pattern, room);
-            format!("{before}{pattern}{after}{bypass}")
+        let before = if inside {
+            "⚠ Inside protected \""
+        } else {
+            "⚠ Protected by \""
         };
-        let root = Path::new("/");
-        if let Some(pattern) = rules.check(root, &self.dir_browser.current_dir) {
-            return Some((notice("⚠ Inside protected \"", "\"", pattern), false));
+        let room = width
+            .saturating_sub(before.width() + 1 + refused.width())
+            .max(1);
+        let pattern = text_util::ellipsize_end(&pattern, room);
+        Some((format!("{before}{pattern}\"{refused}"), false))
+    }
+
+    /// The protection of what Enter would convert, judged as the conversion judges
+    /// it: (pattern, whether the pattern protects a folder it lies in). With nothing
+    /// selected, or `..`, the location shown is judged. None also when the item
+    /// cannot be looked up (the conversion then reports why). The watch folders
+    /// are those of the last read of the config, so a watch folder made or removed
+    /// since may show late; the conversion itself reads the config again.
+    fn selection_protection(&self, rules: &ProtectRules) -> Protected {
+        let selected = self.dir_browser.selected_entry().filter(|e| !e.is_parent);
+        let (path, folder) = match selected {
+            Some(e) => (
+                e.path.clone(),
+                e.is_dir && self.mode != BrowserMode::NameOnly,
+            ),
+            None => (self.dir_browser.current_dir.clone(), true),
+        };
+        let key = (path, folder, self.rules_generation);
+        if let Some((cached, value)) = &*self.protection_cache.borrow()
+            && *cached == key
+        {
+            return value.clone();
         }
-        let entry = self.dir_browser.selected_entry().filter(|e| !e.is_parent)?;
-        let pattern = rules.check(root, &entry.path)?;
-        Some((notice("⚠ Protected item (\"", "\")", pattern), false))
+        let value = conversion_target(&key.0, folder).ok().and_then(|target| {
+            rules
+                .protecting(&target, !folder)
+                .map(|p| (p.pattern.to_string(), p.inside || selected.is_none()))
+        });
+        *self.protection_cache.borrow_mut() = Some((key, value.clone()));
+        value
     }
 
     /// The action Enter takes on the selection, and whether `t` may change it: a
@@ -271,12 +318,21 @@ impl BrowserState {
         } else {
             BrowserMode::NameOnly
         };
-        let rules = if mode == BrowserMode::NameOnly || !self.protect {
+        let folder = mode != BrowserMode::NameOnly;
+        let rules = if !self.protect {
             ProtectRules::empty()
         } else {
             // Read again: the config may have been fixed or changed meanwhile.
             self.reload_rules();
-            self.rules.clone()?
+            let rules = self.rules.clone()?;
+            // Refused at once; an item that cannot be looked up is left to the
+            // worker, which reports why.
+            if let Ok(target) = conversion_target(&path, folder)
+                && let Some(p) = rules.protecting(&target, !folder)
+            {
+                return Err(protected_message(&name, p.pattern, p.inside));
+            }
+            rules
         };
         let request = ConversionRequest {
             path,
@@ -330,8 +386,8 @@ pub fn name_action(form: UnicodeForm) -> Option<BrowserAction> {
     }
 }
 
-/// The saved protect rules (the defaults if there is no config file), or the message
-/// refusing a folder conversion with Protect on.
+/// The saved protect rules (the defaults if there is no config file) with the watch
+/// folders, or the message refusing a conversion with Protect on.
 fn load_rules(path: &Path) -> Result<ProtectRules, String> {
     load_protect_rules_from(path).map_err(|e| {
         let hint = match e {
@@ -348,7 +404,8 @@ pub fn run_conversion(request: &ConversionRequest) -> Result<ConvertSummary, Str
     // The mode was chosen by the kind shown (`start_conversion`): a folder that was
     // replaced by a file fails as not a directory rather than being renamed.
     if request.mode == BrowserMode::NameOnly {
-        let result = normalize_single_file(path, request.target).map_err(|e| e.to_string())?;
+        let result = normalize_single_file(path, request.target, &request.rules)
+            .map_err(|e| conversion_error(path, e))?;
         return Ok(ConvertSummary {
             converted: usize::from(result.is_some()),
             ..ConvertSummary::default()
@@ -356,13 +413,38 @@ pub fn run_conversion(request: &ConversionRequest) -> Result<ConvertSummary, Str
     }
     let recursive = request.mode == BrowserMode::Recursive;
     let result = normalize_directory(path, recursive, request.target, &request.rules, false)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| conversion_error(path, e))?;
     Ok(ConvertSummary {
         converted: result.converted.len(),
         errors: result.errors,
         protected: result.skipped.len(),
         not_downloaded: result.not_downloaded.len(),
     })
+}
+
+/// Why the item `name` is not converted while Protect is on, and how to convert it.
+fn protected_message(name: &str, pattern: &str, inside: bool) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    format!(
+        "{} is {} \"{}\". Press p to turn Protect off to convert it.",
+        name.nfc().collect::<String>(),
+        protected_by(inside),
+        pattern.nfc().collect::<String>()
+    )
+}
+
+/// A failed conversion's message; a protected target (refused when the conversion
+/// started, unless it changed since) as `start_conversion` refuses it.
+fn conversion_error(path: &Path, e: NormalizerError) -> String {
+    match e {
+        NormalizerError::Protected {
+            pattern, inside, ..
+        } => {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            protected_message(&name.to_string_lossy(), &pattern, inside)
+        }
+        e => e.to_string(),
+    }
 }
 
 /// The toast after a conversion, (message, is_error): counts, the first error (its
@@ -449,9 +531,9 @@ mod tests {
         state.reload_rules();
         state.dir_browser.enter_directory(&folder);
 
-        // ".." selected: nothing to convert, so nothing is bypassed.
+        // ".." selected: nothing to convert, so nothing is refused.
         let (notice, _) = state.protect_notice(60).unwrap();
-        assert!(!notice.contains("bypasses"), "{notice}");
+        assert!(!notice.contains("not converted"), "{notice}");
         assert!(!notice.contains('\u{1100}'), "{notice}");
         assert!(notice.width() <= 60, "{notice}");
         assert!(notice.contains("가…\""), "{notice}");
@@ -464,11 +546,11 @@ mod tests {
         state.dir_browser.list_state.select(idx);
         let (notice, _) = state.protect_notice(60).unwrap();
         assert!(
-            notice.ends_with(": conversion bypasses protection"),
+            notice.ends_with(": not converted while Protect is on"),
             "{notice}"
         );
         assert!(notice.width() <= 60, "{notice}");
-        assert!(notice.contains("가가…\""), "{notice}");
+        assert!(notice.contains("\"가…\""), "{notice}");
     }
 
     #[test]

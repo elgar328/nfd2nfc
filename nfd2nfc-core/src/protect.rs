@@ -4,9 +4,11 @@
 //! any single path component, or a *path pattern* (starts with `/`, `~/`, or is `~`)
 //! that matches an exact path and everything inside it.
 //!
-//! Patterns are only checked below a root (a watch path or a manual conversion
-//! target), so a location that the user explicitly selected is never blocked by
-//! patterns that match its ancestors.
+//! Patterns are judged below a root: the watcher judges below each watched folder,
+//! so a folder inside a protected location can still be watched. A manual conversion
+//! with Protect on refuses a target that is protected or inside a protected location
+//! (see [`ProtectRules::protecting`]), judged from the watched folder that contains
+//! it, or from `/`.
 
 use crate::utils::{expand_tilde, prefer_firmlink_path};
 use std::fmt;
@@ -303,8 +305,9 @@ impl ProtectPattern {
                 self.key = path_key(&resolved);
                 self.resolved = Some(resolved);
                 self.status = if self.key.is_empty() {
-                    // Leads to the root folder ("/Users/.."): patterns apply only
-                    // below a root, so it would protect nothing. Rejected like "/".
+                    // Leads to the root folder ("/Users/.."): it would protect
+                    // everything a manual conversion is judged on from `/`, and
+                    // nothing below a watched folder. Rejected like "/".
                     PatternStatus::Invalid(PatternError::RootPath)
                 } else if exists {
                     PatternStatus::Active
@@ -389,6 +392,17 @@ pub fn sort_patterns(patterns: &mut [ProtectPattern]) {
 pub struct ProtectRules {
     names: Vec<(String, Vec<char>)>,
     paths: Vec<PathRule>,
+    /// Watched folders a manual conversion target is judged from (keys as built by
+    /// `path_key`); see [`ProtectRules::protecting`]. Not used by `check`.
+    watch_roots: Vec<Vec<String>>,
+}
+
+/// Why a manual conversion target is protected: the pattern, and whether it matches
+/// a folder the target lies in (`inside`) rather than the target itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protection<'a> {
+    pub pattern: &'a str,
+    pub inside: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +457,14 @@ impl ProtectRules {
         self
     }
 
+    /// Add the watched folders that manual conversion targets are judged from (see
+    /// [`ProtectRules::protecting`]). Paths are canonical, in firmlink form.
+    pub fn with_watch_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.watch_roots
+            .extend(roots.into_iter().map(|r| path_key(&r)));
+        self
+    }
+
     /// Rules that protect nothing (used when protection is turned off).
     pub fn empty() -> Self {
         Self::default()
@@ -462,12 +484,14 @@ impl ProtectRules {
         if self.is_empty() {
             return None;
         }
-        let root_key = path_key(root);
-        let full_key = path_key(path);
-        if !full_key.starts_with(&root_key) {
+        self.check_keys(&path_key(root), &path_key(path))
+    }
+
+    /// [`ProtectRules::check`] on keys as built by `path_key`.
+    fn check_keys(&self, root_key: &[String], full_key: &[String]) -> Option<&str> {
+        if !full_key.starts_with(root_key) {
             return None;
         }
-
         if let Some(raw) = full_key[root_key.len()..]
             .iter()
             .find_map(|comp| self.normalized_name_match(comp))
@@ -475,7 +499,43 @@ impl ProtectRules {
             return Some(raw);
         }
         (root_key.len() + 1..=full_key.len())
-            .find_map(|depth| self.path_match_exact(&root_key, &full_key[..depth]))
+            .find_map(|depth| self.path_match_exact(root_key, &full_key[..depth]))
+    }
+
+    /// What protects `target` from a manual conversion (Browser, `nfd2nfc convert`)
+    /// with Protect on, judged like the watcher: from the deepest watched folder that
+    /// contains it (see [`ProtectRules::with_watch_roots`]), or from `/`. With
+    /// `own_name` (the target's own name is converted) the folder must contain it
+    /// strictly: a watched folder's own name belongs to the rule of its parent. A
+    /// match on a folder the target lies in is reported as `inside`.
+    ///
+    /// `target` is expected to be absolute and canonical (firmlink form).
+    pub fn protecting(&self, target: &Path, own_name: bool) -> Option<Protection<'_>> {
+        if self.is_empty() {
+            return None;
+        }
+        let target_key = path_key(target);
+        let root_key: &[String] = self
+            .watch_roots
+            .iter()
+            .filter(|r| target_key.starts_with(r) && (!own_name || target_key.len() > r.len()))
+            .max_by_key(|r| r.len())
+            .map_or(&[], |r| r.as_slice());
+        let (_, parent_key) = target_key.split_last()?;
+        if target_key.len() <= root_key.len() {
+            return None;
+        }
+        if let Some(pattern) = self.check_keys(root_key, parent_key) {
+            return Some(Protection {
+                pattern,
+                inside: true,
+            });
+        }
+        self.check_keys(root_key, &target_key)
+            .map(|pattern| Protection {
+                pattern,
+                inside: false,
+            })
     }
 
     /// The name pattern matching `name` (one path component, not normalized yet).
@@ -636,6 +696,56 @@ mod tests {
     fn rules(patterns: &[&str]) -> ProtectRules {
         let ps: Vec<ProtectPattern> = patterns.iter().map(|p| ProtectPattern::new(p)).collect();
         ProtectRules::new(&ps)
+    }
+
+    /// A manual conversion target: protected itself, inside a protected location, or
+    /// judged from the deepest watched folder that contains it.
+    #[test]
+    fn protecting_finds_the_target_or_its_location() {
+        let at = |pattern| {
+            Some(Protection {
+                pattern,
+                inside: false,
+            })
+        };
+        let inside = |pattern| {
+            Some(Protection {
+                pattern,
+                inside: true,
+            })
+        };
+        let r = rules(&["*.app", "/w/Keep"]);
+        let p = Path::new;
+        assert_eq!(r.protecting(p("/w/Foo.app"), false), at("*.app"));
+        assert_eq!(r.protecting(p("/w/FOO.APP/x"), true), inside("*.app"));
+        assert_eq!(r.protecting(p("/w/Keep"), false), at("/w/Keep"));
+        assert_eq!(r.protecting(p("/w/Keep/a/b"), true), inside("/w/Keep"));
+        assert_eq!(r.protecting(p("/w/Keeper"), false), None);
+        assert_eq!(r.protecting(p("/"), false), None);
+        assert_eq!(r.protecting(p("/"), true), None);
+        assert_eq!(
+            ProtectRules::empty().protecting(p("/w/Foo.app"), false),
+            None
+        );
+
+        // Inside a watched folder only what lies below it counts; the deepest wins.
+        let r = rules(&["*.app", "/w/Keep"]).with_watch_roots([
+            PathBuf::from("/w/Foo.app"),
+            PathBuf::from("/w/Foo.app/Sub"),
+            PathBuf::from("/w/Keep/In"),
+        ]);
+        assert_eq!(r.protecting(p("/w/Foo.app"), false), None);
+        assert_eq!(r.protecting(p("/w/Foo.app/x"), true), None);
+        assert_eq!(
+            r.protecting(p("/w/Foo.app/Sub/Bar.app"), false),
+            at("*.app")
+        );
+        assert_eq!(r.protecting(p("/w/Keep/In/x"), true), None);
+        assert_eq!(r.protecting(p("/w/Keep/Out"), false), inside("/w/Keep"));
+        // A watched folder's own name is judged from the folder it lies in.
+        assert_eq!(r.protecting(p("/w/Foo.app"), true), at("*.app"));
+        assert_eq!(r.protecting(p("/w/Keep/In"), true), inside("/w/Keep"));
+        assert_eq!(r.protecting(p("/w/Foo.app/Sub"), true), None);
     }
 
     fn nfd(s: &str) -> String {

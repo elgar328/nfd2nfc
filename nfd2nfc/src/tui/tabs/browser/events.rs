@@ -340,22 +340,118 @@ mod tests {
     }
 
     #[test]
-    fn a_file_converts_by_its_name_whatever_the_mode() {
+    fn a_file_conversion_follows_protect() {
         let _lock = crate::tui::terminal::WORKER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("\u{1100}\u{1161}.txt"), "").unwrap();
         let mut state = BrowserState::new();
-        // Unreadable, but a file conversion does not use protect patterns.
+        // Unreadable: a file conversion with Protect on is refused, as a folder's is.
         state.config_path = dir.path().join("config.toml");
         std::fs::write(&state.config_path, "not valid toml [").unwrap();
         state.dir_browser.enter_directory(dir.path());
         select(&mut state, "\u{1100}\u{1161}.txt");
         state.mode = BrowserMode::TopLevel;
+        assert!(state.protect_applicable());
+        match state.handle_key(KeyCode::Enter, &shared()) {
+            Some(Action::ShowToast { message, is_error }) => {
+                assert!(is_error);
+                assert!(
+                    message.ends_with("press p to turn Protect off."),
+                    "{message}"
+                );
+            }
+            _ => panic!("not refused"),
+        }
+        assert!(state.converting.is_none());
+        // Converted by its name whatever the mode, once Protect is off.
+        state.handle_key(KeyCode::Char('p'), &shared());
+        assert!(!state.protect);
         assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
         assert_eq!(finish(&mut state), ("Converted 1".to_string(), false));
         assert!(dir.path().join("\u{AC00}.txt").exists());
+    }
+
+    /// With Protect on, a selection that is protected, or lies inside a protected
+    /// folder, is refused at once (unless a watch folder contains it); with Protect
+    /// off it converts.
+    #[test]
+    fn a_protected_selection_is_refused_until_protect_is_off() {
+        let _lock = crate::tui::terminal::WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let app = std::fs::canonicalize(dir.path()).unwrap().join("Foo.app");
+        std::fs::create_dir(&app).unwrap();
+        let nfd_file = "\u{1100}\u{1161}.txt";
+        std::fs::write(app.join(nfd_file), "").unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = dir.path().join("config.toml");
+        std::fs::write(&state.config_path, "protect_patterns = [\"*.app\"]\n").unwrap();
+        state.reload_rules();
+        let refused = |state: &mut BrowserState| match state.handle_key(KeyCode::Enter, &shared()) {
+            Some(Action::ShowToast { message, is_error }) => {
+                assert!(is_error);
+                assert!(state.converting.is_none());
+                message
+            }
+            _ => panic!("not refused"),
+        };
+
+        // The folder itself, in a folder mode.
+        state.dir_browser.enter_directory(dir.path());
+        select(&mut state, "Foo.app");
+        assert_eq!(state.mode, BrowserMode::TopLevel);
+        let (notice, _) = state.protect_notice(80).unwrap();
+        assert_eq!(
+            notice,
+            "⚠ Protected by \"*.app\": not converted while Protect is on"
+        );
+        assert_eq!(
+            refused(&mut state),
+            "Foo.app is protected by \"*.app\". Press p to turn Protect off to convert it."
+        );
+
+        // A name inside it.
+        state.dir_browser.enter_directory(&app);
+        select(&mut state, nfd_file);
+        let (notice, _) = state.protect_notice(80).unwrap();
+        assert!(
+            notice.starts_with("⚠ Inside protected \"*.app\""),
+            "{notice}"
+        );
+        assert_eq!(
+            refused(&mut state),
+            "\u{AC00}.txt is inside a location protected by \"*.app\". \
+             Press p to turn Protect off to convert it."
+        );
+        assert!(app.join(nfd_file).exists());
+
+        // Inside a watch folder, judged from that folder, as the watcher judges it.
+        std::fs::write(
+            &state.config_path,
+            format!(
+                "protect_patterns = [\"*.app\"]\n[[paths]]\npath = \"{}\"\naction = \"watch\"\n",
+                app.display()
+            ),
+        )
+        .unwrap();
+        state.reload_rules();
+        assert_eq!(state.protect_notice(80), None);
+        assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
+        assert_eq!(finish(&mut state), ("Converted 1".to_string(), false));
+
+        // Protect off.
+        std::fs::write(&state.config_path, "protect_patterns = [\"*.app\"]\n").unwrap();
+        std::fs::write(app.join("\u{1102}\u{1161}.txt"), "").unwrap();
+        state.dir_browser.refresh();
+        select(&mut state, "\u{1102}\u{1161}.txt");
+        state.handle_key(KeyCode::Char('p'), &shared());
+        assert!(!state.protect);
+        assert!(state.handle_key(KeyCode::Enter, &shared()).is_none());
+        assert_eq!(finish(&mut state), ("Converted 1".to_string(), false));
+        assert!(app.join("\u{B098}.txt").exists());
     }
 
     #[test]
