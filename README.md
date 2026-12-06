@@ -29,7 +29,7 @@ macOS stores filenames in NFD, while Windows and Linux use NFC. This mismatch ca
 
 - **Automatic conversion** — Runs in the background and converts NFD filenames to NFC in the folders you choose
 - **Flexible watch paths** — Watch folders with or without their subfolders, and exclude the ones you don't want
-- **Protect patterns** — Never rename items inside apps, photo libraries, hidden folders, and system locations
+- **Protect patterns** — Never rename apps, photo libraries, hidden folders, system locations and more, or anything inside them
 - **Manual conversion** — Convert filenames between NFD and NFC, individually or recursively
 - **Log viewer** — Review past watcher logs or follow new entries live
 - **Intuitive TUI** — Every keybinding is shown on screen, with full mouse support
@@ -45,7 +45,7 @@ The Home tab displays the current watcher service status and provides controls t
 
 <img src="https://github.com/elgar328/nfd2nfc/releases/download/assets/config.png" alt="Config" width="750" />
 
-The Config tab manages the folders the watcher monitors, each set to `watch`, `watch_top_level` (top level only) or `exclude`, and the protect patterns: items that are never renamed, such as `~/Library` or `*.app`. Selecting an entry shows what it does.
+The Config tab manages watched folders and protect patterns. Each folder is set to **Watch** to include its subfolders, **Watch (top level)** for its direct contents only, or **Exclude** to leave it out. Protect patterns such as `~/Library` or `*.app` keep items from being renamed.
 
 ## Logs
 
@@ -57,7 +57,7 @@ The Logs tab lets you browse past watcher logs and follow new entries in real ti
 
 <img src="https://github.com/elgar328/nfd2nfc/releases/download/assets/browser.png" alt="Browser" width="750" />
 
-The Browser tab lets you inspect files and directories for their Unicode normalization form and convert them directly.
+The Browser tab lets you inspect files and folders for their Unicode normalization form and convert them directly.
 
 ## CLI Mode
 
@@ -128,8 +128,6 @@ If macOS repeatedly prompts for folder access when the watcher converts files, g
 3. If `nfd2nfc-watcher` is already listed, remove it completely (click `-`, not just toggle off)
 4. Click `+`, press `Cmd+Shift+G`, paste the path from step 1, and add it
 5. Run `nfd2nfc status` and verify that **Full Disk Access** shows `granted`
-
-After upgrading to a new version, you must re-do the steps above to grant Full Disk Access again.
 
 ### Migration
 
