@@ -78,7 +78,7 @@ nfd2nfc log show [--last 30m] [--json]
 nfd2nfc log stream [--json]
 ```
 
-Commands exit with 1 on an error, including items left unconverted or a refused conversion, and with 2 on invalid arguments.
+Commands exit with 2 on an invalid command or option, and with 1 on any other error, including items left unconverted or a refused conversion.
 
 Example:
 
@@ -101,7 +101,7 @@ Update:           up to date
 
 nfd2nfc solves the root cause of filenames breaking across operating systems — macOS storing them in NFD. However, other software (browsers, email services, cloud storage, messaging apps, archive tools, etc.) may independently convert filenames to NFD when transferring files. This is application-level behavior outside the scope of nfd2nfc.
 
-Names on HFS+, case-sensitive APFS, exFAT, FAT and UDF volumes are left as they are, since those volumes do not keep a converted name.
+Names on disks formatted as HFS+, case-sensitive APFS, exFAT, FAT or UDF (such as USB sticks, SD cards and older Mac drives) are left as they are, since those formats do not keep a converted name.
 
 ## Installation
 
