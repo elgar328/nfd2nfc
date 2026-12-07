@@ -18,7 +18,10 @@ python tools/generate_test_data.py
 
 ```bash
 brew install --HEAD nfd2nfc
+brew unlink rust
 ```
+
+Building from source installs Homebrew's `rust` as a build dependency and keeps it, with `cargo` and `rustc` linked into `/opt/homebrew/bin`, where they can shadow rustup's `~/.cargo/bin` and break other projects. `brew unlink rust` removes only those links; Homebrew still builds HEAD upgrades with it. Run it again after a HEAD install or upgrade, and check that `which cargo` shows `~/.cargo/bin/cargo`.
 
 To switch back to the latest release:
 
