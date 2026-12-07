@@ -3,7 +3,7 @@ members = ["nfd2nfc", "nfd2nfc-core", "nfd2nfc-watcher"]
 resolver = "3"
 
 [workspace.package]
-version = "3.0.1-dev"
+version = "3.0.1"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
