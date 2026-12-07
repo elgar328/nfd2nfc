@@ -58,14 +58,14 @@ pub fn render(
         .render(f, area, mouse);
 
     // Current path text
-    let path_text = abbreviate_home_path(
+    let path_text = text_util::screen_text(&abbreviate_home_path(
         state
             .dir_browser
             .selected_entry()
             .filter(|e| !e.is_parent)
             .map(|e| e.path.as_path())
             .unwrap_or(&state.dir_browser.current_dir),
-    );
+    ));
 
     // Calculate dynamic path height based on text width and available inner width
     // inner.width - 2 accounts for the Path block's left/right borders
@@ -116,7 +116,7 @@ pub fn render(
 
                 let mut spans = vec![
                     Span::styled(icon, style),
-                    Span::styled(entry.name.clone(), style),
+                    Span::styled(text_util::screen_text(&entry.name), style),
                 ];
 
                 if entry.form != UnicodeForm::Invariant {

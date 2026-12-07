@@ -397,9 +397,11 @@ impl DirBrowser {
             return;
         }
         f.render_widget(
-            Paragraph::new(format!("Cannot read this folder: {error}"))
-                .style(Style::default().fg(Color::Red))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(text_util::screen_text(&format!(
+                "Cannot read this folder: {error}"
+            )))
+            .style(Style::default().fg(Color::Red))
+            .wrap(Wrap { trim: true }),
             area,
         );
     }

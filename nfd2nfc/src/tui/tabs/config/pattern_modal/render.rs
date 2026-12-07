@@ -13,6 +13,7 @@ use nfd2nfc_core::protect::PatternKind;
 use crate::tui::app::events::MouseState;
 use crate::tui::shortcuts::{ShortcutBlock, gap, shortcut_bracketed, space};
 use crate::tui::tabs::config::pattern_modal::state::PatternModalState;
+use crate::tui::text_util;
 
 pub fn render_pattern_modal(
     modal: &mut PatternModalState,
@@ -105,9 +106,10 @@ pub fn render_pattern_modal(
     );
 
     let status_line = match &validation {
-        Err(e) if !modal.input.value().trim().is_empty() => {
-            Line::from(Span::styled(e.clone(), Style::default().fg(Color::Red)))
-        }
+        Err(e) if !modal.input.value().trim().is_empty() => Line::from(Span::styled(
+            text_util::screen_text(e),
+            Style::default().fg(Color::Red),
+        )),
         Ok(PatternKind::Name) if modal.input.value().trim() == "*" => Line::from(Span::styled(
             "Matches every item",
             Style::default().fg(Color::Yellow),

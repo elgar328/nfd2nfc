@@ -68,14 +68,14 @@ pub fn render_add_modal(
     .render(f, modal_area, mouse);
 
     // Current selected path
-    let current_path = abbreviate_home_path(
+    let current_path = text_util::screen_text(&abbreviate_home_path(
         modal
             .browser
             .selected_entry()
             .filter(|e| !e.is_parent)
             .map(|e| e.path.as_path())
             .unwrap_or(&modal.browser.current_dir),
-    );
+    ));
 
     // Height: the wrapped path (1 to 3 lines) and the borders.
     let path_lines =
@@ -119,7 +119,7 @@ pub fn render_add_modal(
                 let style = Style::default().fg(Color::White);
                 ListItem::new(Line::from(vec![
                     Span::styled(" 📁", style),
-                    Span::styled(&entry.name, style),
+                    Span::styled(text_util::screen_text(&entry.name), style),
                 ]))
             }
         })

@@ -73,7 +73,8 @@ impl ToastState {
             };
         }
         self.toasts.push(Toast {
-            message,
+            // As drawn (measured for its height and drawn).
+            message: text_util::screen_text(&message),
             level,
             created_at: Instant::now(),
             phase: ToastPhase::Display,

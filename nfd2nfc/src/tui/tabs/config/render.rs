@@ -293,7 +293,7 @@ fn render_paths(
         .table_state
         .selected()
         .filter(|&i| i < state.config.paths.len())
-        .map(|i| path_description(i, &state.config.paths));
+        .map(|i| text_util::screen_text(&path_description(i, &state.config.paths)));
     let (table_area, desc_area) = split_with_description(inner, description.as_deref());
     record_table_rows(state, table_area);
 
@@ -306,7 +306,7 @@ fn render_paths(
             // An exclude without a usable folder still applies (see `missing_path`).
             let still_excluded = entry.missing_path.is_some();
             let applies = matches!(entry.status, PathStatus::Active) || still_excluded;
-            let abbreviated = abbreviate_home_path(Path::new(&entry.raw));
+            let abbreviated = text_util::screen_text(&abbreviate_home_path(Path::new(&entry.raw)));
             let path_cell = if applies {
                 Cell::from(abbreviated)
             } else {
@@ -386,7 +386,7 @@ fn render_protect(state: &mut ConfigState, f: &mut Frame, inner: Rect) {
         .protect_table_state
         .selected()
         .and_then(|i| state.config.protect.get(i))
-        .map(pattern_description);
+        .map(|p| text_util::screen_text(&pattern_description(p)));
     let (table_area, desc_area) = split_with_description(inner, description.as_deref());
     record_table_rows(state, table_area);
 
@@ -412,7 +412,10 @@ fn render_protect(state: &mut ConfigState, f: &mut Frame, inner: Rect) {
                 ),
             };
             Row::new(vec![
-                Cell::from(Line::from(Span::styled(p.raw.clone(), pattern_style))),
+                Cell::from(Line::from(Span::styled(
+                    text_util::screen_text(&p.raw),
+                    pattern_style,
+                ))),
                 Cell::from(p.valid_kind().map(|k| k.label()).unwrap_or("-")),
                 Cell::from(format!("{} {}", p.status.symbol(), p.status.as_str()))
                     .style(status_style),

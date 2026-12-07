@@ -14,10 +14,10 @@ use std::time::Duration;
 
 use crossterm::event::EventStream;
 use futures::StreamExt;
-use ratatui::DefaultTerminal;
 
 use crate::daemon_controller;
 use app::App;
+use terminal::Tui;
 
 /// Run the TUI. `startup_note` is shown as a toast: (message, is_error).
 pub fn run(startup_note: Option<(String, bool)>) -> Result<(), Box<dyn std::error::Error>> {
@@ -48,10 +48,7 @@ fn ui_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-async fn run_app(
-    terminal: &mut DefaultTerminal,
-    app: &mut App,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_app(terminal: &mut Tui, app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_stream = EventStream::new();
     let mut tick_interval = tokio::time::interval(Duration::from_millis(33));
     // After a slow draw or event, tick once rather than catch up in a burst.

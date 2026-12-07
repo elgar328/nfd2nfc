@@ -3,6 +3,8 @@
 use crossterm::event::KeyCode;
 use unicode_width::UnicodeWidthChar;
 
+use crate::tui::text_util;
+
 #[derive(Debug, Default, Clone)]
 pub struct TextInput {
     value: String,
@@ -87,12 +89,13 @@ impl TextInput {
     }
 
     /// The part of the value that fits in `width` columns with the cursor in view,
-    /// and the cursor column within it.
+    /// and the cursor column within it. As drawn (`text_util::screen_char`, one for
+    /// one, so the cursor stays on its character).
     pub fn visible(&self, width: usize) -> (String, usize) {
         if width == 0 {
             return (String::new(), 0);
         }
-        let chars: Vec<char> = self.value.chars().collect();
+        let chars: Vec<char> = self.value.chars().map(text_util::screen_char).collect();
         let char_w = |c: &char| c.width().unwrap_or(0);
         let width_between =
             |from: usize, to: usize| -> usize { chars[from..to].iter().map(char_w).sum() };
@@ -105,20 +108,29 @@ impl TextInput {
             start += 1;
         }
         // Never start with a mark whose base was scrolled off (stops at the cursor).
-        while start < self.cursor && chars.get(start).is_some_and(|c| char_w(c) == 0) {
+        let is_mark = |c: &char| char_w(c) == 0 || text_util::is_stand_in(*c);
+        while start < self.cursor && chars.get(start).is_some_and(is_mark) {
             start += 1;
         }
 
-        let mut out = String::new();
+        let mut end = start;
         let mut used = 0;
-        for c in &chars[start..] {
+        while let Some(c) = chars.get(end) {
             let w = char_w(c);
             if used + w > width {
                 break;
             }
-            out.push(*c);
             used += w;
+            end += 1;
         }
+        // A sound mark that does not fit takes its letter out with it.
+        if chars.get(end).is_some_and(|&c| text_util::is_stand_in(c)) {
+            while end > start && text_util::is_stand_in(chars[end - 1]) {
+                end -= 1;
+            }
+            end = end.saturating_sub(1).max(start);
+        }
+        let out = chars[start..end].iter().collect();
         (out, width_between(start, self.cursor))
     }
 }
@@ -177,6 +189,21 @@ mod tests {
     fn never_starts_with_a_combining_mark() {
         let t = TextInput::new("e\u{301}xyz");
         assert_eq!(t.visible(4), ("xyz".to_string(), 3));
+    }
+
+    #[test]
+    fn a_sound_mark_takes_a_column_and_stays_with_its_letter() {
+        // "ﾃﾞｽ": the mark is laid out by its stand-in, one column.
+        let mut t = TextInput::new("\u{FF83}\u{FF9E}\u{FF7D}");
+        assert_eq!(t.visible(10), ("\u{FF83}\u{FDD0}\u{FF7D}".to_string(), 3));
+        t.left();
+        assert_eq!(t.visible(10).1, 2);
+        // Cut at the end: the letter goes with its mark.
+        t.home();
+        assert_eq!(t.visible(1), (String::new(), 0));
+        // Scrolled: never starts with the mark.
+        let t = TextInput::new("\u{FF83}\u{FF9E}ab");
+        assert_eq!(t.visible(3), ("ab".to_string(), 2));
     }
 
     #[test]

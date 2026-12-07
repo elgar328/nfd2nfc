@@ -12,6 +12,7 @@ use crate::tui::component::SharedState;
 use crate::tui::shortcuts::{ShortcutBlock, gap, shortcut, space};
 use crate::tui::styles::{key_style, label_style};
 use crate::tui::tabs::logs::state::{LogsState, MAX_LOG_ENTRIES};
+use crate::tui::text_util;
 
 /// Timestamp column width: "01-21 11:23:45" (14) + "  " (2)
 const TIMESTAMP_COL_WIDTH: usize = 16;
@@ -119,9 +120,11 @@ pub fn render(
 
     if state.entries.is_empty() {
         let empty = match &state.history_error {
-            Some(e) => Paragraph::new(format!("Could not read past logs: {e}"))
-                .style(Style::default().fg(Color::Yellow))
-                .wrap(Wrap { trim: true }),
+            Some(e) => Paragraph::new(text_util::screen_text(&format!(
+                "Could not read past logs: {e}"
+            )))
+            .style(Style::default().fg(Color::Yellow))
+            .wrap(Wrap { trim: true }),
             None => Paragraph::new("No logs available").style(Style::default().fg(Color::DarkGray)),
         };
         f.render_widget(empty.alignment(Alignment::Center), logs_area);

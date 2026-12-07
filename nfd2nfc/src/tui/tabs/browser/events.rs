@@ -134,6 +134,45 @@ mod tests {
         out
     }
 
+    /// A halfwidth sound mark keeps its column: "ﾃﾞｽﾄ" is laid out as four
+    /// columns, like "abcd", and the mark is joined to its letter's cell.
+    #[test]
+    fn a_halfwidth_sound_mark_keeps_its_column() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["abcd", "\u{FF83}\u{FF9E}\u{FF7D}\u{FF84}"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(dir.path());
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut mouse = MouseState::default();
+        // The frame as drawn (the backend never gets the skipped cells).
+        let frame = terminal
+            .draw(|f| {
+                state.render(f, f.area(), &shared(), &mut mouse);
+                crate::tui::text_util::compose_cells(f.buffer_mut());
+            })
+            .unwrap();
+        let buffer = frame.buffer;
+        let find = |symbol: &str| {
+            (0..buffer.area.height)
+                .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+                .find(|&(x, y)| buffer[(x, y)].symbol() == symbol)
+                .unwrap_or_else(|| panic!("{symbol:?} not drawn"))
+        };
+        let (x, y) = find("\u{FF83}\u{FF9E}");
+        assert!(buffer[(x + 1, y)].skip);
+        assert_eq!(buffer[(x + 2, y)].symbol(), "\u{FF7D}");
+        assert_eq!(buffer[(x + 3, y)].symbol(), "\u{FF84}");
+        // "abcd" in the same columns, in another row.
+        let at =
+            |x: u16, y: u16| -> String { (x..x + 4).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert!(
+            (0..buffer.area.height).any(|y| at(x, y) == "abcd"),
+            "\"abcd\" not drawn at column {x}"
+        );
+    }
+
     #[test]
     fn clicks_hit_the_drawn_rows() {
         let dir = tempfile::tempdir().unwrap();
