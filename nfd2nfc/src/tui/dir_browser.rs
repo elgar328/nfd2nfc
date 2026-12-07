@@ -10,7 +10,6 @@ use ratatui::widgets::{ListState, Paragraph, Wrap};
 
 use nfd2nfc_core::constants::HOME_DIR;
 use nfd2nfc_core::{is_nfc, is_nfd};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::tui::component::{next_index, prev_index};
 use crate::tui::text_util;
@@ -193,7 +192,7 @@ impl DirBrowser {
 
         let prev_selected_name = self
             .selected_entry()
-            .map(|e| e.name.nfc().collect::<String>());
+            .map(|e| text_util::display_text(&e.name));
 
         self.entries.clear();
 
@@ -235,8 +234,10 @@ impl DirBrowser {
                     })
                     .collect();
 
-                // Sort: directories first, then by name
-                items.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+                // Sort: directories first, then by the name as drawn
+                items.sort_by_cached_key(|e| {
+                    (!e.is_dir, text_util::display_text(&e.name).to_lowercase())
+                });
 
                 self.entries = items;
             }
@@ -264,7 +265,7 @@ impl DirBrowser {
             if let Some(new_idx) = self
                 .entries
                 .iter()
-                .position(|e| e.name.nfc().collect::<String>() == *prev_name)
+                .position(|e| text_util::display_text(&e.name) == *prev_name)
             {
                 self.list_state.select(Some(new_idx));
             } else if let Some(idx) = self.list_state.selected() {
@@ -580,5 +581,23 @@ mod tests {
         browser.refresh();
         assert!(!browser.needs_refresh());
         assert!(browser.entries.iter().any(|e| e.name == "new.txt"));
+    }
+
+    #[test]
+    fn names_sort_as_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        // NFC "가", NFD "다", NFC "나".
+        for name in ["\u{AC00}", "\u{1103}\u{1161}", "\u{B098}"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let mut browser = DirBrowser::new();
+        browser.enter_directory(dir.path());
+        let names: Vec<String> = browser
+            .entries
+            .iter()
+            .filter(|e| !e.is_parent)
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, ["\u{AC00}", "\u{B098}", "\u{1103}\u{1161}"]);
     }
 }

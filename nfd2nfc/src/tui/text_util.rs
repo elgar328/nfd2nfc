@@ -1,7 +1,31 @@
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{Paragraph, Wrap};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Text as drawn: in NFC, since terminals draw decomposed text (Hangul jamo above
+/// all) badly. For display only (drawn cells, listing order, cut text): matching,
+/// saving and converting use the text as stored.
+pub fn display_text(text: &str) -> String {
+    text.nfc().collect()
+}
+
+/// Every cell of `buffer` in NFC, as sent to the terminal (display only). ratatui
+/// never splits a grapheme cluster across cells, and composing keeps the width
+/// (canonically equivalent text has the same width), so nothing moves: not the
+/// layout, not the cursor.
+pub fn compose_cells(buffer: &mut Buffer) {
+    for cell in &mut buffer.content {
+        let symbol = cell.symbol();
+        if symbol.is_ascii() || is_nfc(symbol) {
+            continue;
+        }
+        let composed = display_text(symbol);
+        debug_assert_eq!(composed.width(), symbol.width(), "{symbol:?}");
+        cell.set_symbol(&composed);
+    }
+}
 
 /// Number of lines `text` takes in a `Paragraph` wrapped (`Wrap { trim }`) to
 /// `width` columns: the count of ratatui's own word wrapping, so a box sized by it
@@ -59,7 +83,7 @@ fn wrap_line(text: &str, max_width: usize, lines: &mut Vec<String>) {
 /// Keep the end of `text` within `max_width` columns, with "…" in front when cut.
 /// The text is shown in NFC, and a cut never leaves a combining mark in front.
 pub fn truncate_start(text: &str, max_width: usize) -> String {
-    let text: String = text.nfc().collect();
+    let text = display_text(text);
     if UnicodeWidthStr::width(text.as_str()) <= max_width {
         return text;
     }
@@ -97,7 +121,7 @@ pub fn truncate_end(text: &str, max_width: usize) -> String {
 /// The start of `text` within `max_width` columns, ending with "…" when cut. Shown
 /// in NFC, so a cut never splits a composed character.
 pub fn ellipsize_end(text: &str, max_width: usize) -> String {
-    let text: String = text.nfc().collect();
+    let text = display_text(text);
     if text.width() <= max_width {
         return text;
     }
@@ -125,6 +149,80 @@ pub fn clicked_list_index(pos: Position, rows: Rect, offset: usize, count: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_text_composes_but_keeps_compatibility_characters() {
+        assert_eq!(display_text("\u{1100}\u{1161}"), "\u{AC00}");
+        assert_eq!(display_text("e\u{0301}"), "\u{E9}");
+        // Halfwidth katakana with its sound mark has no canonical composition.
+        assert_eq!(display_text("\u{FF83}\u{FF9E}"), "\u{FF83}\u{FF9E}");
+    }
+
+    #[test]
+    fn compose_cells_keeps_every_cell_in_place() {
+        use ratatui::style::{Color, Style};
+        use ratatui::widgets::Widget;
+
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buffer = Buffer::empty(area);
+        let style = Style::default().fg(Color::Cyan);
+        // NFD "가", "b", NFD "é", halfwidth "ﾃﾞ" (no canonical composition).
+        Paragraph::new("\u{1100}\u{1161}b e\u{0301} \u{FF83}\u{FF9E}")
+            .style(style)
+            .render(area, &mut buffer);
+        let widths =
+            |b: &Buffer| -> Vec<usize> { b.content.iter().map(|c| c.symbol().width()).collect() };
+        let before = widths(&buffer);
+
+        compose_cells(&mut buffer);
+        let symbols: Vec<&str> = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(
+            symbols,
+            [
+                "\u{AC00}",
+                " ",
+                "b",
+                " ",
+                "\u{E9}",
+                " ",
+                "\u{FF83}\u{FF9E}",
+                " ",
+                " ",
+                " "
+            ]
+        );
+        assert_eq!(widths(&buffer), before);
+        assert_eq!(buffer.content[0].fg, Color::Cyan);
+    }
+
+    /// Tables and lists (the Config table, Browser and Add Path) draw through spans,
+    /// which place clusters on their own: their cells are composed too.
+    #[test]
+    fn compose_cells_covers_tables_and_lists() {
+        use ratatui::widgets::{Cell, List, ListItem, Row, Table, Widget};
+
+        let nfd = "~/\u{1103}\u{1173}\u{1105}\u{1161}e\u{0301}";
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buffer = Buffer::empty(area);
+        Widget::render(
+            Table::new(
+                [Row::new([Cell::from(nfd)])],
+                [ratatui::layout::Constraint::Length(20)],
+            ),
+            Rect::new(0, 0, 20, 1),
+            &mut buffer,
+        );
+        Widget::render(
+            List::new([ListItem::new(nfd)]),
+            Rect::new(0, 1, 20, 1),
+            &mut buffer,
+        );
+        compose_cells(&mut buffer);
+        for y in 0..2 {
+            let row: String = (0..20).map(|x| buffer[(x, y)].symbol()).collect();
+            assert!(row.starts_with("~/\u{B4DC} \u{B77C} \u{E9}"), "{row:?}");
+        }
+    }
 
     #[test]
     fn ellipsize_end_keeps_the_start_in_nfc() {

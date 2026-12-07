@@ -12,6 +12,7 @@ use crate::tui::app::state::App;
 use crate::tui::component::{SharedState, TabComponent};
 use crate::tui::styles::{StatusLabels, bold_fg, border_style, key_style, watcher_status_span};
 use crate::tui::tabs::Tab;
+use crate::tui::text_util;
 
 pub struct AppLayout {
     pub header: Rect,
@@ -39,6 +40,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_header(f, app, app_layout.header);
     draw_content(f, app, app_layout.content);
     app.toast.render(f, app_layout.content);
+
+    // Last: what the terminal gets is composed (NFD Hangul draws badly).
+    text_util::compose_cells(f.buffer_mut());
 }
 
 fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
