@@ -19,6 +19,7 @@ Unicode has two main ways to represent composed characters such as Korean Hangul
 macOS stores filenames in NFD, while Windows and Linux use NFC. This mismatch causes problems when sharing files across platforms:
 
 - Hangul syllables appear as decomposed jamo (e.g., 한글 → ㅎㅏㄴㄱㅡㄹ)
+- Japanese kana lose their voicing marks (e.g., ガ → カ゛, パ → ハ゜)
 - Accented characters may render or sort incorrectly
 - Git sees identical files as untracked or modified
 - Cloud sync and archive tools fail to match paths
