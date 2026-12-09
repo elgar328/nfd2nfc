@@ -1,6 +1,7 @@
 use nfd2nfc_core::constants::NFD2NFC_SERVICE_LABEL;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
+use std::ops::ControlFlow;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -77,8 +78,11 @@ pub fn extract_log_entry(line: &str) -> Option<LogEntry> {
 /// "boot", …), handed to `each` as `log` prints them, so its output (hundreds of MB
 /// after a burst of conversions) is never held whole. A failed run is an error only
 /// when it printed no entries: whatever it did print is kept (shown rather than
-/// nothing).
-pub fn read_log_history(duration: &str, each: impl FnMut(LogEntry)) -> Result<(), String> {
+/// nothing). `each` returns `Break` to stop: `log` is ended at once.
+pub fn read_log_history(
+    duration: &str,
+    each: impl FnMut(LogEntry) -> ControlFlow<()>,
+) -> Result<(), String> {
     read_history(log_show_command(duration), each)
 }
 
@@ -111,6 +115,7 @@ pub(crate) fn read_recent(command: Command, keep: usize) -> Result<Vec<LogEntry>
         if kept.len() > keep {
             kept.pop_front();
         }
+        ControlFlow::Continue(())
     })?;
     Ok(kept.into())
 }
@@ -129,7 +134,7 @@ impl Drop for KillOnDrop {
 /// `read_log_history` with any command (tests run a shell instead of `log`).
 pub(crate) fn read_history(
     mut command: Command,
-    mut each: impl FnMut(LogEntry),
+    mut each: impl FnMut(LogEntry) -> ControlFlow<()>,
 ) -> Result<(), String> {
     let mut child = command
         .stdin(Stdio::null())
@@ -164,7 +169,11 @@ pub(crate) fn read_history(
                 Ok(line) => {
                     if let Some(entry) = extract_log_entry(&String::from_utf8_lossy(&line)) {
                         read += 1;
-                        each(entry);
+                        if each(entry).is_break() {
+                            // `log` would otherwise run on to the end of its output.
+                            let _ = child.0.kill();
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
@@ -302,7 +311,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut entries = Vec::new();
-            let result = read_history(command, |e| entries.push(e));
+            let result = read_history(command, |e| {
+                entries.push(e);
+                ControlFlow::Continue(())
+            });
             let _ = tx.send(result.map(|()| entries));
         });
         rx.recv_timeout(Duration::from_secs(10))
@@ -363,6 +375,26 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("log was not ended after the panic");
         assert!(panicked);
+    }
+
+    /// Stopping ends `log` at once (it would otherwise run on, here for 30 s).
+    #[test]
+    fn stopping_ends_log() {
+        let command = sh(&format!("echo '{LINE}'; echo '{LINE}'; exec sleep 30"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut handed = 0;
+            let result = read_history(command, |_| {
+                handed += 1;
+                ControlFlow::Break(())
+            });
+            let _ = tx.send((result, handed));
+        });
+        let (result, handed) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("log was not ended when reading stopped");
+        assert_eq!(result, Ok(()));
+        assert_eq!(handed, 1);
     }
 
     #[test]

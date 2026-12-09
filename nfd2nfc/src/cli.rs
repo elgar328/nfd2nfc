@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
@@ -1786,11 +1787,11 @@ fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>
     let mut out = std::io::stdout().lock();
     let mut printer = LogPrinter { json, printed: 0 };
     let mut write_error = None;
-    let read = log_service::read_log_history(last, |entry| {
-        if write_error.is_none()
-            && let Err(e) = printer.entry(&mut out, &entry)
-        {
+    let read = log_service::read_log_history(last, |entry| match printer.entry(&mut out, &entry) {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(e) => {
             write_error = Some(e);
+            ControlFlow::Break(())
         }
     });
     if let Some(e) = write_error {
