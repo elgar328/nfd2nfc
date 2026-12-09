@@ -110,10 +110,13 @@ pub fn render_pattern_modal(
             text_util::screen_text(e),
             Style::default().fg(Color::Red),
         )),
-        Ok(PatternKind::Name) if modal.input.value().trim() == "*" => Line::from(Span::styled(
-            "Matches every item",
-            Style::default().fg(Color::Yellow),
-        )),
+        // `*`, `**`, …: a valid name pattern of stars alone.
+        Ok(PatternKind::Name) if modal.input.value().trim().chars().all(|c| c == '*') => {
+            Line::from(Span::styled(
+                "Matches every item",
+                Style::default().fg(Color::Yellow),
+            ))
+        }
         _ => Line::default(),
     };
     f.render_widget(Paragraph::new(status_line), chunks[2]);

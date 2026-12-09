@@ -525,6 +525,28 @@ mod tests {
         assert!(modal.contains("Add protect pattern"), "{}", modal);
         assert!(modal.contains("Paths must start with / or ~/"), "{}", modal);
 
+        // A name pattern ending with `/` is refused; one of stars alone warns.
+        for (input, line) in [
+            ("build/", Some("Name patterns cannot end with /")),
+            ("*/", Some("Name patterns cannot end with /")),
+            ("*", Some("Matches every item")),
+            ("**", Some("Matches every item")),
+            ("*.app", None),
+        ] {
+            state.pattern_modal.open_add();
+            for c in input.chars() {
+                state.pattern_modal.input.handle_key(KeyCode::Char(c));
+            }
+            let modal = draw(&mut state);
+            for shown in ["Name patterns cannot end with /", "Matches every item"] {
+                assert_eq!(
+                    modal.contains(shown),
+                    line == Some(shown),
+                    "{input}: {modal}"
+                );
+            }
+        }
+
         let raw = state.config.protect[0].raw.clone();
         state.pattern_modal.open_edit(0, &raw);
         let edit = draw(&mut state);

@@ -63,6 +63,9 @@ impl PatternKind {
 pub enum PatternError {
     Empty,
     SlashInName,
+    /// A name pattern ending with `/`: it would read as "folders only", which
+    /// patterns do not tell apart (a name covers files and folders alike).
+    TrailingSlashInName,
     WildcardInPath,
     DotName,
     RootPath,
@@ -73,6 +76,7 @@ impl fmt::Display for PatternError {
         let msg = match self {
             PatternError::Empty => "Pattern is empty",
             PatternError::SlashInName => "Paths must start with / or ~/",
+            PatternError::TrailingSlashInName => "Name patterns cannot end with /",
             PatternError::WildcardInPath => "Wildcards are only allowed in name patterns",
             PatternError::DotName => "\".\" and \"..\" are not valid names",
             PatternError::RootPath => "Cannot protect the root folder",
@@ -111,7 +115,8 @@ impl PatternStatus {
     }
 }
 
-/// Trim whitespace and trailing slashes (except for a lone `/`).
+/// Trim whitespace and trailing slashes (except for a lone `/`). Only a path
+/// pattern can end with `/` (see [`validate_pattern`]).
 fn clean_input(raw: &str) -> &str {
     let mut s = raw.trim();
     while s.len() > 1 && s.ends_with('/') {
@@ -126,11 +131,13 @@ fn is_path_form(s: &str) -> bool {
 
 /// Validate a pattern typed by the user and return its kind.
 pub fn validate_pattern(raw: &str) -> Result<PatternKind, PatternError> {
-    let s = clean_input(raw);
+    let s = raw.trim();
     if s.is_empty() {
         return Err(PatternError::Empty);
     }
     if is_path_form(s) {
+        // A path names the same folder with or without a trailing `/`.
+        let s = clean_input(s);
         if s == "/" {
             return Err(PatternError::RootPath);
         }
@@ -139,6 +146,9 @@ pub fn validate_pattern(raw: &str) -> Result<PatternKind, PatternError> {
         }
         Ok(PatternKind::Path)
     } else {
+        if s.ends_with('/') {
+            return Err(PatternError::TrailingSlashInName);
+        }
         if s.contains('/') {
             return Err(PatternError::SlashInName);
         }
@@ -915,6 +925,28 @@ mod tests {
         assert_eq!(validate_pattern("."), Err(PatternError::DotName));
         assert_eq!(validate_pattern(".."), Err(PatternError::DotName));
         assert_eq!(validate_pattern("/"), Err(PatternError::RootPath));
+        assert_eq!(validate_pattern("//"), Err(PatternError::RootPath));
+    }
+
+    /// A name pattern cannot end with `/` (it would read as "folders only"); a path
+    /// pattern can, and names the same folder.
+    #[test]
+    fn rejects_a_name_pattern_ending_with_a_slash() {
+        for raw in ["build/", "*/", " 자료*/ ", "a//", "~foo/"] {
+            assert_eq!(
+                validate_pattern(raw),
+                Err(PatternError::TrailingSlashInName),
+                "{raw:?}"
+            );
+        }
+        let p = ProtectPattern::new("build/");
+        assert_eq!(
+            p.status,
+            PatternStatus::Invalid(PatternError::TrailingSlashInName)
+        );
+        assert!(ProtectRules::new(&[p]).is_empty());
+        assert_eq!(validate_pattern("~/"), Ok(PatternKind::Path));
+        assert_eq!(validate_pattern("/Applications/"), Ok(PatternKind::Path));
     }
 
     #[test]
