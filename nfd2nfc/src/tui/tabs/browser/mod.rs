@@ -47,18 +47,10 @@ impl TabComponent for BrowserState {
         // Whatever the tab: the toast is shown anywhere.
         let finished = self.poll_conversion();
         let active = shared.current_tab == Tab::Browser;
-        if active && !self.was_active {
-            // Pick up protect patterns saved in the Config tab.
-            self.reload_rules();
-        } else if active {
-            // Or changed in the file meanwhile.
+        // Showing the tab reads them (`shown`); meanwhile they may change in the file.
+        if active {
             self.tick_rules();
         }
-        if !active {
-            // Protect always turns back on when leaving the tab.
-            self.protect = true;
-        }
-        self.was_active = active;
         self.dir_browser.tick(active);
         // Also after the list was read again.
         self.auto_adjust_mode();

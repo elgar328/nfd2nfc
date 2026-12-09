@@ -250,6 +250,24 @@ pub fn handle_event(
     Ok(())
 }
 
+/// Whether handling `event` can change the screen, so that a draw must follow. What
+/// `handle_event` leaves alone changes nothing: mouse moves, drags and button releases
+/// (the terminal reports every move while the mouse is captured), key releases and
+/// ignored chords. Anything else draws, a resize too (the draw takes the new size).
+pub fn redraws(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => key.kind != KeyEventKind::Release && key_input(*key) != KeyInput::Ignore,
+        // As handled by `handle_mouse`.
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+        ),
+        _ => true,
+    }
+}
+
 /// What a key press means before the tabs see it.
 #[derive(Debug, PartialEq, Eq)]
 enum KeyInput {
@@ -318,6 +336,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
         },
         MouseEventKind::ScrollUp => dispatch_scroll(app, ScrollDirection::Up),
         MouseEventKind::ScrollDown => dispatch_scroll(app, ScrollDirection::Down),
+        // A kind handled here must also draw (`redraws`).
         _ => {}
     }
 }
@@ -435,6 +454,51 @@ mod tests {
 
     fn clicks(mouse: &mut MouseState, x: u16, y: u16) -> [ClickResult; 2] {
         [mouse.resolve_click(x, y), mouse.resolve_click(x, y)]
+    }
+
+    /// Input that `handle_event` leaves alone is not followed by a draw; all else is.
+    #[test]
+    fn only_input_that_can_change_the_screen_redraws() {
+        let mouse = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 3,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let key =
+            |code, modifiers, kind| Event::Key(KeyEvent::new_with_kind(code, modifiers, kind));
+        let press = KeyEventKind::Press;
+        for event in [
+            mouse(MouseEventKind::Moved),
+            mouse(MouseEventKind::Drag(MouseButton::Left)),
+            mouse(MouseEventKind::Up(MouseButton::Left)),
+            mouse(MouseEventKind::Down(MouseButton::Right)),
+            mouse(MouseEventKind::ScrollLeft),
+            key(
+                KeyCode::Char('j'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL, press),
+        ] {
+            assert!(!redraws(&event), "{event:?}");
+        }
+        for event in [
+            mouse(MouseEventKind::Down(MouseButton::Left)),
+            mouse(MouseEventKind::ScrollUp),
+            mouse(MouseEventKind::ScrollDown),
+            key(KeyCode::Char('j'), KeyModifiers::NONE, press),
+            key(KeyCode::Char('j'), KeyModifiers::NONE, KeyEventKind::Repeat),
+            key(KeyCode::Char('J'), KeyModifiers::SHIFT, press),
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL, press),
+            Event::Resize(80, 24),
+            Event::FocusGained,
+            Event::Paste("a".to_string()),
+        ] {
+            assert!(redraws(&event), "{event:?}");
+        }
     }
 
     #[test]

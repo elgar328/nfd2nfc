@@ -245,18 +245,31 @@ impl App {
     }
 
     pub fn next_tab(&mut self) {
-        self.current_tab = self.current_tab.next();
-        self.force_redraw = true;
+        self.show_tab(self.current_tab.next());
     }
 
     pub fn previous_tab(&mut self) {
-        self.current_tab = self.current_tab.previous();
-        self.force_redraw = true;
+        self.show_tab(self.current_tab.previous());
     }
 
     pub fn select_tab(&mut self, tab: Tab) {
+        self.show_tab(tab);
+    }
+
+    /// Show `tab`. What a tab catches up on when shown, or resets when left, is done
+    /// here rather than on a tick: keys queued after the switch are handled before
+    /// the next tick, and leaving a tab and coming back may fall between two ticks.
+    fn show_tab(&mut self, tab: Tab) {
         self.current_tab = tab;
         self.force_redraw = true;
+        if tab == Tab::Browser {
+            self.browser.shown();
+        } else {
+            self.browser.hidden();
+        }
+        if tab == Tab::Config {
+            self.config.shown();
+        }
     }
 }
 

@@ -385,6 +385,22 @@ impl ConfigState {
         true
     }
 
+    /// The tab is shown (called on the switch, not a tick): catch up with the file
+    /// before any key on the tab is handled, so that an edit there does not start from
+    /// a list the file no longer holds.
+    pub fn shown(&mut self) {
+        self.shown_at(&CONFIG_PATH);
+    }
+
+    /// As `poll` does when its timers are due. A modal cannot be open here (it takes
+    /// every key and click), but its list would not be replaced under it either.
+    fn shown_at(&mut self, path: &Path) {
+        if !self.any_modal_open() && !self.reload_unchanged_at(path) {
+            let sel = self.selection();
+            self.refresh_keep_selection(sel);
+        }
+    }
+
     pub fn poll(&mut self, shared: &SharedState) {
         if shared.current_tab == Tab::Config {
             self.modal.tick();
@@ -461,6 +477,18 @@ mod tests {
         state.cycle_action();
         state.add_pattern("*.bundle");
         assert!(state.paths_changed && state.protect_changed);
+    }
+
+    /// Showing the tab picks up an entry added to the file elsewhere, before any key
+    /// on the tab could edit (and then save) the list without it.
+    #[test]
+    fn showing_the_tab_reads_the_file() {
+        let (_dir, path, _) = setup();
+        let mut state = ConfigState::from_config(Config::default());
+        assert!(state.config.paths.is_empty());
+        state.shown_at(&path);
+        assert_eq!(state.config.paths.len(), 1);
+        assert!(!state.paths_changed);
     }
 
     #[test]

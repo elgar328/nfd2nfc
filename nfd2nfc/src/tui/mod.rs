@@ -14,10 +14,12 @@ use std::time::Duration;
 
 use crossterm::event::EventStream;
 use futures::StreamExt;
+use tokio::time::Instant;
 
 use crate::daemon_controller;
 use app::App;
 use terminal::Tui;
+use toast::ToastState;
 
 /// Run the TUI. `startup_note` is shown as a toast: (message, is_error).
 pub fn run(startup_note: Option<(String, bool)>) -> Result<(), Box<dyn std::error::Error>> {
@@ -48,32 +50,57 @@ fn ui_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// Tick interval while a toast shows: its slide-out moves on every tick.
+const TOAST_TICK: Duration = Duration::from_millis(33);
+/// Tick interval otherwise. What changes by itself (the watcher state, logs, results
+/// of work, checks every 500 ms or more) shows within this.
+const IDLE_TICK: Duration = Duration::from_millis(250);
+
+/// How long after a tick the next one comes.
+fn tick_period(toasts: &ToastState) -> Duration {
+    if toasts.is_empty() {
+        IDLE_TICK
+    } else {
+        TOAST_TICK
+    }
+}
+
 async fn run_app(terminal: &mut Tui, app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_stream = EventStream::new();
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(33));
-    // After a slow draw or event, tick once rather than catch up in a burst.
-    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // A deadline kept across events, so that input never puts a tick off. The first
+    // tick comes at once, right after the first draw (Logs start reading on it).
+    let mut next_tick = Instant::now();
+    // Drawn after a tick and after input that can change the screen only.
+    let mut draw = true;
 
     loop {
         // Force full redraw when tab switched (clears rendering artifacts)
         if app.force_redraw {
             terminal.clear()?;
             app.force_redraw = false;
+            draw = true;
         }
 
-        // Draw UI
-        terminal.draw(|f| {
-            app::render::draw(f, app);
-        })?;
+        if draw {
+            terminal.draw(|f| {
+                app::render::draw(f, app);
+            })?;
+            draw = false;
+        }
 
         tokio::select! {
-            // Handle keyboard/mouse events
+            // Handle keyboard/mouse events (an input stream that ended draws nothing)
             maybe_event = event_stream.next() => {
+                draw |= matches!(&maybe_event, Some(Ok(event)) if app::events::redraws(event));
                 app::events::handle_event(app, maybe_event)?;
             }
             // Periodic tick for updates
-            _ = tick_interval.tick() => {
+            _ = tokio::time::sleep_until(next_tick) => {
                 app.tick();
+                draw = true;
+                // Counted from now: after a slow tick or draw, ticks do not come in a
+                // burst.
+                next_tick = Instant::now() + tick_period(&app.toast);
             }
         }
 
@@ -81,8 +108,12 @@ async fn run_app(terminal: &mut Tui, app: &mut App) -> Result<(), Box<dyn std::e
         // Not after a quit: queued keys must not start work that would be cut off.
         while app.running && crossterm::event::poll(Duration::ZERO)? {
             let event = crossterm::event::read()?;
+            draw |= app::events::redraws(&event);
             app::events::handle_event(app, Some(Ok(event)))?;
         }
+
+        // Input may have brought a toast: tick at its rate from now on.
+        next_tick = next_tick.min(Instant::now() + tick_period(&app.toast));
 
         if !app.running {
             break;
@@ -179,10 +210,19 @@ mod tests {
     #[test]
     fn ui_runtime_ticks() {
         ui_runtime().unwrap().block_on(async {
-            let mut tick = tokio::time::interval(Duration::from_millis(1));
-            tick.tick().await;
-            tick.tick().await;
+            for _ in 0..2 {
+                tokio::time::sleep_until(Instant::now() + Duration::from_millis(1)).await;
+            }
         });
+    }
+
+    /// Ticks come often only while a toast shows (its slide-out moves).
+    #[test]
+    fn tick_period_follows_toasts() {
+        let mut toasts = ToastState::new();
+        assert_eq!(tick_period(&toasts), IDLE_TICK);
+        toasts.push("saved".to_string(), ToastLevel::Success);
+        assert_eq!(tick_period(&toasts), TOAST_TICK);
     }
 
     /// The header, every tab (the Config modals, a Browser converting, showing the

@@ -81,6 +81,11 @@ impl ToastState {
         });
     }
 
+    /// No toast shows (also none sliding out).
+    pub fn is_empty(&self) -> bool {
+        self.toasts.is_empty()
+    }
+
     pub fn tick(&mut self) {
         if self.toasts.is_empty() {
             return;

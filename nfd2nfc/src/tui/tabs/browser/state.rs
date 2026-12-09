@@ -97,8 +97,6 @@ pub struct BrowserState {
     rules_stamp: Option<FileStamp>,
     /// How often the config file is looked at while the tab is shown.
     rules_timer: TickTimer,
-    /// Whether the Browser tab was active on the previous tick.
-    pub was_active: bool,
     /// The conversion running in the background, if any.
     pub converting: Option<ConvertJob>,
 }
@@ -158,11 +156,24 @@ impl BrowserState {
             config_path: CONFIG_PATH.clone(),
             rules_stamp: None,
             rules_timer: TickTimer::new(RULES_CHECK_INTERVAL),
-            was_active: false,
             converting: None,
         };
         state.reload_rules();
         state
+    }
+
+    /// The tab is shown (called on the switch, not a tick): read the protect rules
+    /// again (they may have been saved in the Config tab) and the folder if it changed.
+    pub fn shown(&mut self) {
+        self.reload_rules();
+        self.dir_browser.tick(true);
+        self.auto_adjust_mode();
+    }
+
+    /// The tab is left (called on the switch, not a tick): Protect turns back on, also
+    /// when the tab is shown again before the next tick.
+    pub fn hidden(&mut self) {
+        self.protect = true;
     }
 
     /// Reload protect patterns from the saved config.
@@ -519,6 +530,29 @@ mod tests {
             target: NormalizationTarget::NFC,
             rules: ProtectRules::empty(),
         }
+    }
+
+    /// Leaving the tab and coming back with no tick in between: Protect is on again,
+    /// and patterns saved meanwhile apply.
+    #[test]
+    fn switching_tabs_resets_protect_and_reads_the_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "protect_patterns = []\n").unwrap();
+        let mut state = BrowserState::new();
+        state.config_path = config.clone();
+        state.reload_rules();
+        state.protect = false;
+        std::fs::write(&config, "protect_patterns = [\"*.app\"]\n").unwrap();
+
+        state.hidden();
+        state.shown();
+        assert!(state.protect);
+        let rules = state.rules.as_ref().unwrap();
+        assert_eq!(
+            rules.check(Path::new("/a"), Path::new("/a/X.app")),
+            Some("*.app")
+        );
     }
 
     #[test]
