@@ -4,7 +4,7 @@ mod handler;
 mod resume;
 mod scanner;
 mod watcher;
-use log::{debug, warn};
+use log::{debug, error, warn};
 use nfd2nfc_core::config;
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, HOME_DIR, find_home_dir};
 use nfd2nfc_core::logger::init_logger;
@@ -17,14 +17,30 @@ use std::sync::LazyLock;
 pub(crate) mod exit_code {
     /// Stopped on purpose (stop request, binary removed): not started again.
     pub const STOP: i32 = 0;
-    /// A task or thread the watcher cannot run without failed: started again.
+    /// A task or thread the watcher cannot run without failed, or the async runtime
+    /// could not be built: started again.
     pub const FATAL: i32 = 70;
     /// The new binary could not be started yet: started again.
     pub const RETRY_LATER: i32 = 75;
 }
 
-#[tokio::main]
-async fn main() {
+/// Worker threads of the tokio runtime. The event loop future runs on the main thread
+/// (`block_on`), but the workers drive its timers and signals and run the heartbeat,
+/// the binary watchdog and the conversion tasks; none of them blocks a worker (file
+/// system calls go to the blocking pool, see `off_workers`). Two, so a worker held up
+/// for a moment never stops the other.
+const WORKER_THREADS: usize = 2;
+
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKER_THREADS)
+        .enable_all()
+        .build()
+}
+
+/// Everything up to the event loop runs without the runtime, which is built only for
+/// the service (not for `--version` and the other early flags).
+fn main() {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("nfd2nfc-watcher {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -74,12 +90,24 @@ async fn main() {
         warn!("Config load issue: {}", e);
     }
 
+    // After the restart budget check, so a runtime that cannot be built counts as a
+    // failed start; before the heartbeat, so it leaves none behind. (A worker thread
+    // that cannot be started panics in `build` instead: exit 101 by the panic hook.)
+    let runtime = match build_runtime() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            error!("Cannot start the async runtime ({e}).");
+            std::process::exit(exit_code::FATAL);
+        }
+    };
+
     if let Err(e) = watcher::write_heartbeat(&watcher::heartbeat_text(&loaded.hash, None, false)) {
         warn!("Failed to write initial heartbeat file: {}", e);
     }
     debug!("Heartbeat file initialized: {}", HEARTBEAT_PATH.display());
 
-    watcher::start_watcher(loaded, stamp).await;
+    // Never returns: the watcher ends by `process::exit` or `exec`.
+    runtime.block_on(watcher::start_watcher(loaded, stamp));
 }
 
 /// Log every panic (stderr is not kept by launchd). A panic on the main thread (the
@@ -235,6 +263,12 @@ fn fda_verdict(dir_paths: &[PathBuf], file_paths: &[PathBuf]) -> (&'static str, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runtime_has_its_few_workers() {
+        let runtime = build_runtime().unwrap();
+        assert_eq!(runtime.metrics().num_workers(), WORKER_THREADS);
+    }
 
     #[test]
     fn fda_probe_reports_a_denied_folder() {

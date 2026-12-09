@@ -7,6 +7,7 @@
 //! it points it at the new version (it only removes the `bin` links before
 //! installing), so an upgrade shows as a replacement, not a removal.
 
+use super::events::off_workers;
 use super::heartbeat::stop_heartbeat;
 use super::restarts;
 use super::state::end_startup_scan;
@@ -150,7 +151,8 @@ pub(super) fn spawn_binary_watchdog(
         let mut check = BinaryCheck::new(start);
         loop {
             interval.tick().await;
-            match check.check(ExeStamp::read(path), Instant::now()) {
+            let stamp = off_workers(move || ExeStamp::read(path)).await;
+            match check.check(stamp, Instant::now()) {
                 Verdict::Keep => {}
                 Verdict::Removed => {
                     info!("Binary removed. Cleaning up plist and exiting.");

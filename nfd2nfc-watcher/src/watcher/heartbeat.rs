@@ -2,6 +2,7 @@
 //! polling.
 
 use super::access;
+use super::events::off_workers;
 use log::{info, warn};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH};
 use nfd2nfc_core::file_stamp::FileStamp;
@@ -11,7 +12,7 @@ use std::fs::Metadata;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -173,15 +174,18 @@ pub(super) fn spawn_heartbeat_task(
     config_changed: Arc<Notify>,
     mut stamp: ConfigStamp,
 ) -> JoinHandle<()> {
-    let heartbeat_dir = HEARTBEAT_PATH.parent().map(Path::to_path_buf);
+    let mut beat = Beat {
+        heartbeat,
+        dir: HEARTBEAT_PATH.parent().map(Path::to_path_buf),
+        last: None,
+        write_failing: false,
+    };
     spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_ticks = LOOP_TICKS.load(Ordering::Relaxed);
         let mut last_move = Instant::now();
         let mut stalled = false;
-        let mut write_failing = false;
-        let mut last = None;
         loop {
             interval.tick().await;
             // Also while stalled, when nothing below reads it.
@@ -204,48 +208,77 @@ pub(super) fn spawn_heartbeat_task(
                     LOOP_STALL.as_secs()
                 );
             }
-            if !stalled {
-                let waiting = access::current_wait();
-                // Checked and written under the lock that stopping takes to remove the
-                // file, so a write never lands after the removal.
-                let hash = heartbeat.lock().unwrap_or_else(|e| e.into_inner());
-                if STOPPING.load(Ordering::Acquire) {
-                    return;
-                }
-                let text = heartbeat_text(&hash, waiting, STREAM_DOWN.load(Ordering::Acquire));
-                let refresh =
-                    |last: &mut _| refresh_file(&HEARTBEAT_PATH, &text, last, FULL_REWRITE);
-                let written = match refresh(&mut last) {
-                    // The cache folder was removed: make it again and write at once.
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => match &heartbeat_dir {
-                        Some(dir) => std::fs::create_dir_all(dir).and_then(|()| refresh(&mut last)),
-                        None => Err(e),
-                    },
-                    r => r,
-                };
-                match written {
-                    Ok(()) => {
-                        if std::mem::take(&mut write_failing) {
-                            info!("The heartbeat file is written again.");
-                        }
-                    }
-                    Err(e) => {
-                        if !std::mem::replace(&mut write_failing, true) {
-                            warn!(
-                                "Cannot write the heartbeat file ({}). The watcher shows as not responding until it can.",
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-            let now = config_stamp();
+            let waiting = (!stalled).then(access::current_wait);
+            let now;
+            (beat, now) = off_workers(move || {
+                let now = beat.tick(waiting);
+                (beat, now)
+            })
+            .await;
+            // Stopping: the file is gone and stays gone.
+            let Some(now) = now else {
+                return;
+            };
             if now != stamp {
                 stamp = now;
                 config_changed.notify_one();
             }
         }
     })
+}
+
+/// The file work of the heartbeat task, run on the blocking pool (see `off_workers`).
+struct Beat {
+    /// The applied config hash; also held while the file is written or removed.
+    heartbeat: Arc<Mutex<String>>,
+    /// The cache folder, made again if removed.
+    dir: Option<PathBuf>,
+    last: Option<Written>,
+    write_failing: bool,
+}
+
+impl Beat {
+    /// Refresh the heartbeat file with the current wait (`waiting`; `None` while the
+    /// event loop is stalled: no refresh then), and read the config file's stamp.
+    /// `None` once the watcher is stopping.
+    fn tick(&mut self, waiting: Option<Option<AccessWait>>) -> Option<ConfigStamp> {
+        if let Some(waiting) = waiting {
+            // Checked and written under the lock that stopping takes to remove the
+            // file, so a write never lands after the removal.
+            let hash = self.heartbeat.lock().unwrap_or_else(|e| e.into_inner());
+            if STOPPING.load(Ordering::Acquire) {
+                return None;
+            }
+            let text = heartbeat_text(&hash, waiting, STREAM_DOWN.load(Ordering::Acquire));
+            let refresh = |last: &mut _| refresh_file(&HEARTBEAT_PATH, &text, last, FULL_REWRITE);
+            let written = match refresh(&mut self.last) {
+                // The cache folder was removed: make it again and write at once.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match &self.dir {
+                    Some(dir) => {
+                        std::fs::create_dir_all(dir).and_then(|()| refresh(&mut self.last))
+                    }
+                    None => Err(e),
+                },
+                r => r,
+            };
+            match written {
+                Ok(()) => {
+                    if std::mem::take(&mut self.write_failing) {
+                        info!("The heartbeat file is written again.");
+                    }
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut self.write_failing, true) {
+                        warn!(
+                            "Cannot write the heartbeat file ({}). The watcher shows as not responding until it can.",
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        Some(config_stamp())
+    }
 }
 
 /// The heartbeat file text for the applied config `hash`.

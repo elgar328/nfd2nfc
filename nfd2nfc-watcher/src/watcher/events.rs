@@ -109,6 +109,20 @@ pub(super) fn spawn_counted(h: &Handling, f: impl FnOnce() + Send + 'static) {
     });
 }
 
+/// Run `f` on the blocking pool and wait for it. The runtime's few workers also drive
+/// its timers and signals (see `WORKER_THREADS` in main.rs), so a file system call that
+/// hangs (a network volume that stops answering) must not hold one. A panic in `f`
+/// goes on in the calling task.
+pub(super) async fn off_workers<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(value) => value,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(e) => panic!("blocking work did not finish: {e}"),
+        },
+    }
+}
+
 /// What event handling needs besides the rules.
 pub(crate) struct Handling {
     pub queue: ScanQueue,
@@ -314,6 +328,17 @@ pub(super) fn spawn_rescans(merged: Merged, h: &Handling) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn work_off_the_workers_gives_its_value_or_its_panic() {
+        assert_eq!(off_workers(|| 1 + 1).await, 2);
+        let failed = tokio::spawn(off_workers(|| -> u8 { panic!("boom") }))
+            .await
+            .unwrap_err();
+        assert!(failed.is_panic());
+        let panic = failed.into_panic();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"boom"));
+    }
     use crate::fsevents::{CREATED, IS_DIR, MUST_SCAN_SUBDIRS, RENAMED, ROOT_CHANGED, RawEvent};
     use nfd2nfc_core::config::Config;
     use nfd2nfc_core::scan::RulesCell;
