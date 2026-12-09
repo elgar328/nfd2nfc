@@ -389,7 +389,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
     };
     tokio::spawn(async {
         tokio::time::sleep(restarts::STABLE_AFTER).await;
-        restarts::stable();
+        events::off_workers(restarts::stable).await;
     });
 
     let (mut active, queue) = setup(loaded, &mut sigterm, &mut tasks, &sink, &heartbeat).await;

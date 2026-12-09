@@ -440,7 +440,17 @@ mod tests {
             _ => panic!("child not found"),
         };
         assert_eq!(running.alive(), Some(true));
+        // Ended but not yet waited for: a zombie, which still holds its pid.
         child.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while running.alive() != Some(false) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "zombie still seen as alive"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(lookup(running.pid), Lookup::Gone));
         child.wait().unwrap();
         assert_eq!(running.alive(), Some(false));
     }
