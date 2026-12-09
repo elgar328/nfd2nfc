@@ -9,6 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::{ListState, Paragraph, Wrap};
 
 use nfd2nfc_core::constants::HOME_DIR;
+use nfd2nfc_core::file_stamp::FileStamp;
 use nfd2nfc_core::{is_nfc, is_nfd};
 
 use crate::tui::component::{next_index, prev_index};
@@ -19,15 +20,6 @@ const AUTO_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// The folder is read again at least this often, even if it looks unchanged: some
 /// file systems keep coarse modification times (exFAT) or cache them (SMB).
 const FULL_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-
-/// What tells that a folder's list changed: its identity and modification time.
-type DirStamp = (u64, u64, i64, i64);
-
-fn dir_stamp(path: &std::path::Path) -> Option<DirStamp> {
-    use std::os::unix::fs::MetadataExt;
-    let m = fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::upper_case_acronyms)]
@@ -110,8 +102,9 @@ pub struct DirBrowser {
     /// The entry the last single click selected (see `open_clicked`).
     clicked: Option<PathBuf>,
     auto_refresh_timer: TickTimer,
-    /// The folder's stamp when it was last read, and when that was.
-    read_stamp: Option<DirStamp>,
+    /// The folder's stamp when it was last read, and when that was. The stamp
+    /// moves on a permission change too, which can make the folder readable.
+    read_stamp: Option<FileStamp>,
     read_at: Instant,
 }
 
@@ -171,7 +164,7 @@ impl DirBrowser {
 
     fn needs_refresh(&self) -> bool {
         self.read_at.elapsed() >= FULL_REFRESH_INTERVAL
-            || dir_stamp(&self.current_dir) != self.read_stamp
+            || FileStamp::of(&self.current_dir) != self.read_stamp
     }
 
     pub fn refresh(&mut self) {
@@ -205,7 +198,7 @@ impl DirBrowser {
         self.entries.clear();
 
         // Taken before reading, so that a change during the read is seen next time.
-        self.read_stamp = dir_stamp(&self.current_dir);
+        self.read_stamp = FileStamp::of(&self.current_dir);
         self.read_at = Instant::now();
         match fs::read_dir(&self.current_dir) {
             Ok(entries) => {
@@ -483,8 +476,9 @@ mod tests {
         let names: Vec<_> = browser.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, [".."]);
         assert_eq!(browser.current_dir, locked.canonicalize().unwrap());
-        // Readable again: no error.
-        browser.refresh();
+        // Readable again by a permission change alone: noticed, and no error.
+        assert!(browser.needs_refresh());
+        browser.refresh_if_changed();
         assert_eq!(browser.read_error, None);
         let names: Vec<_> = browser.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "inside"]);
