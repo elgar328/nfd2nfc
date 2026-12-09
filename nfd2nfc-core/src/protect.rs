@@ -146,11 +146,13 @@ pub fn validate_pattern(raw: &str) -> Result<PatternKind, PatternError> {
         }
         Ok(PatternKind::Path)
     } else {
+        // A slash before the last name makes it a path that does not start with
+        // `/` or `~/`, which that error tells; a trailing one alone does not.
+        if s.trim_end_matches('/').contains('/') {
+            return Err(PatternError::SlashInName);
+        }
         if s.ends_with('/') {
             return Err(PatternError::TrailingSlashInName);
-        }
-        if s.contains('/') {
-            return Err(PatternError::SlashInName);
         }
         if s == "." || s == ".." {
             return Err(PatternError::DotName);
@@ -920,6 +922,9 @@ mod tests {
     fn rejects_invalid_patterns() {
         assert_eq!(validate_pattern("   "), Err(PatternError::Empty));
         assert_eq!(validate_pattern("foo/bar"), Err(PatternError::SlashInName));
+        // A relative path keeps its error with a trailing slash too.
+        assert_eq!(validate_pattern("foo/bar/"), Err(PatternError::SlashInName));
+        assert_eq!(validate_pattern("a//b//"), Err(PatternError::SlashInName));
         assert_eq!(validate_pattern("/a/*"), Err(PatternError::WildcardInPath));
         assert_eq!(validate_pattern("~/a?"), Err(PatternError::WildcardInPath));
         assert_eq!(validate_pattern("."), Err(PatternError::DotName));
