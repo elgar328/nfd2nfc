@@ -129,7 +129,7 @@ mod tests {
         handle_mouse_click(&mut state, rows.x, rows.y);
         assert_eq!(state.scroll_offset, bottom - state.visible_height / 2);
         let out = draw(&mut state);
-        assert!(out.contains("50/100K"), "{out}");
+        assert!(out.contains("50/10K"), "{out}");
     }
 
     #[test]

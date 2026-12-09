@@ -1751,21 +1751,56 @@ fn no_logs_message(last: &str) -> String {
     }
 }
 
-fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let entries =
-        log_service::get_log_history(last).map_err(|e| format!("Failed to get logs: {}", e))?;
+/// Prints `log show` entries as they are read: one line each, or one JSON array.
+struct LogPrinter {
+    json: bool,
+    printed: usize,
+}
 
-    if json {
-        let items: Vec<serde_json::Value> = entries.iter().map(log_entry_json).collect();
-        println!("{}", json!(items));
-    } else if entries.is_empty() {
-        println!("{}", no_logs_message(last));
-    } else {
-        for entry in &entries {
-            println!("{} {}", entry.display_time, entry.message);
+impl LogPrinter {
+    fn entry(&mut self, out: &mut impl Write, e: &log_service::LogEntry) -> std::io::Result<()> {
+        if self.json {
+            let separator = if self.printed == 0 { "[" } else { "," };
+            write!(out, "{separator}{}", log_entry_json(e))?;
+        } else {
+            writeln!(out, "{} {}", e.display_time, e.message)?;
         }
+        self.printed += 1;
+        Ok(())
     }
 
+    /// Closes the JSON array, or says that the period has no entries.
+    fn finish(&self, out: &mut impl Write, last: &str) -> std::io::Result<()> {
+        match (self.json, self.printed) {
+            (true, 0) => writeln!(out, "[]")?,
+            (true, _) => writeln!(out, "]")?,
+            (false, 0) => writeln!(out, "{}", no_logs_message(last))?,
+            (false, _) => {}
+        }
+        out.flush()
+    }
+}
+
+fn cmd_log_show(last: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // Printed as `log` reads them: a long period can be hundreds of MB of its output.
+    let mut out = std::io::stdout().lock();
+    let mut printer = LogPrinter { json, printed: 0 };
+    let mut write_error = None;
+    let read = log_service::read_log_history(last, |entry| {
+        if write_error.is_none()
+            && let Err(e) = printer.entry(&mut out, &entry)
+        {
+            write_error = Some(e);
+        }
+    });
+    if let Some(e) = write_error {
+        return Err(e.into());
+    }
+    // An error only when nothing was read; an opened JSON array is closed either way.
+    if printer.printed == 0 {
+        read.map_err(|e| format!("Failed to get logs: {e}"))?;
+    }
+    printer.finish(&mut out, last)?;
     Ok(())
 }
 
@@ -2193,5 +2228,49 @@ Update:           up to date
                 "message": "NFD→NFC: ~/a",
             })
         );
+    }
+
+    /// What `log show` prints for entries with these messages.
+    fn printed_log(json: bool, messages: &[&str]) -> String {
+        let mut out = Vec::new();
+        let mut printer = LogPrinter { json, printed: 0 };
+        for e in log_entries(messages) {
+            printer.entry(&mut out, &e).unwrap();
+        }
+        printer.finish(&mut out, "30m").unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn log_entries(messages: &[&str]) -> Vec<log_service::LogEntry> {
+        messages
+            .iter()
+            .map(|m| log_service::LogEntry {
+                display_time: "12-02 11:23:45".to_string(),
+                full_timestamp: "2026-12-02 11:23:45.123456+0900".to_string(),
+                message: m.to_string(),
+                level: "Default".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn log_entries_as_text() {
+        assert_eq!(printed_log(false, &[]), "No logs found for the last 30m.\n");
+        assert_eq!(printed_log(false, &["a"]), "12-02 11:23:45 a\n");
+        assert_eq!(
+            printed_log(false, &["a", "b"]),
+            "12-02 11:23:45 a\n12-02 11:23:45 b\n"
+        );
+    }
+
+    /// One JSON array, as when all entries were printed at once.
+    #[test]
+    fn log_entries_as_one_json_array() {
+        for messages in [&[][..], &["a"], &["a", "b \"q\""]] {
+            let items: Vec<serde_json::Value> =
+                log_entries(messages).iter().map(log_entry_json).collect();
+            assert_eq!(printed_log(true, messages), format!("{}\n", json!(items)));
+        }
+        assert_eq!(printed_log(true, &[]), "[]\n");
     }
 }

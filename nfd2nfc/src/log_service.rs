@@ -1,7 +1,8 @@
 use nfd2nfc_core::constants::NFD2NFC_SERVICE_LABEL;
-use std::io::{BufRead, BufReader};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
@@ -72,40 +73,128 @@ pub fn extract_log_entry(line: &str) -> Option<LogEntry> {
     })
 }
 
-/// Get log history for a duration (e.g., "5m", "30m", "1h")
-pub fn get_log_history(duration: &str) -> Result<Vec<LogEntry>, String> {
-    let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
-    let output = Command::new("log")
-        .args([
-            "show",
-            "--predicate",
-            &predicate,
-            "--last",
-            duration,
-            "--style",
-            "ndjson",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to execute log show command: {}", e))?;
-    history_from_output(&output)
+/// The watcher's past entries of `duration` (`log show --last`: "30m", "365d",
+/// "boot", …), handed to `each` as `log` prints them, so its output (hundreds of MB
+/// after a burst of conversions) is never held whole. A failed run is an error only
+/// when it printed no entries: whatever it did print is kept (shown rather than
+/// nothing).
+pub fn read_log_history(duration: &str, each: impl FnMut(LogEntry)) -> Result<(), String> {
+    read_history(log_show_command(duration), each)
 }
 
-/// The entries `log show` printed. A failed run is an error only when it printed no
-/// entries: whatever it did print is kept (the TUI shows it rather than nothing).
-fn history_from_output(output: &Output) -> Result<Vec<LogEntry>, String> {
-    let entries: Vec<LogEntry> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(extract_log_entry)
-        .collect();
-    if !output.status.success() && entries.is_empty() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("log show failed ({})", output.status)
+/// The newest `keep` entries of `duration` (see `read_log_history`); only those are
+/// held while reading.
+pub fn recent_log_history(duration: &str, keep: usize) -> Result<Vec<LogEntry>, String> {
+    read_recent(log_show_command(duration), keep)
+}
+
+fn log_show_command(duration: &str) -> Command {
+    let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
+    let mut command = Command::new("log");
+    command.args([
+        "show",
+        "--predicate",
+        &predicate,
+        "--last",
+        duration,
+        "--style",
+        "ndjson",
+    ]);
+    command
+}
+
+/// `recent_log_history` with any command (tests run a shell instead of `log`).
+pub(crate) fn read_recent(command: Command, keep: usize) -> Result<Vec<LogEntry>, String> {
+    let mut kept = VecDeque::new();
+    read_history(command, |entry| {
+        kept.push_back(entry);
+        if kept.len() > keep {
+            kept.pop_front();
+        }
+    })?;
+    Ok(kept.into())
+}
+
+/// Ends `log` when dropped, also when reading stops by a panic: it would otherwise
+/// block on its full output pipe, and the stderr reader, which waits for it, with it.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `read_log_history` with any command (tests run a shell instead of `log`).
+pub(crate) fn read_history(
+    mut command: Command,
+    mut each: impl FnMut(LogEntry),
+) -> Result<(), String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to execute log show command: {e}"))?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let mut child = KillOnDrop(child);
+    let (Some(stdout), Some(mut stderr)) = (stdout, stderr) else {
+        return Err("Failed to capture log show output".to_string());
+    };
+    // `child` is moved in, so a panic ends `log` before the scope waits for the
+    // stderr reader.
+    std::thread::scope(move |s| {
+        // Read on a thread of its own: `log` would block on a full stderr pipe while
+        // its output is read here.
+        let errors = std::thread::Builder::new()
+            .name("log-show-stderr".into())
+            .spawn_scoped(s, move || {
+                let mut text = Vec::new();
+                let _ = stderr.read_to_end(&mut text);
+                text
+            })
+            .map_err(|e| format!("Failed to read log show: {e}"))?;
+
+        // Lines as bytes, like `LogStream`: a line that is not UTF-8 is read lossily.
+        let mut read = 0usize;
+        let mut read_error = None;
+        for line in BufReader::new(stdout).split(b'\n') {
+            match line {
+                Ok(line) => {
+                    if let Some(entry) = extract_log_entry(&String::from_utf8_lossy(&line)) {
+                        read += 1;
+                        each(entry);
+                    }
+                }
+                Err(e) => {
+                    // `log` would block on the full pipe.
+                    let _ = child.0.kill();
+                    read_error = Some(e);
+                    break;
+                }
+            }
+        }
+        let status = child.0.wait();
+        let errors = errors.join().unwrap_or_default();
+
+        if read > 0 {
+            return Ok(());
+        }
+        if let Some(e) = read_error {
+            return Err(format!("Failed to read log show output: {e}"));
+        }
+        let status = status.map_err(|e| format!("log show failed ({e})"))?;
+        if status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&errors).trim().to_string();
+        Err(if err.is_empty() {
+            format!("log show failed ({status})")
         } else {
             err
-        });
-    }
-    Ok(entries)
+        })
+    })
 }
 
 /// A running `log stream` of the watcher's messages. Dropping it ends the `log`
@@ -196,36 +285,101 @@ impl Drop for LogStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::ExitStatus;
-
-    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
-        Output {
-            status: ExitStatus::from_raw(code << 8),
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: stderr.as_bytes().to_vec(),
-        }
-    }
+    use std::sync::mpsc;
 
     const LINE: &str = r#"{"timestamp":"2026-12-02 11:23:45.123456+0900","messageType":"Default","eventMessage":"hello"}"#;
 
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    /// Past entries printed by `script` run by `sh`, read like `log show`'s. Read on
+    /// a thread, so a reader that blocks fails the test instead of hanging it.
+    fn shell_history(script: &str) -> Result<Vec<LogEntry>, String> {
+        let command = sh(script);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut entries = Vec::new();
+            let result = read_history(command, |e| entries.push(e));
+            let _ = tx.send(result.map(|()| entries));
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("reading past logs blocked")
+    }
+
+    /// A line of `log show` output with this message.
+    fn line(message: &str) -> String {
+        format!(r#"{{"timestamp":"2026-12-02 11:23:45.1+0900","eventMessage":"{message}"}}"#)
+    }
+
     #[test]
     fn failed_log_show_is_an_error() {
-        let err = history_from_output(&output(
-            64,
-            "",
-            "log: --last parameter must be <num>[s|m|h|d]\n",
-        ))
-        .unwrap_err();
+        let err = shell_history("echo 'log: --last parameter must be <num>[s|m|h|d]' >&2; exit 64")
+            .unwrap_err();
         assert_eq!(err, "log: --last parameter must be <num>[s|m|h|d]");
-        let err = history_from_output(&output(1, "", "")).unwrap_err();
+        let err = shell_history("exit 1").unwrap_err();
         assert!(err.starts_with("log show failed"), "{err}");
     }
 
     #[test]
     fn entries_of_a_failed_run_are_kept() {
-        let entries = history_from_output(&output(1, LINE, "partial")).unwrap();
+        let entries = shell_history(&format!("echo '{LINE}'; echo partial >&2; exit 1")).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].message, "hello");
+    }
+
+    #[test]
+    fn past_lines_that_are_not_utf8_are_read_lossily() {
+        let entries = shell_history(&format!("printf '\\377\\n'; echo '{LINE}'")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "hello");
+    }
+
+    /// `log` writing much to stderr before its entries does not block reading them.
+    #[test]
+    fn a_full_stderr_pipe_does_not_block() {
+        let entries = shell_history(&format!(
+            "head -c 200000 /dev/zero | tr '\\0' x >&2; echo '{LINE}'"
+        ))
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+
+    /// A panic while entries are handed over ends `log` at once (it would otherwise
+    /// run on, here for 30 s, with the stderr reader waiting for it).
+    #[test]
+    fn a_panic_while_reading_ends_log() {
+        let command = sh(&format!("echo '{LINE}'; exec sleep 30"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_history(command, |_| panic!("reading stopped"))
+            }));
+            let _ = tx.send(result.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("log was not ended after the panic");
+        assert!(panicked);
+    }
+
+    #[test]
+    fn only_the_newest_entries_are_kept() {
+        let script = (1..=5)
+            .map(|i| format!("echo '{}'", line(&i.to_string())))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let messages = |keep| -> Vec<String> {
+            read_recent(sh(&script), keep)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.message)
+                .collect()
+        };
+        assert_eq!(messages(2), ["4", "5"]);
+        assert_eq!(messages(10), ["1", "2", "3", "4", "5"]);
     }
 
     #[test]
@@ -320,7 +474,7 @@ mod tests {
 
     #[test]
     fn no_entries_is_not_an_error() {
-        let entries = history_from_output(&output(0, r#"{"count":0,"finished":1}"#, "")).unwrap();
+        let entries = shell_history(r#"echo '{"count":0,"finished":1}'"#).unwrap();
         assert!(entries.is_empty());
     }
 }

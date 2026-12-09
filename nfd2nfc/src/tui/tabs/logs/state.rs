@@ -13,7 +13,9 @@ use ratatui::style::{Color, Style};
 // ─────────────────────────────────────────────────────────────
 
 const BOTTOM_PADDING_LINES: usize = 1;
-pub(super) const MAX_LOG_ENTRIES: usize = 100_000;
+/// Entries kept (past and new). The tab has no search, so more could hardly be read;
+/// `nfd2nfc log show` prints all of them.
+pub(super) const MAX_LOG_ENTRIES: usize = 10_000;
 /// How long after the merge a live entry not newer than the last past entry counts as
 /// one of them: only entries already on their way then can be. Later, an older
 /// timestamp means the clock or time zone was set back, and the entry is new.
@@ -576,8 +578,10 @@ impl LogsState {
 // Log loading
 // ─────────────────────────────────────────────────────────────
 
+/// Everything the OS still keeps (it removes old logs itself; "365d" only means all of
+/// them), holding only the newest `MAX_LOG_ENTRIES` while reading.
 fn load_all_logs() -> History {
-    log_service::get_log_history("365d")
+    log_service::recent_log_history("365d", MAX_LOG_ENTRIES)
 }
 
 #[cfg(test)]
