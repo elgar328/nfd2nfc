@@ -12,7 +12,7 @@ inherits = "release"
 strip = false
 
 [workspace.package]
-version = "3.0.2-dev"
+version = "3.0.2"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
