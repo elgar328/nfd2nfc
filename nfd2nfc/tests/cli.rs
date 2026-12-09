@@ -1082,6 +1082,57 @@ fn convert_refuses_a_protected_target() {
     );
 }
 
+/// A `watch_top_level` folder inside a protected location re-includes only the
+/// items directly in it, as the watcher does: deeper targets and a recursive
+/// conversion of it stay protected.
+#[test]
+fn convert_judges_a_top_level_watch_folder_by_its_own_items() {
+    let home = Home::new();
+    let app = home.join("w/Foo.app");
+    let sub = app.join("Sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(app.join(nfd("바로.txt")), "").unwrap();
+    fs::write(sub.join(nfd("깊이.txt")), "").unwrap();
+    fs::create_dir_all(home.config_dir()).unwrap();
+    fs::write(
+        home.config_file(),
+        format!(
+            "protect_patterns = [\"*.app\"]\n[[paths]]\npath = {:?}\naction = \"watch_top_level\"\n",
+            app.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let refused = |args: &[&str], expected: &str| {
+        let out = home.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err, format!("Error: {expected}\n"), "{args:?}");
+    };
+    refused(
+        &["convert", "~/w/Foo.app", "--mode", "recursive", "--dry-run"],
+        "~/w/Foo.app is protected by \"*.app\"; use --no-protect to convert it",
+    );
+    let inside = |path: &str| {
+        format!(
+            "{path} is inside a location protected by \"*.app\"; use --no-protect to convert it"
+        )
+    };
+    let deep = format!("~/w/Foo.app/Sub/{}", nfd("깊이.txt"));
+    refused(&["convert", &deep], &inside(&deep));
+    refused(
+        &["convert", "~/w/Foo.app/Sub", "--mode", "top_level"],
+        &inside("~/w/Foo.app/Sub"),
+    );
+
+    let out = home.json(&["convert", "~/w/Foo.app", "--mode", "top_level", "--json"]);
+    assert_eq!(out["count"], 1);
+    assert!(names_in(&app).contains(&nfc("바로.txt")));
+    assert!(names_in(&sub).contains(&nfd("깊이.txt")));
+    let direct = format!("~/w/Foo.app/{}", nfc("바로.txt"));
+    let out = home.json(&["convert", &direct, "--target", "nfd", "--json"]);
+    assert_eq!(out["count"], 1);
+}
+
 #[test]
 fn migrates_a_v2_config() {
     let home = Home::new();

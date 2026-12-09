@@ -7,8 +7,8 @@
 //! Patterns are judged below a root: the watcher judges below each watched folder,
 //! so a folder inside a protected location can still be watched. A manual conversion
 //! with Protect on refuses a target that is protected or inside a protected location
-//! (see [`ProtectRules::protecting`]), judged from the watched folder that contains
-//! it, or from `/`.
+//! (see [`ProtectRules::protecting`]), judged from the watched folder whose entry
+//! decides it for the watcher, or from `/`.
 
 use crate::utils::{expand_tilde, prefer_firmlink_path};
 use std::fmt;
@@ -392,9 +392,9 @@ pub fn sort_patterns(patterns: &mut [ProtectPattern]) {
 pub struct ProtectRules {
     names: Vec<(String, Vec<char>)>,
     paths: Vec<PathRule>,
-    /// Watched folders a manual conversion target is judged from (keys as built by
-    /// `path_key`); see [`ProtectRules::protecting`]. Not used by `check`.
-    watch_roots: Vec<Vec<String>>,
+    /// Watched folders a manual conversion target is judged from; see
+    /// [`ProtectRules::protecting`]. Not used by `check`.
+    watch_roots: Vec<WatchRoot>,
 }
 
 /// Why a manual conversion target is protected: the pattern, and whether it matches
@@ -403,6 +403,46 @@ pub struct ProtectRules {
 pub struct Protection<'a> {
     pub pattern: &'a str,
     pub inside: bool,
+}
+
+/// What a manual conversion works on, as its protection is judged
+/// ([`ProtectRules::protecting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetScope {
+    /// The target's own name.
+    Name,
+    /// The names of the items directly in the target folder.
+    TopLevel,
+    /// Everything below the target folder.
+    Recursive,
+}
+
+/// A watched folder (key as built by `path_key`), and whether only the items
+/// directly in it are watched (`watch_top_level`).
+#[derive(Debug, Clone)]
+struct WatchRoot {
+    key: Vec<String>,
+    top_level: bool,
+}
+
+impl WatchRoot {
+    /// Whether a target (`target_key`) worked on with `scope` is judged from this
+    /// folder, as the watcher judges what the folder's entry decides: below a
+    /// watched folder, anything in it; below a `watch_top_level` one, only the
+    /// items directly in it (their names, or the folder's own top level).
+    fn judges(&self, target_key: &[String], scope: TargetScope) -> bool {
+        let r = self.key.len();
+        if !target_key.starts_with(&self.key) {
+            return false;
+        }
+        match (self.top_level, scope) {
+            (false, TargetScope::Name) => target_key.len() > r,
+            (false, _) => true,
+            (true, TargetScope::Name) => target_key.len() == r + 1,
+            (true, TargetScope::TopLevel) => target_key.len() == r,
+            (true, TargetScope::Recursive) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -459,9 +499,22 @@ impl ProtectRules {
 
     /// Add the watched folders that manual conversion targets are judged from (see
     /// [`ProtectRules::protecting`]). Paths are canonical, in firmlink form.
-    pub fn with_watch_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub fn with_watch_roots(self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.with_roots(roots, false)
+    }
+
+    /// [`ProtectRules::with_watch_roots`] for `watch_top_level` folders: they judge
+    /// only the items directly in them.
+    pub fn with_top_level_roots(self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.with_roots(roots, true)
+    }
+
+    fn with_roots(mut self, roots: impl IntoIterator<Item = PathBuf>, top_level: bool) -> Self {
         self.watch_roots
-            .extend(roots.into_iter().map(|r| path_key(&r)));
+            .extend(roots.into_iter().map(|r| WatchRoot {
+                key: path_key(&r),
+                top_level,
+            }));
         self
     }
 
@@ -503,14 +556,17 @@ impl ProtectRules {
     }
 
     /// What protects `target` from a manual conversion (Browser, `nfd2nfc convert`)
-    /// with Protect on, judged like the watcher: from the deepest watched folder that
-    /// contains it (see [`ProtectRules::with_watch_roots`]), or from `/`. With
-    /// `own_name` (the target's own name is converted) the folder must contain it
-    /// strictly: a watched folder's own name belongs to the rule of its parent. A
-    /// match on a folder the target lies in is reported as `inside`.
+    /// of `scope` with Protect on, judged like the watcher: from the deepest watched
+    /// folder that judges it (see [`ProtectRules::with_watch_roots`]), or from `/`.
+    /// A watched folder judges what lies in it: for `Name` strictly (a watched
+    /// folder's own name belongs to the rule of its parent). A `watch_top_level`
+    /// folder ([`ProtectRules::with_top_level_roots`]) judges only the names of the
+    /// items directly in it and its own top level; deeper targets and a recursive
+    /// conversion of it are judged from the folders around it. A match on a folder
+    /// the target lies in is reported as `inside`.
     ///
     /// `target` is expected to be absolute and canonical (firmlink form).
-    pub fn protecting(&self, target: &Path, own_name: bool) -> Option<Protection<'_>> {
+    pub fn protecting(&self, target: &Path, scope: TargetScope) -> Option<Protection<'_>> {
         if self.is_empty() {
             return None;
         }
@@ -518,9 +574,9 @@ impl ProtectRules {
         let root_key: &[String] = self
             .watch_roots
             .iter()
-            .filter(|r| target_key.starts_with(r) && (!own_name || target_key.len() > r.len()))
-            .max_by_key(|r| r.len())
-            .map_or(&[], |r| r.as_slice());
+            .filter(|r| r.judges(&target_key, scope))
+            .max_by_key(|r| r.key.len())
+            .map_or(&[], |r| r.key.as_slice());
         let (_, parent_key) = target_key.split_last()?;
         if target_key.len() <= root_key.len() {
             return None;
@@ -716,15 +772,27 @@ mod tests {
         };
         let r = rules(&["*.app", "/w/Keep"]);
         let p = Path::new;
-        assert_eq!(r.protecting(p("/w/Foo.app"), false), at("*.app"));
-        assert_eq!(r.protecting(p("/w/FOO.APP/x"), true), inside("*.app"));
-        assert_eq!(r.protecting(p("/w/Keep"), false), at("/w/Keep"));
-        assert_eq!(r.protecting(p("/w/Keep/a/b"), true), inside("/w/Keep"));
-        assert_eq!(r.protecting(p("/w/Keeper"), false), None);
-        assert_eq!(r.protecting(p("/"), false), None);
-        assert_eq!(r.protecting(p("/"), true), None);
         assert_eq!(
-            ProtectRules::empty().protecting(p("/w/Foo.app"), false),
+            r.protecting(p("/w/Foo.app"), TargetScope::Recursive),
+            at("*.app")
+        );
+        assert_eq!(
+            r.protecting(p("/w/FOO.APP/x"), TargetScope::Name),
+            inside("*.app")
+        );
+        assert_eq!(
+            r.protecting(p("/w/Keep"), TargetScope::Recursive),
+            at("/w/Keep")
+        );
+        assert_eq!(
+            r.protecting(p("/w/Keep/a/b"), TargetScope::Name),
+            inside("/w/Keep")
+        );
+        assert_eq!(r.protecting(p("/w/Keeper"), TargetScope::Recursive), None);
+        assert_eq!(r.protecting(p("/"), TargetScope::Recursive), None);
+        assert_eq!(r.protecting(p("/"), TargetScope::Name), None);
+        assert_eq!(
+            ProtectRules::empty().protecting(p("/w/Foo.app"), TargetScope::Recursive),
             None
         );
 
@@ -734,18 +802,91 @@ mod tests {
             PathBuf::from("/w/Foo.app/Sub"),
             PathBuf::from("/w/Keep/In"),
         ]);
-        assert_eq!(r.protecting(p("/w/Foo.app"), false), None);
-        assert_eq!(r.protecting(p("/w/Foo.app/x"), true), None);
+        assert_eq!(r.protecting(p("/w/Foo.app"), TargetScope::Recursive), None);
+        assert_eq!(r.protecting(p("/w/Foo.app"), TargetScope::TopLevel), None);
+        assert_eq!(r.protecting(p("/w/Foo.app/x"), TargetScope::Name), None);
         assert_eq!(
-            r.protecting(p("/w/Foo.app/Sub/Bar.app"), false),
+            r.protecting(p("/w/Foo.app/Sub/Bar.app"), TargetScope::Recursive),
             at("*.app")
         );
-        assert_eq!(r.protecting(p("/w/Keep/In/x"), true), None);
-        assert_eq!(r.protecting(p("/w/Keep/Out"), false), inside("/w/Keep"));
+        assert_eq!(r.protecting(p("/w/Keep/In/x"), TargetScope::Name), None);
+        assert_eq!(
+            r.protecting(p("/w/Keep/Out"), TargetScope::Recursive),
+            inside("/w/Keep")
+        );
         // A watched folder's own name is judged from the folder it lies in.
-        assert_eq!(r.protecting(p("/w/Foo.app"), true), at("*.app"));
-        assert_eq!(r.protecting(p("/w/Keep/In"), true), inside("/w/Keep"));
-        assert_eq!(r.protecting(p("/w/Foo.app/Sub"), true), None);
+        assert_eq!(
+            r.protecting(p("/w/Foo.app"), TargetScope::Name),
+            at("*.app")
+        );
+        assert_eq!(
+            r.protecting(p("/w/Keep/In"), TargetScope::Name),
+            inside("/w/Keep")
+        );
+        assert_eq!(r.protecting(p("/w/Foo.app/Sub"), TargetScope::Name), None);
+    }
+
+    /// A `watch_top_level` folder judges only what the watcher decides by it: the
+    /// names of the items directly in it and its own top level. Deeper targets and
+    /// a recursive conversion of it are judged from the folders around it.
+    #[test]
+    fn a_top_level_root_judges_only_its_own_items() {
+        let at = |pattern| {
+            Some(Protection {
+                pattern,
+                inside: false,
+            })
+        };
+        let inside = |pattern| {
+            Some(Protection {
+                pattern,
+                inside: true,
+            })
+        };
+        let p = Path::new;
+        let lib = || [PathBuf::from("/h/Library")];
+        for r in [
+            rules(&["/h/Library"])
+                .with_watch_roots([PathBuf::from("/h")])
+                .with_top_level_roots(lib()),
+            rules(&["/h/Library"]).with_top_level_roots(lib()),
+        ] {
+            assert_eq!(r.protecting(p("/h/Library/a"), TargetScope::Name), None);
+            assert_eq!(r.protecting(p("/h/Library"), TargetScope::TopLevel), None);
+            assert_eq!(
+                r.protecting(p("/h/Library/a/b"), TargetScope::Name),
+                inside("/h/Library")
+            );
+            assert_eq!(
+                r.protecting(p("/h/Library"), TargetScope::Recursive),
+                at("/h/Library")
+            );
+            assert_eq!(
+                r.protecting(p("/h/Library/a"), TargetScope::TopLevel),
+                inside("/h/Library")
+            );
+            assert_eq!(
+                r.protecting(p("/h/Library/a"), TargetScope::Recursive),
+                inside("/h/Library")
+            );
+            // Its own name belongs to the folder it lies in.
+            assert_eq!(
+                r.protecting(p("/h/Library"), TargetScope::Name),
+                at("/h/Library")
+            );
+        }
+
+        // A watched folder inside a `watch_top_level` one judges what lies in it.
+        let r = rules(&["*.app"])
+            .with_top_level_roots([PathBuf::from("/a.app")])
+            .with_watch_roots([PathBuf::from("/a.app/b")]);
+        assert_eq!(r.protecting(p("/a.app/b/x"), TargetScope::Name), None);
+        assert_eq!(r.protecting(p("/a.app/b"), TargetScope::Recursive), None);
+        assert_eq!(r.protecting(p("/a.app/b"), TargetScope::Name), None);
+        assert_eq!(
+            r.protecting(p("/a.app/c/x"), TargetScope::Name),
+            inside("*.app")
+        );
     }
 
     fn nfd(s: &str) -> String {

@@ -1,5 +1,5 @@
 use crate::dirread::{DirItem, DirRead, is_gone, read_dir_checked};
-use crate::protect::ProtectRules;
+use crate::protect::{ProtectRules, TargetScope};
 use log::warn;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -871,15 +871,15 @@ pub fn conversion_target(path: &Path, folder: bool) -> Result<PathBuf, Normalize
     }
 }
 
-/// The error refusing a conversion of `target` (shown as `path`) that `protect`
-/// protects; `own_name` for a name conversion.
+/// The error refusing a conversion of `target` (shown as `path`, worked on with
+/// `scope`) that `protect` protects.
 fn refuse_protected(
     protect: &ProtectRules,
     target: &Path,
-    own_name: bool,
+    scope: TargetScope,
     path: &Path,
 ) -> Result<(), NormalizerError> {
-    match protect.protecting(target, own_name) {
+    match protect.protecting(target, scope) {
         Some(p) => Err(NormalizerError::Protected {
             path: path.display().to_string(),
             pattern: p.pattern.to_string(),
@@ -928,7 +928,7 @@ fn single_file(
     if actual_path.parent().is_none() {
         return Ok(None);
     }
-    refuse_protected(protect, &actual_path, true, target_path)?;
+    refuse_protected(protect, &actual_path, TargetScope::Name, target_path)?;
     let actual_name = actual_path
         .file_name()
         .and_then(OsStr::to_str)
@@ -1100,7 +1100,12 @@ pub fn normalize_directory(
             target_folder.display().to_string(),
         ));
     }
-    refuse_protected(protect, &root, false, target_folder)?;
+    let scope = if recursive {
+        TargetScope::Recursive
+    } else {
+        TargetScope::TopLevel
+    };
+    refuse_protected(protect, &root, scope, target_folder)?;
     let walk = Walk {
         target,
         root: &root,
@@ -2025,6 +2030,40 @@ mod tests {
         let r = normalize_single_file(&inner, NormalizationTarget::NFC, &rules).unwrap();
         assert!(r.is_some());
         assert_eq!(nfd_names_under(&root), 2);
+    }
+
+    /// A `watch_top_level` folder judges only what the watcher decides by it: the
+    /// items directly in it. A recursive conversion of it, and what lies deeper, are
+    /// judged from the folders around it.
+    #[test]
+    fn a_top_level_watch_root_judges_only_its_own_items() {
+        let t = protect_tempdir();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let app = root.join("Foo.app");
+        let sub = app.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let direct = create_nfd_file(&app, "바로.txt");
+        let deep = create_nfd_file(&sub, "깊이.txt");
+        let rules = protect_rules(&["*.app"]).with_top_level_roots([app.clone()]);
+        let folder = |path: &Path, recursive| {
+            normalize_directory(path, recursive, NormalizationTarget::NFC, &rules, true)
+        };
+
+        let err = folder(&app, true).unwrap_err();
+        assert_eq!(refusal(err), ("*.app".to_string(), false));
+        let err = folder(&sub, false).unwrap_err();
+        assert_eq!(refusal(err), ("*.app".to_string(), true));
+        let err = preview_single_file(&deep, NormalizationTarget::NFC, &rules).unwrap_err();
+        assert_eq!(refusal(err), ("*.app".to_string(), true));
+
+        let top = folder(&app, false).unwrap();
+        assert_eq!(top.converted.len(), 1);
+        assert!(
+            preview_single_file(&direct, NormalizationTarget::NFC, &rules)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(nfd_names_under(&root), 2, "dry runs only");
     }
 
     /// A target that is not protected still skips the protected items inside it.

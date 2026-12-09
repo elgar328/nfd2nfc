@@ -10,7 +10,7 @@ use nfd2nfc_core::normalizer::{
     ConversionError, NormalizationTarget, NormalizerError, conversion_target, normalize_directory,
     normalize_single_file, protected_by,
 };
-use nfd2nfc_core::protect::ProtectRules;
+use nfd2nfc_core::protect::{ProtectRules, TargetScope};
 use nfd2nfc_core::utils::{abbreviate_home_path, count};
 
 use crate::tui::dir_browser::{DirBrowser, UnicodeForm};
@@ -73,6 +73,16 @@ impl BrowserMode {
             BrowserMode::NameOnly => "Name only",
         }
     }
+
+    /// What a conversion in this mode works on, as its protection is judged: a
+    /// name conversion unless `folder`.
+    pub fn scope(self, folder: bool) -> TargetScope {
+        match self {
+            _ if !folder => TargetScope::Name,
+            BrowserMode::Recursive => TargetScope::Recursive,
+            BrowserMode::TopLevel | BrowserMode::NameOnly => TargetScope::TopLevel,
+        }
+    }
 }
 
 pub struct BrowserState {
@@ -122,9 +132,9 @@ pub struct ConversionRequest {
     pub rules: ProtectRules,
 }
 
-/// What a protection was judged for: the path, whether as a folder conversion,
-/// and the `rules_generation`.
-type ProtectionKey = (PathBuf, bool, u64);
+/// What a protection was judged for: the path, what the conversion works on, and
+/// the `rules_generation`.
+type ProtectionKey = (PathBuf, TargetScope, u64);
 
 /// A protection as `ProtectRules::protecting` judges it: (pattern, inside).
 type Protected = Option<(String, bool)>;
@@ -258,24 +268,28 @@ impl BrowserState {
     /// since may show late; the conversion itself reads the config again.
     fn selection_protection(&self, rules: &ProtectRules) -> Protected {
         let selected = self.dir_browser.selected_entry().filter(|e| !e.is_parent);
-        let (path, folder) = match selected {
+        let (path, scope) = match selected {
             Some(e) => (
                 e.path.clone(),
-                e.is_dir && self.mode != BrowserMode::NameOnly,
+                self.mode
+                    .scope(e.is_dir && self.mode != BrowserMode::NameOnly),
             ),
-            None => (self.dir_browser.current_dir.clone(), true),
+            // The location shown holds the items listed directly in it.
+            None => (self.dir_browser.current_dir.clone(), TargetScope::TopLevel),
         };
-        let key = (path, folder, self.rules_generation);
+        let key = (path, scope, self.rules_generation);
         let cached = match &*self.protection_cache.borrow() {
             Some((cached_key, value)) if *cached_key == key => Some(value.clone()),
             _ => None,
         };
-        // The cache holds the judgment of the path alone: the same folder is the
-        // selection outside it and the location shown inside it.
+        // The cache holds the judgment of the path and scope alone: a folder
+        // converted top level is the selection outside it and the location shown
+        // inside it.
         let judged = cached.unwrap_or_else(|| {
+            let folder = scope != TargetScope::Name;
             let value = conversion_target(&key.0, folder).ok().and_then(|target| {
                 rules
-                    .protecting(&target, !folder)
+                    .protecting(&target, scope)
                     .map(|p| (p.pattern.to_string(), p.inside))
             });
             *self.protection_cache.borrow_mut() = Some((key, value.clone()));
@@ -344,7 +358,7 @@ impl BrowserState {
             // Refused at once; an item that cannot be looked up is left to the
             // worker, which reports why.
             if let Ok(target) = conversion_target(&path, folder)
-                && let Some(p) = rules.protecting(&target, !folder)
+                && let Some(p) = rules.protecting(&target, mode.scope(folder))
             {
                 return Err(protected_message(&name, p.pattern, p.inside));
             }

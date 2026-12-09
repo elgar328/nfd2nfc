@@ -758,9 +758,8 @@ pub fn load_config_from(path: &Path) -> (Config, Option<ConfigError>) {
 
 /// Protect rules for a manual conversion (Browser, `nfd2nfc convert`): the saved
 /// patterns, or the defaults when there is no config file, plus the active watch
-/// folders, from which a target inside one is judged (`ProtectRules::protecting`).
-/// A file that cannot
-/// be read (any load error, `TooNew` included) is an error, not the defaults: the
+/// and `watch_top_level` folders, from which a target the watcher decides by one
+/// is judged (`ProtectRules::protecting`). A file that cannot be read (any load error, `TooNew` included) is an error, not the defaults: the
 /// user's own patterns would be missing. Callers refuse the conversion with
 /// `ConfigError::describe` and a hint (fix the file, or convert without protection).
 pub fn load_protect_rules() -> Result<ProtectRules, ConfigError> {
@@ -770,13 +769,17 @@ pub fn load_protect_rules() -> Result<ProtectRules, ConfigError> {
 /// `load_protect_rules` for the config file at `path`.
 pub fn load_protect_rules_from(path: &Path) -> Result<ProtectRules, ConfigError> {
     match load_config_from(path) {
-        (config, None) => Ok(config.protect_rules().with_watch_roots(
-            config
+        (config, None) => {
+            let (top_level, watch): (Vec<_>, Vec<_>) = config
                 .active_entries()
                 .into_iter()
                 .filter(|e| e.action.is_watch())
-                .map(|e| e.canonical),
-        )),
+                .partition(|e| e.action == PathAction::WatchTopLevel);
+            Ok(config
+                .protect_rules()
+                .with_watch_roots(watch.into_iter().map(|e| e.canonical))
+                .with_top_level_roots(top_level.into_iter().map(|e| e.canonical)))
+        }
         (_, Some(e)) => Err(e),
     }
 }
@@ -1224,7 +1227,7 @@ mod tests {
         );
         assert_eq!(config.paths[0].raw, "/nonexistent-nfd2nfc/a");
     }
-    use crate::protect::{DEFAULT_PROTECT_PATTERNS, PatternStatus};
+    use crate::protect::{DEFAULT_PROTECT_PATTERNS, PatternStatus, TargetScope};
     use tempfile::TempDir;
 
     /// Build a PathEntry with a synthetic canonical path (no filesystem access needed).
@@ -2245,18 +2248,32 @@ action = "exclude"
         let watched = fs::canonicalize(temp.path()).unwrap().join("in.foo");
         fs::create_dir(&watched).unwrap();
         let target = watched.join("x");
-        assert!(rules.protecting(&target, false).is_some());
-        fs::write(
-            &path,
-            format!(
-                "config_version = 3\nprotect_patterns = [\"*.foo\"]\n\n[[paths]]\npath = \"{}\"\naction = \"watch\"\n",
-                watched.display()
-            ),
-        )
-        .unwrap();
-        let rules = load_protect_rules_from(&path).unwrap();
-        assert!(rules.protecting(&target, false).is_none());
-        assert!(rules.protecting(&watched, true).is_some());
+        assert!(rules.protecting(&target, TargetScope::Recursive).is_some());
+        let with_action = |action: &str| {
+            fs::write(
+                &path,
+                format!(
+                    "config_version = 3\nprotect_patterns = [\"*.foo\"]\n\n[[paths]]\npath = \"{}\"\naction = \"{action}\"\n",
+                    watched.display()
+                ),
+            )
+            .unwrap();
+            load_protect_rules_from(&path).unwrap()
+        };
+        let rules = with_action("watch");
+        assert!(rules.protecting(&target, TargetScope::Recursive).is_none());
+        assert!(rules.protecting(&watched, TargetScope::Name).is_some());
+
+        // A `watch_top_level` folder judges only the items directly in it.
+        let rules = with_action("watch_top_level");
+        assert!(rules.protecting(&target, TargetScope::Name).is_none());
+        assert!(rules.protecting(&watched, TargetScope::TopLevel).is_none());
+        assert!(
+            rules
+                .protecting(&target.join("y"), TargetScope::Name)
+                .is_some()
+        );
+        assert!(rules.protecting(&watched, TargetScope::Recursive).is_some());
 
         fs::write(&path, "garbage = [").unwrap();
         let err = load_protect_rules_from(&path).unwrap_err();
