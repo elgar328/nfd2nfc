@@ -2,6 +2,15 @@
 members = ["nfd2nfc", "nfd2nfc-core", "nfd2nfc-watcher"]
 resolver = "3"
 
+[profile.release]
+# Smaller binaries; panics are logged with file:line, which stripping keeps.
+strip = true
+
+# `cargo build --profile profiling`: release with symbols, for `sample` and the like.
+[profile.profiling]
+inherits = "release"
+strip = false
+
 [workspace.package]
 version = "3.0.2-dev"
 
