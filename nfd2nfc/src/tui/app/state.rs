@@ -1,7 +1,6 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use nfd2nfc_core::config::load_config;
-use nfd2nfc_core::constants::HEARTBEAT_CHECK_INTERVAL;
+use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_CHECK_INTERVAL};
 
 use crate::daemon_controller::{self, WatcherState, WatcherStatus};
 use crate::tui::app::events::MouseState;
@@ -78,8 +77,7 @@ impl App {
     pub fn new(startup_notes: Vec<(String, bool)>) -> Self {
         let watcher = daemon_controller::watcher_state();
         let watcher_running = watcher.running();
-        let (loaded_config, load_err) = load_config();
-        let mut config = ConfigState::from_config(loaded_config);
+        let (mut config, load_err) = ConfigState::load_from(&CONFIG_PATH);
         let mut toast = ToastState::new();
         for (message, is_error) in startup_notes {
             let level = if is_error {

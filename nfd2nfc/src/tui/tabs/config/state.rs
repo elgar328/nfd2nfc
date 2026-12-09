@@ -4,7 +4,7 @@ use std::time::Duration;
 use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
 
-use nfd2nfc_core::config::{Config, PathAction, PathEntry, load_config_from};
+use nfd2nfc_core::config::{Config, ConfigError, PathAction, PathEntry, load_config_from};
 use nfd2nfc_core::constants::CONFIG_PATH;
 use nfd2nfc_core::file_stamp::FileStamp;
 use nfd2nfc_core::protect::ProtectPattern;
@@ -119,6 +119,18 @@ impl ConfigState {
             state.protect_table_state.select(Some(0));
         }
         state
+    }
+
+    /// Load the config file at `path`, with the load error if it cannot be read.
+    /// The file's stamp is kept, so that a later change is told from it, a removed
+    /// file included (read then as the defaults, as everywhere else).
+    pub fn load_from(path: &Path) -> (Self, Option<ConfigError>) {
+        // Taken before reading, as in `reload_unchanged_at`.
+        let stamp = FileStamp::of(path);
+        let (config, err) = load_config_from(path);
+        let mut state = Self::from_config(config);
+        state.reload_stamp = stamp;
+        (state, err)
     }
 
     /// Whether the list shown in the current view has unsaved changes.
@@ -468,9 +480,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let (config, err) = load_config_from(&path);
+        let (state, err) = ConfigState::load_from(&path);
         assert!(err.is_none());
-        (dir, path, ConfigState::from_config(config))
+        (dir, path, state)
     }
 
     fn edit_both(state: &mut ConfigState) {
@@ -592,7 +604,6 @@ mod tests {
     #[test]
     fn reloads_only_a_changed_file() {
         let (_dir, path, mut state) = setup();
-        assert!(state.reload_unchanged_at(&path));
         assert!(!state.reload_unchanged_at(&path), "unchanged file");
         let (mut file, _) = load_config_from(&path);
         file.paths.clear();
@@ -605,12 +616,38 @@ mod tests {
     fn reloads_a_file_made_readable_again() {
         use std::os::unix::fs::PermissionsExt;
         let (_dir, path, mut state) = setup();
-        assert!(state.reload_unchanged_at(&path));
+        assert!(!state.reload_unchanged_at(&path), "unchanged file");
         // Unreadable, then readable again by a permission change only.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         state.reload_unchanged_at(&path);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(state.reload_unchanged_at(&path));
+    }
+
+    /// A file removed after the start is read as the defaults (as the watcher reads
+    /// it), so saving does not bring back what it held; a list being edited stays.
+    #[test]
+    fn a_removed_file_is_read_as_the_defaults() {
+        let (_dir, path, mut state) = setup();
+        let mut editing = ConfigState::load_from(&path).0;
+        editing.add_pattern("*.bundle");
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(state.reload_unchanged_at(&path));
+        assert!(state.config.paths.is_empty());
+        let defaults: Vec<String> = Config::default()
+            .protect
+            .iter()
+            .map(|p| p.raw.clone())
+            .collect();
+        let shown: Vec<String> = state.config.protect.iter().map(|p| p.raw.clone()).collect();
+        assert_eq!(shown, defaults);
+        assert!(!state.paths_changed && !state.protect_changed);
+
+        assert!(editing.reload_unchanged_at(&path));
+        assert!(editing.config.paths.is_empty());
+        assert!(editing.config.protect.iter().any(|p| p.raw == "*.bundle"));
+        assert!(editing.protect_changed);
     }
 
     #[test]
