@@ -74,13 +74,12 @@ impl BrowserMode {
         }
     }
 
-    /// What a conversion in this mode works on, as its protection is judged: a
-    /// name conversion unless `folder`.
-    pub fn scope(self, folder: bool) -> TargetScope {
+    /// What a conversion in this mode works on, as its protection is judged.
+    pub fn scope(self) -> TargetScope {
         match self {
-            _ if !folder => TargetScope::Name,
+            BrowserMode::NameOnly => TargetScope::Name,
+            BrowserMode::TopLevel => TargetScope::TopLevel,
             BrowserMode::Recursive => TargetScope::Recursive,
-            BrowserMode::TopLevel | BrowserMode::NameOnly => TargetScope::TopLevel,
         }
     }
 }
@@ -269,11 +268,9 @@ impl BrowserState {
     fn selection_protection(&self, rules: &ProtectRules) -> Protected {
         let selected = self.dir_browser.selected_entry().filter(|e| !e.is_parent);
         let (path, scope) = match selected {
-            Some(e) => (
-                e.path.clone(),
-                self.mode
-                    .scope(e.is_dir && self.mode != BrowserMode::NameOnly),
-            ),
+            // A file is converted by its name whatever the mode.
+            Some(e) if e.is_dir => (e.path.clone(), self.mode.scope()),
+            Some(e) => (e.path.clone(), TargetScope::Name),
             // The location shown holds the items listed directly in it.
             None => (self.dir_browser.current_dir.clone(), TargetScope::TopLevel),
         };
@@ -358,7 +355,7 @@ impl BrowserState {
             // Refused at once; an item that cannot be looked up is left to the
             // worker, which reports why.
             if let Ok(target) = conversion_target(&path, folder)
-                && let Some(p) = rules.protecting(&target, mode.scope(folder))
+                && let Some(p) = rules.protecting(&target, mode.scope())
             {
                 return Err(protected_message(&name, p.pattern, p.inside));
             }
