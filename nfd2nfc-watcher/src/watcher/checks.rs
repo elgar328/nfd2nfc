@@ -5,7 +5,7 @@
 //! meanwhile wait in its list instead of each taking another thread.
 
 use super::events::{Handling, InFlight, mark_dirty};
-use crate::scanner::{Kind, ScanQueue, dropped_jobs, rescan_jobs};
+use crate::scanner::{Kind, ScanQueue, dropped_jobs, entry_for, rescan_jobs};
 use log::warn;
 use nfd2nfc_core::config::ActiveEntry;
 use nfd2nfc_core::scan::ScanRules;
@@ -13,7 +13,7 @@ use nfd2nfc_core::utils::abbreviate_home_path;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -209,30 +209,6 @@ fn add(work: &mut Work, check: Check, entry: Option<&ActiveEntry>) -> Option<Pat
     Some(root)
 }
 
-/// The deepest entry passing `which` whose folder holds `path`, from the rules in
-/// memory (the event loop must not touch the disk). A path in `/System/Volumes/Data`
-/// form also matches by its firmlink form, which entries use.
-fn entry_for<'a>(
-    path: &Path,
-    rules: &'a ScanRules,
-    which: impl Fn(&ActiveEntry) -> bool,
-) -> Option<&'a ActiveEntry> {
-    let short = path
-        .strip_prefix("/System/Volumes/Data")
-        .ok()
-        .filter(|rest| !rest.as_os_str().is_empty())
-        .map(|rest| Path::new("/").join(rest));
-    rules
-        .entries()
-        .iter()
-        .filter(|e| {
-            which(e)
-                && (path.starts_with(&e.canonical)
-                    || short.as_ref().is_some_and(|s| s.starts_with(&e.canonical)))
-        })
-        .max_by_key(|e| e.canonical.as_os_str().len())
-}
-
 /// One round of checks: queue the scans of folders that are still there, and the
 /// rescans as one batch (see `ScanQueue::request_all`).
 fn run_checks(queue: &ScanQueue, work: Work) {
@@ -262,6 +238,7 @@ mod tests {
     use nfd2nfc_core::config::PathAction;
     use nfd2nfc_core::protect::ProtectRules;
     use nfd2nfc_core::scan::{RulesCell, ScanJob};
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use tokio::sync::Semaphore;

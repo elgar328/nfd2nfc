@@ -12,7 +12,7 @@
 //! job absorbs the waiting jobs it covers.
 
 use log::{debug, error, info, warn};
-use nfd2nfc_core::config::PathAction;
+use nfd2nfc_core::config::{ActiveEntry, PathAction};
 use nfd2nfc_core::scan::{
     self, RulesCell, ScanJob, ScanOptions, ScanRules, ScanStats, WalkControl,
 };
@@ -890,10 +890,58 @@ fn set_thread_policies(lane: usize) {
     set_scan_thread_policies(lane == SLOW);
 }
 
+/// The deepest entry passing `which` whose folder holds `path`, from the rules in
+/// memory (the event loop must not touch the disk). A path in `/System/Volumes/Data`
+/// form also matches by its firmlink form, which entries use.
+pub(crate) fn entry_for<'a>(
+    path: &Path,
+    rules: &'a ScanRules,
+    which: impl Fn(&ActiveEntry) -> bool,
+) -> Option<&'a ActiveEntry> {
+    let short = path
+        .strip_prefix("/System/Volumes/Data")
+        .ok()
+        .filter(|rest| !rest.as_os_str().is_empty())
+        .map(|rest| Path::new("/").join(rest));
+    rules
+        .entries()
+        .iter()
+        .filter(|e| {
+            which(e)
+                && (path.starts_with(&e.canonical)
+                    || short.as_ref().is_some_and(|s| s.starts_with(&e.canonical)))
+        })
+        .max_by_key(|e| e.canonical.as_os_str().len())
+}
+
+/// Whether a dropped-event notice at `path` can be left alone: the deepest entry
+/// holding it is an exclude with no watch entry inside, so nothing there is ever
+/// converted. Decided from the rules alone: a share mounted there that stopped
+/// answering would hold any lookup, and with it the folder checks of its volume.
+fn dropped_inside_exclude(path: &Path, rules: &ScanRules) -> bool {
+    let Some(e) = entry_for(path, rules, |_| true) else {
+        return false;
+    };
+    // A watch entry for the same folder cannot be active beside the exclude.
+    e.action == PathAction::Exclude
+        && !rules
+            .entries()
+            .iter()
+            .any(|w| w.action.is_watch() && w.canonical.starts_with(&e.canonical))
+}
+
 /// Jobs that rescan after FSEvents reported dropped events at `path`. A path that is
 /// not inside a watched folder and holds none (a form the rules do not recognize)
-/// rescans every watched folder, so nothing that was missed is left out.
+/// rescans every watched folder, so nothing that was missed is left out. One at or
+/// inside an exclude with no watch entry inside makes none, without touching the disk.
 pub fn dropped_jobs(path: &Path, rules: &ScanRules) -> Vec<ScanJob> {
+    if dropped_inside_exclude(path, rules) {
+        debug!(
+            "Events were dropped at {}, inside an exclude; nothing to rescan.",
+            abbreviate_home_path(path)
+        );
+        return Vec::new();
+    }
     let path = prefer_firmlink_path(path.to_path_buf());
     let related = rules
         .entries()
@@ -1518,6 +1566,32 @@ mod tests {
                 .any(|j| j.dir().starts_with("/System/Volumes/Data")),
             "{jobs:?}"
         );
+    }
+
+    #[test]
+    fn dropped_events_inside_an_exclude_make_no_jobs() {
+        let r = rules(&[
+            ("/w", PathAction::Watch),
+            ("/w/x", PathAction::Exclude),
+            ("/w/x/r", PathAction::Watch),
+            ("/w/z", PathAction::Exclude),
+        ]);
+        let jobs = |p: &str| {
+            dropped_jobs(Path::new(p), &r)
+                .iter()
+                .map(|j| format!("{:?}", j))
+                .collect::<Vec<_>>()
+        };
+        // An exclude without a watch entry inside: nothing, the folder itself too, also
+        // in the data volume form.
+        assert!(jobs("/w/z/nas/sub").is_empty());
+        assert!(jobs("/w/z").is_empty());
+        assert!(jobs("/System/Volumes/Data/w/z/nas").is_empty());
+        // An exclude that holds a watch entry is looked at as before.
+        assert!(jobs("/w/x/a").contains(&"Tree(\"/w/x/r\")".to_string()));
+        assert!(!jobs("/w/x/r/a").is_empty());
+        // Folders are matched whole.
+        assert!(!jobs("/w/zz/a").is_empty());
     }
 
     #[test]
