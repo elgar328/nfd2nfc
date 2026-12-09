@@ -1,13 +1,15 @@
 //! Events from the stream: merged per path over a debounce window, then converted
-//! or queued for a scan. Work in flight is counted so stopping can wait for it.
+//! or queued for a scan (the disk checks before a scan run in `checks`). Work in
+//! flight is counted so stopping can wait for it.
 
+use super::checks::{Check, FolderChecks};
 use crate::fsevents::{self, Batch, name_needs_conversion};
 use crate::handler::{self, Handled};
-use crate::scanner::{Kind, ScanQueue, dropped_jobs, rescan_jobs};
+use crate::scanner::ScanQueue;
 use log::{debug, warn};
 use nfd2nfc_core::config;
 use nfd2nfc_core::scan::ScanRules;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,14 +29,11 @@ pub(crate) struct Merged {
     pub dropped: Vec<PathBuf>,
     /// Watch roots that were moved, replaced or deleted.
     pub root_changed: Vec<PathBuf>,
-    /// Folders holding names left to a rescan because too many waited to be converted
-    /// (see `MAX_QUEUED`).
-    pub overflowed: Vec<PathBuf>,
 }
 
 impl Merged {
     pub fn is_empty(&self) -> bool {
-        self.dropped.is_empty() && self.root_changed.is_empty() && self.overflowed.is_empty()
+        self.dropped.is_empty() && self.root_changed.is_empty()
     }
 }
 
@@ -70,14 +69,14 @@ pub(super) fn mark_dirty(dirty: &AtomicBool, reason: &str) {
 /// Counts a task from before it is spawned until it ends. A task that ends without
 /// calling `done` (it panicked or was cancelled) marks the run dirty: its work may
 /// be unfinished.
-struct InFlight {
+pub(super) struct InFlight {
     count: Arc<AtomicUsize>,
     dirty: Arc<AtomicBool>,
     done: bool,
 }
 
 impl InFlight {
-    fn new(h: &Handling) -> InFlight {
+    pub(super) fn new(h: &Handling) -> InFlight {
         h.in_flight.fetch_add(1, Ordering::AcqRel);
         InFlight {
             count: h.in_flight.clone(),
@@ -86,7 +85,7 @@ impl InFlight {
         }
     }
 
-    fn done(mut self) {
+    pub(super) fn done(mut self) {
         self.done = true;
     }
 }
@@ -132,6 +131,8 @@ pub(crate) struct Handling {
     pub in_flight: Arc<AtomicUsize>,
     pub dirty: Arc<AtomicBool>,
     pub backlog: Arc<Backlog>,
+    /// Disk checks before a scan, one task per volume at a time.
+    pub checks: Arc<FolderChecks>,
 }
 
 /// Maximum number of conversions waiting or running at once. Names beyond it are left
@@ -193,29 +194,25 @@ pub(super) enum Next {
 /// need off the event loop.
 pub(super) fn handle_pending(pending: &mut Pending, rules: &ScanRules, h: &Handling) {
     let mut checks = Vec::new();
-    let mut rescans = HashSet::new();
+    let mut overflowed = false;
     for (path, flags) in pending.drain() {
         match process_path(path, flags, rules, h) {
             Next::Nothing => {}
-            Next::Arrival(check) => checks.push(check),
+            Next::Arrival((path, created_only)) => checks.push(Check::Arrival(path, created_only)),
             Next::Rescan(dir) => {
-                rescans.insert(dir);
+                overflowed = true;
+                checks.push(Check::Rescan(dir));
             }
         }
     }
-    spawn_arrival_checks(checks, h);
-    if !rescans.is_empty() {
-        if h.backlog.should_warn() {
-            warn!(
-                "More than {} names to convert at once; rescanning their folders instead.",
-                MAX_QUEUED
-            );
-        }
-        let merged = Merged {
-            overflowed: rescans.into_iter().collect(),
-            ..Merged::default()
-        };
-        spawn_rescans(merged, h);
+    if overflowed && h.backlog.should_warn() {
+        warn!(
+            "More than {} names to convert at once; rescanning their folders instead.",
+            MAX_QUEUED
+        );
+    }
+    if !checks.is_empty() {
+        h.checks.submit(h, rules, checks);
     }
 }
 
@@ -295,42 +292,19 @@ fn process_path(path: PathBuf, flags: u32, rules: &ScanRules, h: &Handling) -> N
     }
 }
 
-/// Queue arrival scans off the event loop (`request_arrival` checks that each is
-/// still a folder).
-fn spawn_arrival_checks(checks: Vec<ArrivalCheck>, h: &Handling) {
-    if checks.is_empty() {
-        return;
-    }
-    let queue = h.queue.clone();
-    spawn_counted(h, move || {
-        for (path, created_only) in checks {
-            queue.request_arrival(path, created_only);
-        }
-    });
-}
-
 /// Queue rescans for places where changes may have gone unreported, off the event
 /// loop (finding the jobs looks at the disk).
-pub(super) fn spawn_rescans(merged: Merged, h: &Handling) {
+pub(super) fn request_rescans(merged: Merged, h: &Handling) {
     if merged.is_empty() {
         return;
     }
-    let queue = h.queue.clone();
-    spawn_counted(h, move || {
-        let (_, rules) = queue.rules().snapshot();
-        let jobs = merged
-            .dropped
-            .iter()
-            .flat_map(|p| dropped_jobs(p, &rules))
-            .chain(
-                merged
-                    .root_changed
-                    .iter()
-                    .chain(&merged.overflowed)
-                    .flat_map(|p| rescan_jobs(Some(p), &rules)),
-            );
-        queue.request_all(jobs, Kind::Rescan);
-    });
+    let (_, rules) = h.queue.rules().snapshot();
+    let checks = merged
+        .dropped
+        .into_iter()
+        .map(Check::Dropped)
+        .chain(merged.root_changed.into_iter().map(Check::Rescan));
+    h.checks.submit(h, &rules, checks);
 }
 
 #[cfg(test)]
@@ -367,6 +341,7 @@ mod tests {
             in_flight: Arc::new(AtomicUsize::new(0)),
             dirty: Arc::new(AtomicBool::new(false)),
             backlog: Arc::new(Backlog::default()),
+            checks: Arc::new(FolderChecks::new()),
         }
     }
 

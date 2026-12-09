@@ -1,11 +1,13 @@
 //! The watcher's event loop. Its parts live in the submodules: `heartbeat` (heartbeat
 //! file, config polling), `access` (opening watch folders, which may wait for macOS
 //! to grant access), `binary` (removed or replaced executable), `events`
-//! (merging and handling events), `state` (applying configs, the event stream,
+//! (merging and handling events), `checks` (disk checks before a scan, one task per
+//! volume), `state` (applying configs, the event stream,
 //! replay and startup scan) and `stop` (stopping cleanly, saving the resume point).
 
 mod access;
 mod binary;
+mod checks;
 mod events;
 mod heartbeat;
 pub(crate) mod restarts;
@@ -19,9 +21,10 @@ use crate::fsevents::{self, EventStream, Sink};
 use crate::resume;
 use crate::scanner::{Kind, ScanQueue, rescan_jobs};
 use binary::spawn_binary_watchdog;
+use checks::FolderChecks;
 use events::{
-    Backlog, Handling, Pending, handle_pending, mark_dirty, merge_batch, spawn_counted,
-    spawn_rescans,
+    Backlog, Handling, Pending, handle_pending, mark_dirty, merge_batch, request_rescans,
+    spawn_counted,
 };
 use heartbeat::{ConfigStamp, loop_tick, spawn_heartbeat_task, stop_heartbeat};
 use log::{debug, error, info, warn};
@@ -416,6 +419,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
         in_flight: Arc::new(AtomicUsize::new(0)),
         dirty: active.dirty.clone(),
         backlog: Arc::new(Backlog::default()),
+        checks: Arc::new(FolderChecks::new()),
     };
 
     // Process events with debouncing to deduplicate rapid events on the same path.
@@ -436,7 +440,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 if batch.iter().any(|e| e.has(fsevents::ROOT_CHANGED)) {
                     revalidate_timer.reset_immediately();
                 }
-                spawn_rescans(merge_batch(&mut pending, batch), &handling);
+                request_rescans(merge_batch(&mut pending, batch), &handling);
             }
             _ = debounce_timer.tick(), if !pending.is_empty() => {
                 housekeeping(&mut active, &queue, &sink);
