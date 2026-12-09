@@ -176,7 +176,7 @@ impl BrowserState {
     /// again (they may have been saved in the Config tab) and the folder if it changed.
     pub fn shown(&mut self) {
         self.reload_rules();
-        self.dir_browser.tick(true);
+        self.dir_browser.refresh_if_changed();
         self.auto_adjust_mode();
     }
 
@@ -567,6 +567,28 @@ mod tests {
             rules.check(Path::new("/a"), Path::new("/a/X.app")),
             Some("*.app")
         );
+    }
+
+    /// Coming back to the tab shows a folder changed meanwhile at once, not after
+    /// the next refresh tick.
+    #[test]
+    fn showing_the_tab_reads_a_changed_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = BrowserState::new();
+        state.dir_browser.enter_directory(dir.path());
+        let listed = |state: &BrowserState| {
+            state
+                .dir_browser
+                .entries
+                .iter()
+                .any(|e| e.name == "new.txt")
+        };
+        assert!(!listed(&state));
+        std::fs::write(dir.path().join("new.txt"), "").unwrap();
+
+        state.hidden();
+        state.shown();
+        assert!(listed(&state));
     }
 
     #[test]

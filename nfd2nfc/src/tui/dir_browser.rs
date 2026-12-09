@@ -156,7 +156,15 @@ impl DirBrowser {
     /// While shown, read the folder again when it changed (one stat every tick
     /// interval rather than reading every entry).
     pub fn tick(&mut self, active: bool) {
-        if active && self.auto_refresh_timer.ready() && self.needs_refresh() {
+        if active && self.auto_refresh_timer.ready() {
+            self.refresh_if_changed();
+        }
+    }
+
+    /// Read the folder again if it changed (or the full refresh is due), whatever
+    /// the tick timer says: used when the list is shown again.
+    pub fn refresh_if_changed(&mut self) {
+        if self.needs_refresh() {
             self.refresh();
         }
     }

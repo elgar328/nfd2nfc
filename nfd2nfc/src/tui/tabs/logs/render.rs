@@ -104,8 +104,11 @@ pub fn render(
     state.visible_height = logs_area.height as usize;
     state.log_rows = logs_area;
 
-    // Show loading state during initial load
+    // Show loading state during initial load (no row for it in a tiny terminal).
     if state.is_loading() {
+        if logs_area.height == 0 {
+            return;
+        }
         let centered_area = Rect {
             y: logs_area.y + logs_area.height / 2,
             height: 1,
