@@ -62,8 +62,9 @@ impl Work {
 /// Runs one round of checks (`run_checks`; tests put their own in).
 type Runner = Arc<dyn Fn(&ScanQueue, Work) + Send + Sync>;
 
-/// The device of the watch entry a check belongs to; `None` for paths outside every
-/// watch entry (dropped notices at or above them).
+/// The device of the deepest entry holding a check's path, of any action, so a share
+/// excluded inside a watch folder gets a task of its own; `None` for paths outside
+/// every entry (dropped notices at or above them).
 type Key = Option<u64>;
 
 pub(crate) struct FolderChecks {
@@ -119,8 +120,8 @@ impl FolderChecks {
                 let path = match &check {
                     Check::Arrival(p, _) | Check::Dropped(p) | Check::Rescan(p) => p,
                 };
-                let entry = watch_entry_for(path, rules);
-                let key = entry.map(|e| e.dev);
+                let key = entry_for(path, rules, |_| true).map(|e| e.dev);
+                let entry = entry_for(path, rules, |e| e.action.is_watch());
                 let work = match slots.entry(key) {
                     Entry::Occupied(o) => o.into_mut(),
                     Entry::Vacant(v) => {
@@ -208,10 +209,14 @@ fn add(work: &mut Work, check: Check, entry: Option<&ActiveEntry>) -> Option<Pat
     Some(root)
 }
 
-/// The deepest watch entry whose folder holds `path`, from the rules in memory (the
-/// event loop must not touch the disk). A path in `/System/Volumes/Data` form also
-/// matches by its firmlink form, which entries use.
-fn watch_entry_for<'a>(path: &Path, rules: &'a ScanRules) -> Option<&'a ActiveEntry> {
+/// The deepest entry passing `which` whose folder holds `path`, from the rules in
+/// memory (the event loop must not touch the disk). A path in `/System/Volumes/Data`
+/// form also matches by its firmlink form, which entries use.
+fn entry_for<'a>(
+    path: &Path,
+    rules: &'a ScanRules,
+    which: impl Fn(&ActiveEntry) -> bool,
+) -> Option<&'a ActiveEntry> {
     let short = path
         .strip_prefix("/System/Volumes/Data")
         .ok()
@@ -221,7 +226,7 @@ fn watch_entry_for<'a>(path: &Path, rules: &'a ScanRules) -> Option<&'a ActiveEn
         .entries()
         .iter()
         .filter(|e| {
-            e.action.is_watch()
+            which(e)
                 && (path.starts_with(&e.canonical)
                     || short.as_ref().is_some_and(|s| s.starts_with(&e.canonical)))
         })
@@ -449,19 +454,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_blocked_excluded_share_does_not_hold_back_its_watch_folder() {
+        let g = gated();
+        let (h, rules) = handling(
+            g.checks.clone(),
+            vec![
+                entry("/w", PathAction::Watch, 1),
+                entry("/w/nas", PathAction::Exclude, 9),
+            ],
+        );
+        g.checks
+            .submit(&h, &rules, [Check::Dropped(PathBuf::from("/w/nas/x"))]);
+        g.entered.recv_timeout(WAIT).unwrap();
+        g.checks.submit(&h, &rules, [arrival("/w/y", false)]);
+        // The watch folder's task runs while the share's still waits.
+        g.entered.recv_timeout(WAIT).unwrap();
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 2);
+        g.gate.send(()).unwrap();
+        g.gate.send(()).unwrap();
+        settled(&h).await;
+        assert_eq!(g.seen.lock().unwrap().len(), 2);
+    }
+
     #[test]
-    fn checks_belong_to_the_deepest_watch_entry() {
+    fn checks_belong_to_the_volume_of_the_deepest_entry() {
         let rules = rules(vec![
             entry("/w", PathAction::Watch, 1),
             entry("/w/ex", PathAction::Exclude, 9),
             entry("/w/in", PathAction::Watch, 2),
             entry("/Users/me", PathAction::WatchTopLevel, 3),
         ]);
-        let dev = |p: &str| watch_entry_for(Path::new(p), &rules).map(|e| e.dev);
+        let dev = |p: &str| entry_for(Path::new(p), &rules, |_| true).map(|e| e.dev);
+        let watch = |p: &str| {
+            entry_for(Path::new(p), &rules, |e| e.action.is_watch()).map(|e| e.canonical.clone())
+        };
         assert_eq!(dev("/w/in/x"), Some(2));
         assert_eq!(dev("/w/in"), Some(2));
-        // Excludes do not decide the volume; prefixes match whole components.
-        assert_eq!(dev("/w/ex/x"), Some(1));
+        // An exclude decides the volume; past the limit its checks still become a
+        // rescan of the watch folder. Prefixes match whole components.
+        assert_eq!(dev("/w/ex/x"), Some(9));
+        assert_eq!(watch("/w/ex/x"), Some(PathBuf::from("/w")));
         assert_eq!(dev("/w/inner"), Some(1));
         assert_eq!(dev("/System/Volumes/Data/Users/me/a"), Some(3));
         assert_eq!(dev("/System/Volumes/Data"), None);
