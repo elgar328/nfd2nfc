@@ -449,6 +449,8 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
             }
             _ = housekeeping_timer.tick() => {
                 housekeeping(&mut active, &queue, &sink);
+                // Here, not on every debounce tick: a burst need not prune each time.
+                queue.forget_old();
             }
             _ = config_changed.notified() => {
                 spawn_reload(&mut active, &handling, &bg_tx);

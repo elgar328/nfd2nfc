@@ -133,9 +133,11 @@ struct Lane {
 #[derive(Default)]
 struct State {
     lanes: [Lane; 2],
-    /// Folders rescanned after dropped events, and when.
+    /// Folders rescanned after dropped events, and when (used for `RESCAN_COOLDOWN`,
+    /// then dropped by `forget_old`).
     recent_rescans: HashMap<PathBuf, Instant>,
-    /// Folders scanned as arrivals: (path, inode, rules generation) → when.
+    /// Folders scanned as arrivals: (path, inode, rules generation) → when (used for
+    /// `RECENT_CREATED_TTL`, then dropped by `forget_old`).
     recent_created: HashMap<(PathBuf, u64, u64), Instant>,
     /// Last `Pending::seq` given out.
     last_seq: u64,
@@ -282,6 +284,22 @@ impl ScanQueue {
             }
         }
         self.request(ScanJob::Tree(dir), Kind::Arrival);
+    }
+
+    /// Drop the recent scans that no longer matter (an expired arrival or rescan
+    /// cooldown changes nothing that runs), so a burst of scans does not keep their
+    /// paths. Called regularly from the event loop.
+    pub fn forget_old(&self) {
+        self.forget_old_at(Instant::now());
+    }
+
+    fn forget_old_at(&self, now: Instant) {
+        let mut state = self.lock();
+        if state.recent_rescans.is_empty() && state.recent_created.is_empty() {
+            return;
+        }
+        forget_expired(&mut state.recent_rescans, RESCAN_COOLDOWN, now);
+        forget_expired(&mut state.recent_created, RECENT_CREATED_TTL, now);
     }
 
     /// No job is waiting or running in either lane.
@@ -463,10 +481,15 @@ impl ScanQueue {
                     );
                 }
                 if finished && rescan {
-                    remember(&mut state.recent_rescans, dir.to_path_buf(), now);
+                    remember(
+                        &mut state.recent_rescans,
+                        dir.to_path_buf(),
+                        now,
+                        RESCAN_COOLDOWN,
+                    );
                 }
                 if let Some(key) = arrival_key {
-                    remember(&mut state.recent_created, key, now);
+                    remember(&mut state.recent_created, key, now, RECENT_CREATED_TTL);
                 }
             }
             Err(_) => {
@@ -545,15 +568,38 @@ fn pending_now(job: ScanJob, kind: Kind, rescan: bool, now: Instant, seq: u64) -
     }
 }
 
-fn remember<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Instant>, key: K, now: Instant) {
+/// Remember `key` at `now` in a map whose entries matter for `ttl`. `forget_old`
+/// keeps such maps small; within one burst they are capped at `RECENT_MAX`: first
+/// expired entries go, then all of them if it is still full.
+fn remember<K: std::hash::Hash + Eq>(
+    map: &mut HashMap<K, Instant>,
+    key: K,
+    now: Instant,
+    ttl: Duration,
+) {
     if map.len() >= RECENT_MAX {
-        let keep = RESCAN_COOLDOWN.max(RECENT_CREATED_TTL);
-        map.retain(|_, t| now.duration_since(*t) < keep);
+        map.retain(|_, t| now.duration_since(*t) < ttl);
         if map.len() >= RECENT_MAX {
             map.clear();
         }
     }
     map.insert(key, now);
+}
+
+/// Drop the entries older than `ttl`, and give back the memory the map no longer
+/// needs (after a burst it may hold room for thousands).
+fn forget_expired<K: std::hash::Hash + Eq>(
+    map: &mut HashMap<K, Instant>,
+    ttl: Duration,
+    now: Instant,
+) {
+    map.retain(|_, t| now.duration_since(*t) < ttl);
+    if map.is_empty() {
+        *map = HashMap::new();
+    } else if map.capacity() > 4 * map.len() {
+        // Shrunk to 1-1.75 times its length: far from shrinking again.
+        map.shrink_to_fit();
+    }
 }
 
 struct Control<'a> {
@@ -1354,6 +1400,72 @@ mod tests {
         assert_eq!(p.deadline, deadline);
         // Pushed back by the later report.
         assert!(p.ready_at > deadline - MAX_WAIT + ARRIVAL_SETTLE);
+    }
+
+    #[test]
+    fn recent_scans_are_forgotten_once_they_no_longer_matter() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        let t = Instant::now();
+        {
+            let mut state = q.lock();
+            state.recent_rescans.insert(PathBuf::from("/w/r"), t);
+            state
+                .recent_created
+                .insert((PathBuf::from("/w/c"), 1, 0), t);
+        }
+        let sizes = |q: &ScanQueue| {
+            let state = q.lock();
+            (state.recent_rescans.len(), state.recent_created.len())
+        };
+        q.forget_old_at(t + Duration::from_secs(9));
+        assert_eq!(sizes(&q), (1, 1));
+        q.forget_old_at(t + Duration::from_secs(11));
+        assert_eq!(sizes(&q), (1, 0));
+        q.forget_old_at(t + Duration::from_secs(29));
+        assert_eq!(sizes(&q), (1, 0));
+        q.forget_old_at(t + Duration::from_secs(31));
+        assert_eq!(sizes(&q), (0, 0));
+    }
+
+    /// After a burst the maps give back the room they took.
+    #[test]
+    fn forgotten_scans_give_back_their_memory() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        let t = Instant::now();
+        let fill = |q: &ScanQueue, fresh: usize| {
+            let mut state = q.lock();
+            for i in 0..1000 {
+                state
+                    .recent_rescans
+                    .insert(PathBuf::from(format!("/w/{i}")), t);
+            }
+            for i in 0..fresh {
+                let at = t + Duration::from_secs(25);
+                state
+                    .recent_rescans
+                    .insert(PathBuf::from(format!("/w/new{i}")), at);
+            }
+        };
+        let later = t + Duration::from_secs(31);
+
+        fill(&q, 0);
+        q.forget_old_at(later);
+        assert_eq!(q.lock().recent_rescans.capacity(), 0);
+
+        fill(&q, 10);
+        q.forget_old_at(later);
+        let state = q.lock();
+        assert_eq!(state.recent_rescans.len(), 10);
+        assert!(state.recent_rescans.capacity() <= 4 * 10);
+    }
+
+    #[test]
+    fn a_cooldown_still_running_is_not_forgotten() {
+        let q = queue(rules(&[("/w", PathAction::Watch)]));
+        cooling_down(&q, "/w");
+        q.forget_old();
+        q.request(tree("/w"), Kind::Rescan);
+        assert!(only_pending(&q, SLOW).1 > Duration::from_secs(20));
     }
 
     #[test]
