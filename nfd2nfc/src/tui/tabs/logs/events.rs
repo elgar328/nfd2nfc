@@ -83,6 +83,7 @@ mod tests {
             watcher_running: false,
             watcher_waiting: false,
             watcher_stream_down: false,
+            watcher_not_responding: false,
             pending_operation: None,
             current_tab: Tab::Logs,
         };
@@ -140,6 +141,7 @@ mod tests {
             watcher_running: false,
             watcher_waiting: false,
             watcher_stream_down: false,
+            watcher_not_responding: false,
             pending_operation: None,
             current_tab: Tab::Logs,
         };
@@ -162,6 +164,7 @@ mod tests {
             watcher_running: false,
             watcher_waiting: false,
             watcher_stream_down: false,
+            watcher_not_responding: false,
             pending_operation: None,
             current_tab: Tab::Logs,
         }

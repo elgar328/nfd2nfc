@@ -5,21 +5,130 @@ use super::access;
 use log::{info, warn};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH};
 use nfd2nfc_core::file_stamp::FileStamp;
-use nfd2nfc_core::utils::{AccessWait, HeartbeatInfo};
+use nfd2nfc_core::utils::{AccessWait, HeartbeatInfo, ProcessId};
+use std::ffi::CString;
+use std::fs::Metadata;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::spawn;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 /// Write the heartbeat file without readers ever seeing it empty.
-pub(crate) fn write_heartbeat(text: &str) -> std::io::Result<()> {
-    let tmp = HEARTBEAT_PATH.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &*HEARTBEAT_PATH)
+pub(crate) fn write_heartbeat(text: &str) -> io::Result<()> {
+    write_file(&HEARTBEAT_PATH, text).map(drop)
 }
+
+/// The heartbeat file as this process last left it.
+struct Written {
+    text: String,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    /// (seconds, nanoseconds), as lstat reads it back.
+    mtime: (i64, i64),
+    /// The last full rewrite.
+    rewritten_at: Instant,
+}
+
+/// Longest time between two full rewrites of the heartbeat file. In between, a
+/// heartbeat whose text did not change only gets a new mtime (no data written).
+const FULL_REWRITE: Duration = Duration::from_secs(60);
+
+/// Write `text` to `path` (a temporary file renamed over it, so readers never see it
+/// empty) and record the file it left.
+fn write_file(path: &Path, text: &str) -> io::Result<Written> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(Written {
+        text: text.to_string(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: mtime_of(&meta),
+        rewritten_at: Instant::now(),
+    })
+}
+
+fn mtime_of(meta: &Metadata) -> (i64, i64) {
+    (meta.mtime(), meta.mtime_nsec())
+}
+
+/// Refresh the heartbeat file at `path` with `text`. While it is still the file `last`
+/// describes (same text, same file, not changed by anyone since) and its last full
+/// rewrite is less than `full_every` ago, only its mtime is set; otherwise (also when
+/// that fails) it is written again.
+fn refresh_file(
+    path: &Path,
+    text: &str,
+    last: &mut Option<Written>,
+    full_every: Duration,
+) -> io::Result<()> {
+    if let Some(written) = last.as_mut()
+        && written.text == text
+        && written.rewritten_at.elapsed() < full_every
+        && is_unchanged(path, written)
+        && let Ok(mtime) = touch(path)
+    {
+        written.mtime = mtime;
+        return Ok(());
+    }
+    *last = None;
+    *last = Some(write_file(path, text)?);
+    Ok(())
+}
+
+/// Whether `path` is still the regular file `written` describes. Another write sets
+/// its own mtime, a replaced or removed file has another inode or none.
+fn is_unchanged(path: &Path, written: &Written) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file()
+            && meta.dev() == written.dev
+            && meta.ino() == written.ino
+            && meta.len() == written.len
+            && mtime_of(&meta) == written.mtime
+    })
+}
+
+/// Set the mtime of `path` to now, without following a symlink, and return it as
+/// lstat reads it back (a file system may keep it coarser).
+fn touch(path: &Path) -> io::Result<(i64, i64)> {
+    let path_c = CString::new(path.as_os_str().as_bytes())?;
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+    ];
+    // SAFETY: a valid C path and two timespecs, as utimensat takes them.
+    let r = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path_c.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mtime_of(&std::fs::symlink_metadata(path)?))
+}
+
+/// This process as published in the heartbeat: readers tell from it whether the
+/// watcher still runs, however late its heartbeat is.
+static OWN_PROCESS: LazyLock<Option<ProcessId>> = LazyLock::new(ProcessId::current);
 
 pub(crate) type ConfigStamp = Option<FileStamp>;
 
@@ -47,14 +156,14 @@ thread_local! {
 
 /// Housekeeping runs of the event loop so far (at least one every
 /// `HOUSEKEEPING_INTERVAL`, see `housekeeping`). While the count does not move, the
-/// heartbeat stops, so a stuck event loop shows as a stopped watcher (and starting it
-/// again replaces the process).
+/// heartbeat stops, so a stuck event loop shows as a watcher that does not respond
+/// (and restarting it replaces the process).
 static LOOP_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// How long the event loop may go without a tick before the heartbeat stops.
 const LOOP_STALL: Duration = Duration::from_secs(10);
 
-/// Spawn the heartbeat task: rewrite the heartbeat file (with the applied config hash
+/// Spawn the heartbeat task: refresh the heartbeat file (with the applied config hash
 /// held in `heartbeat`) at a regular interval while the event loop runs, and notify
 /// `config_changed` when the config file looks different from `stamp` (taken before
 /// the applied config was read, so no change in between is missed). Ends only once
@@ -72,6 +181,7 @@ pub(super) fn spawn_heartbeat_task(
         let mut last_move = Instant::now();
         let mut stalled = false;
         let mut write_failing = false;
+        let mut last = None;
         loop {
             interval.tick().await;
             // Also while stalled, when nothing below reads it.
@@ -103,12 +213,12 @@ pub(super) fn spawn_heartbeat_task(
                     return;
                 }
                 let text = heartbeat_text(&hash, waiting, STREAM_DOWN.load(Ordering::Acquire));
-                let written = match write_heartbeat(&text) {
+                let refresh =
+                    |last: &mut _| refresh_file(&HEARTBEAT_PATH, &text, last, FULL_REWRITE);
+                let written = match refresh(&mut last) {
                     // The cache folder was removed: make it again and write at once.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => match &heartbeat_dir {
-                        Some(dir) => {
-                            std::fs::create_dir_all(dir).and_then(|()| write_heartbeat(&text))
-                        }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => match &heartbeat_dir {
+                        Some(dir) => std::fs::create_dir_all(dir).and_then(|()| refresh(&mut last)),
                         None => Err(e),
                     },
                     r => r,
@@ -122,7 +232,7 @@ pub(super) fn spawn_heartbeat_task(
                     Err(e) => {
                         if !std::mem::replace(&mut write_failing, true) {
                             warn!(
-                                "Cannot write the heartbeat file ({}). The watcher shows as stopped until it can.",
+                                "Cannot write the heartbeat file ({}). The watcher shows as not responding until it can.",
                                 e
                             );
                         }
@@ -143,6 +253,7 @@ pub(crate) fn heartbeat_text(hash: &str, waiting: Option<AccessWait>, stream_dow
     HeartbeatInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         config_hash: hash.to_string(),
+        process: *OWN_PROCESS,
         waiting,
         stream_down,
     }
@@ -184,5 +295,112 @@ mod tests {
         let info = HeartbeatInfo::parse(&heartbeat_text("h", None, true)).unwrap();
         assert_eq!(info.waiting, None);
         assert!(info.stream_down);
+        // This process, which runs.
+        let process = info.process.unwrap();
+        assert_eq!(process.pid, std::process::id() as i32);
+        assert_eq!(process.alive(), Some(true));
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn written(path: &Path) -> (u64, (i64, i64), String) {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        (
+            meta.ino(),
+            mtime_of(&meta),
+            std::fs::read_to_string(path).unwrap(),
+        )
+    }
+
+    fn pause() {
+        // Long enough for a later mtime on any file system that keeps nanoseconds.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    #[test]
+    fn an_unchanged_heartbeat_is_only_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heartbeat");
+        let mut last = None;
+        refresh_file(&path, "a\n", &mut last, HOUR).unwrap();
+        let (ino, mtime, text) = written(&path);
+        pause();
+        refresh_file(&path, "a\n", &mut last, HOUR).unwrap();
+        let (ino2, mtime2, text2) = written(&path);
+        assert_eq!((ino2, text2.as_str()), (ino, text.as_str()));
+        assert!(mtime2 > mtime);
+        assert_eq!(last.as_ref().unwrap().mtime, mtime2);
+        // Recorded as read back, so the next refresh still sees our file.
+        pause();
+        refresh_file(&path, "a\n", &mut last, HOUR).unwrap();
+        assert_eq!(written(&path).0, ino);
+    }
+
+    #[test]
+    fn a_changed_text_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heartbeat");
+        let mut last = None;
+        refresh_file(&path, "a\n", &mut last, HOUR).unwrap();
+        let ino = written(&path).0;
+        refresh_file(&path, "b\n", &mut last, HOUR).unwrap();
+        let (ino2, _, text) = written(&path);
+        assert_ne!(ino2, ino);
+        assert_eq!(text, "b\n");
+    }
+
+    #[test]
+    fn a_file_changed_by_others_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heartbeat");
+        let mut last = None;
+        refresh_file(&path, "ours\n", &mut last, HOUR).unwrap();
+        // Removed.
+        std::fs::remove_file(&path).unwrap();
+        refresh_file(&path, "ours\n", &mut last, HOUR).unwrap();
+        assert_eq!(written(&path).2, "ours\n");
+        // Overwritten in place with text of the same length.
+        pause();
+        std::fs::write(&path, "them\n").unwrap();
+        refresh_file(&path, "ours\n", &mut last, HOUR).unwrap();
+        assert_eq!(written(&path).2, "ours\n");
+        // Replaced by a symlink: the path gets our file, the link's target is untouched.
+        let target = dir.path().join("target");
+        std::fs::write(&target, "other\n").unwrap();
+        let target_mtime = written(&target).1;
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        pause();
+        refresh_file(&path, "ours\n", &mut last, HOUR).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(written(&path).2, "ours\n");
+        let (_, mtime, text) = written(&target);
+        assert_eq!((mtime, text.as_str()), (target_mtime, "other\n"));
+    }
+
+    #[test]
+    fn the_heartbeat_is_written_in_full_now_and_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heartbeat");
+        let mut last = None;
+        refresh_file(&path, "a\n", &mut last, Duration::ZERO).unwrap();
+        let ino = written(&path).0;
+        refresh_file(&path, "a\n", &mut last, Duration::ZERO).unwrap();
+        assert_ne!(written(&path).0, ino);
+    }
+
+    #[test]
+    fn a_missing_folder_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone/heartbeat");
+        let mut last = None;
+        let e = refresh_file(&path, "a\n", &mut last, HOUR).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(last.is_none());
     }
 }

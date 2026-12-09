@@ -14,6 +14,8 @@ pub struct SharedState {
     pub watcher_waiting: bool,
     /// Running, but without an event stream: nothing is watched (it retries).
     pub watcher_stream_down: bool,
+    /// Running, but not responding (its heartbeat stopped).
+    pub watcher_not_responding: bool,
     pub pending_operation: Option<PendingWatcherOperation>,
     pub current_tab: Tab,
 }

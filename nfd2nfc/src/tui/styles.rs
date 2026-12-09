@@ -58,6 +58,8 @@ pub struct StatusLabels {
     pub waiting: &'static str,
     /// Running, but without an event stream (retrying).
     pub stream_down: &'static str,
+    /// Running, but not responding.
+    pub not_responding: &'static str,
     pub stopped: &'static str,
 }
 
@@ -67,6 +69,7 @@ pub fn watcher_status_span(
     watcher_running: bool,
     watcher_waiting: bool,
     watcher_stream_down: bool,
+    watcher_not_responding: bool,
     labels: &StatusLabels,
 ) -> Span<'static> {
     if let Some(op) = pending_op {
@@ -77,6 +80,8 @@ pub fn watcher_status_span(
             labels.pending_suffix
         );
         Span::styled(label, status_pending_style())
+    } else if watcher_running && watcher_not_responding {
+        Span::styled(labels.not_responding, status_pending_style())
     } else if watcher_running && watcher_waiting {
         Span::styled(labels.waiting, status_pending_style())
     } else if watcher_running && watcher_stream_down {

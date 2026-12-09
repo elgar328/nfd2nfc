@@ -104,12 +104,14 @@ pub fn render(
         shared.watcher_running,
         shared.watcher_waiting,
         shared.watcher_stream_down,
+        shared.watcher_not_responding,
         &StatusLabels {
             pending_prefix: "  ",
             pending_suffix: "  ",
             running: "  Running  ",
             waiting: "  Waiting  ",
             stream_down: "  Not watching (retrying)  ",
+            not_responding: "  Not responding  ",
             stopped: "  Stopped  ",
         },
     );
@@ -204,6 +206,7 @@ mod tests {
             watcher_running: running,
             watcher_waiting: state.waiting.is_some(),
             watcher_stream_down: state.stream_down,
+            watcher_not_responding: state.not_responding,
             pending_operation,
             current_tab: Tab::Home,
         };
@@ -259,5 +262,15 @@ mod tests {
         let out = draw(&mut state, false);
         assert!(out.contains("Stopped"), "{out}");
         assert!(!out.contains("Not watching"), "{out}");
+    }
+
+    #[test]
+    fn shows_a_watcher_that_does_not_respond() {
+        let mut state = HomeState::offline();
+        state.not_responding = true;
+        let out = draw(&mut state, true);
+        assert!(out.contains("Not responding"), "{out}");
+        // It can still be stopped and restarted.
+        assert!(out.contains("top") && out.contains("estart"), "{out}");
     }
 }

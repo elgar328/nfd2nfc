@@ -111,6 +111,7 @@ mod tests {
             watcher_running: true,
             watcher_waiting: false,
             watcher_stream_down: false,
+            watcher_not_responding: false,
             pending_operation: None,
             current_tab: tab,
         }

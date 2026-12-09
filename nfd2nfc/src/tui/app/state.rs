@@ -3,7 +3,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use nfd2nfc_core::config::load_config;
 use nfd2nfc_core::constants::HEARTBEAT_CHECK_INTERVAL;
 
-use crate::daemon_controller;
+use crate::daemon_controller::{self, WatcherState, WatcherStatus};
 use crate::tui::app::events::MouseState;
 use crate::tui::app::events::process_action;
 use crate::tui::component::{SharedState, TabComponent};
@@ -76,7 +76,8 @@ pub struct App {
 impl App {
     /// `startup_notes` are shown as toasts: (message, is_error).
     pub fn new(startup_notes: Vec<(String, bool)>) -> Self {
-        let watcher_running = daemon_controller::check_watcher_status();
+        let watcher = daemon_controller::watcher_state();
+        let watcher_running = watcher.running();
         let (loaded_config, load_err) = load_config();
         let mut config = ConfigState::from_config(loaded_config);
         let mut toast = ToastState::new();
@@ -94,7 +95,7 @@ impl App {
         }
 
         let mut home = HomeState::new();
-        read_watcher_state(&mut home, watcher_running);
+        show_watcher_state(&mut home, Some(&watcher));
         Self {
             running: true,
             force_redraw: false,
@@ -117,6 +118,7 @@ impl App {
             watcher_running: self.watcher_running,
             watcher_waiting: self.home.waiting.is_some(),
             watcher_stream_down: self.home.stream_down,
+            watcher_not_responding: self.home.not_responding,
             pending_operation: self.async_operation.as_ref().map(|op| op.kind),
             current_tab: self.current_tab,
         }
@@ -141,7 +143,8 @@ impl App {
                 match result {
                     Ok(()) => {
                         self.watcher_running = kind.success_state();
-                        read_watcher_state(&mut self.home, self.watcher_running);
+                        let state = daemon_controller::watcher_state();
+                        show_watcher_state(&mut self.home, self.watcher_running.then_some(&state));
                         self.show_toast(format!("Watcher {}", kind.past_tense()), false);
                         self.work_done(false);
                     }
@@ -156,8 +159,9 @@ impl App {
         // Update watcher status only when no operation is pending, throttled to
         // HEARTBEAT_CHECK_INTERVAL
         if self.async_operation.is_none() && self.heartbeat_timer.ready() {
-            self.watcher_running = daemon_controller::check_watcher_status();
-            read_watcher_state(&mut self.home, self.watcher_running);
+            let state = daemon_controller::watcher_state();
+            self.watcher_running = state.running();
+            show_watcher_state(&mut self.home, Some(&state));
         }
 
         // Tick all tab components
@@ -256,14 +260,16 @@ impl App {
     }
 }
 
-/// What a running watcher reports besides running: the watch folder it is waiting to
-/// open (as shown on the Home tab), or that it has no event stream.
-fn read_watcher_state(home: &mut HomeState, running: bool) {
-    let info = running
-        .then(daemon_controller::read_heartbeat_info)
-        .flatten();
+/// What a running watcher reports besides running (`None`: none runs): that it does not
+/// respond, else the watch folder it is waiting to open (as shown on the Home tab) or
+/// that it has no event stream.
+fn show_watcher_state(home: &mut HomeState, state: Option<&WatcherState>) {
+    home.not_responding = state.is_some_and(|s| s.status == WatcherStatus::NotResponding);
+    // The state line of a watcher that does not respond is not current.
+    let info = state
+        .and_then(|s| s.info.as_ref())
+        .filter(|_| !home.not_responding);
     home.waiting = info
-        .as_ref()
         .and_then(|i| i.waiting.as_ref())
         .map(daemon_controller::wait_target);
     home.stream_down = info.is_some_and(|i| i.stream_down);

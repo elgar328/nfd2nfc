@@ -91,6 +91,94 @@ pub enum AccessWait {
 
 const WAITING_TO_OPEN: &str = "waiting-to-open";
 const STREAM_DOWN: &str = "stream-down";
+const PROCESS: &str = "pid";
+
+/// A process, told apart from a later one that gets the same pid by its start time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessId {
+    pub pid: i32,
+    /// Start time in microseconds since the epoch, as the kernel keeps it (an `exec`
+    /// keeps it).
+    pub start_us: u64,
+}
+
+enum Lookup {
+    Found(ProcessId),
+    Gone,
+    /// Not told: refused (another user's process, a sandboxed caller) or failed.
+    Unknown,
+}
+
+fn lookup(pid: i32) -> Lookup {
+    if pid <= 0 {
+        return Lookup::Unknown;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer holds a `proc_bsdinfo` of `size` bytes.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n == size {
+        // SAFETY: zeroed, then filled in full by the kernel.
+        let info = unsafe { info.assume_init() };
+        if info.pbi_status == libc::SZOMB {
+            return Lookup::Gone;
+        }
+        let start_us = info
+            .pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec);
+        return Lookup::Found(ProcessId { pid, start_us });
+    }
+    if n <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        Lookup::Gone
+    } else {
+        Lookup::Unknown
+    }
+}
+
+impl ProcessId {
+    /// This process, if the kernel tells its start time.
+    pub fn current() -> Option<ProcessId> {
+        match lookup(std::process::id() as i32) {
+            Lookup::Found(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Whether this process still runs: `Some(false)` once it has ended (also when its
+    /// pid now belongs to another process), `None` when the kernel does not tell.
+    pub fn alive(&self) -> Option<bool> {
+        match lookup(self.pid) {
+            Lookup::Found(p) => Some(p == *self),
+            Lookup::Gone => Some(false),
+            Lookup::Unknown => None,
+        }
+    }
+
+    fn to_line(self) -> String {
+        format!("{PROCESS}\t{}\t{}\n", self.pid, self.start_us)
+    }
+
+    fn parse(line: &str) -> Option<ProcessId> {
+        let (pid, start_us) = line
+            .strip_prefix(PROCESS)?
+            .strip_prefix('\t')?
+            .split_once('\t')?;
+        let pid = pid.parse().ok().filter(|&pid: &i32| pid > 0)?;
+        Some(ProcessId {
+            pid,
+            start_us: start_us.parse().ok()?,
+        })
+    }
+}
 
 impl AccessWait {
     /// The heartbeat line for this wait, ending in a newline.
@@ -117,6 +205,9 @@ pub struct HeartbeatInfo {
     pub version: String,
     /// Hash of the applied config text, `CONFIG_HASH_NONE` or `CONFIG_HASH_INVALID`.
     pub config_hash: String,
+    /// The watcher process, telling whether it still runs (`None`: not published, as
+    /// by older watchers).
+    pub process: Option<ProcessId>,
     /// A watch folder it has been waiting to open for a while.
     pub waiting: Option<AccessWait>,
     /// It has no working event stream and retries: nothing is being watched. Not
@@ -125,15 +216,18 @@ pub struct HeartbeatInfo {
 }
 
 impl HeartbeatInfo {
-    /// Two lines, then the state line if any: the wait, else `stream-down` (readers
-    /// before it read two lines only).
+    /// The version and config hash lines, the process line, then the state line if
+    /// any: the wait, else `stream-down`. The state line comes last, since a waiting
+    /// path may hold newlines (older readers take the process line for the state line,
+    /// so they show no state).
     pub fn to_text(&self) -> String {
+        let process = self.process.map(ProcessId::to_line).unwrap_or_default();
         let state = match &self.waiting {
             Some(wait) => wait.to_line(),
             None if self.stream_down => format!("{STREAM_DOWN}\n"),
             None => String::new(),
         };
-        format!("{}\n{}\n{}", self.version, self.config_hash, state)
+        format!("{}\n{}\n{process}{state}", self.version, self.config_hash)
     }
 
     /// Parse heartbeat text. Watchers before 3.0 wrote an empty file: `None`.
@@ -141,9 +235,17 @@ impl HeartbeatInfo {
         let (version, rest) = text.split_once('\n')?;
         let (config_hash, rest) = rest.split_once('\n').unwrap_or((rest, ""));
         let (version, config_hash) = (version.trim(), config_hash.trim());
+        let (process, rest) = match rest.split_once('\n') {
+            Some((line, after)) => match ProcessId::parse(line) {
+                Some(process) => (Some(process), after),
+                None => (None, rest),
+            },
+            None => (None, rest),
+        };
         (!version.is_empty() && !config_hash.is_empty()).then(|| HeartbeatInfo {
             version: version.to_string(),
             config_hash: config_hash.to_string(),
+            process,
             // The rest of the text without its final newline is the state line; a path
             // in it may hold any character, newlines included.
             waiting: AccessWait::parse(rest),
@@ -255,9 +357,20 @@ mod tests {
         let mut info = HeartbeatInfo {
             version: "3.0.0".into(),
             config_hash: config_hash("config_version = 3\n"),
+            process: None,
             waiting: None,
             stream_down: false,
         };
+        assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
+        // With the process line, before the state line.
+        info.process = Some(ProcessId {
+            pid: 123,
+            start_us: 1_765_000_000_123_456,
+        });
+        assert_eq!(
+            info.to_text(),
+            format!("3.0.0\n{}\npid\t123\t1765000000123456\n", info.config_hash)
+        );
         assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
         // Written by a watcher before the wait line existed, also without the last newline.
         assert_eq!(
@@ -281,16 +394,54 @@ mod tests {
         info.stream_down = true;
         assert_eq!(
             info.to_text(),
-            format!("3.0.0\n{}\nstream-down\n", info.config_hash)
+            format!(
+                "3.0.0\n{}\npid\t123\t1765000000123456\nstream-down\n",
+                info.config_hash
+            )
         );
         assert_eq!(HeartbeatInfo::parse(&info.to_text()), Some(info.clone()));
         info.waiting = Some(AccessWait::WatchFolders);
         let parsed = HeartbeatInfo::parse(&info.to_text()).unwrap();
         assert_eq!(parsed.waiting, Some(AccessWait::WatchFolders));
         assert!(!parsed.stream_down);
+        // Written by a watcher before the process line existed.
+        let old = HeartbeatInfo::parse("3.0.0\nabc\nstream-down\n").unwrap();
+        assert_eq!(old.process, None);
+        assert!(old.stream_down);
+        // A malformed process line is not one.
+        for line in ["pid\t0\t1", "pid\t-1\t1", "pid\tx\t1", "pid\t1", "pid 1 2"] {
+            let info = HeartbeatInfo::parse(&format!("3.0.0\nabc\n{line}\n")).unwrap();
+            assert_eq!(info.process, None, "{line}");
+        }
         assert_eq!(HeartbeatInfo::parse(""), None);
         assert_eq!(HeartbeatInfo::parse("3.0.0\n"), None);
         assert_ne!(config_hash("a"), config_hash("b"));
         assert_eq!(config_hash(""), "cbf29ce484222325");
+    }
+
+    #[test]
+    fn a_process_is_alive_until_it_ends() {
+        let me = ProcessId::current().expect("own process");
+        assert_eq!(me.pid, std::process::id() as i32);
+        assert_eq!(me.alive(), Some(true));
+        // Another start time: a later process with the same pid.
+        let later = ProcessId {
+            start_us: me.start_us + 1,
+            ..me
+        };
+        assert_eq!(later.alive(), Some(false));
+        // A child that has ended and been waited for.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let running = match lookup(child.id() as i32) {
+            Lookup::Found(p) => p,
+            _ => panic!("child not found"),
+        };
+        assert_eq!(running.alive(), Some(true));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(running.alive(), Some(false));
     }
 }

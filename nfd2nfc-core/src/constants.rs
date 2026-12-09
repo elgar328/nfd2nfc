@@ -10,10 +10,14 @@ pub const NFD2NFC_SERVICE_LABEL: &str = "io.github.elgar328.nfd2nfc";
 /// Base heartbeat interval in milliseconds. All other heartbeat timing constants are derived from this.
 const HEARTBEAT_BASE_MS: u64 = 500;
 
-/// How often the watcher writes the heartbeat file.
+/// How often the watcher refreshes the heartbeat file (see the watcher's heartbeat.rs).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(HEARTBEAT_BASE_MS);
-/// Maximum age of the heartbeat file before the watcher is considered dead (1.5x base interval).
-pub const HEARTBEAT_MAX_AGE: Duration = Duration::from_millis(HEARTBEAT_BASE_MS * 3 / 2);
+/// Age of the heartbeat file after which the watcher no longer counts as responding:
+/// its heartbeat stops while its event loop is stuck (after 10 s) or while the process
+/// gets no CPU at all. Whether it still runs is told by its process, not by this age
+/// (the watcher runs at a low priority, so a busy machine delays its refresh; up to
+/// 0.8 s was measured with every core busy).
+pub const HEARTBEAT_NOT_RESPONDING_AGE: Duration = Duration::from_secs(5);
 /// How often the TUI checks the heartbeat file (same as base interval).
 pub const HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_millis(HEARTBEAT_BASE_MS);
 

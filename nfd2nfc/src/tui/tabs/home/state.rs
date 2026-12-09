@@ -10,6 +10,8 @@ pub struct HomeState {
     pub waiting: Option<String>,
     /// A running watcher has no event stream (it retries).
     pub stream_down: bool,
+    /// A watcher runs but does not respond (its heartbeat stopped).
+    pub not_responding: bool,
     version_rx: Option<Receiver<Option<String>>>,
 }
 
@@ -23,6 +25,7 @@ impl HomeState {
             available_update: None,
             waiting: None,
             stream_down: false,
+            not_responding: false,
             version_rx: Some(rx),
         }
     }
@@ -34,6 +37,7 @@ impl HomeState {
             available_update: None,
             waiting: None,
             stream_down: false,
+            not_responding: false,
             version_rx: None,
         }
     }

@@ -1,14 +1,15 @@
 use nfd2nfc_core::constants::{
-    HEARTBEAT_MAX_AGE, HEARTBEAT_PATH, LEGACY_PLIST_PATH, NFD2NFC_SERVICE_LABEL, PLIST_PATH,
-    UNCLEAN_EXITS_PATH,
+    HEARTBEAT_NOT_RESPONDING_AGE, HEARTBEAT_PATH, LEGACY_PLIST_PATH, NFD2NFC_SERVICE_LABEL,
+    PLIST_PATH, UNCLEAN_EXITS_PATH,
 };
 use nfd2nfc_core::utils::{
-    AccessWait, HeartbeatInfo, abbreviate_home_path, plist_program_path, xml_escape,
+    AccessWait, HeartbeatInfo, ProcessId, abbreviate_home_path, plist_program_path, xml_escape,
 };
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 static GUI_DOMAIN: LazyLock<String> = LazyLock::new(|| {
     // SAFETY: getuid() is always safe and never fails.
@@ -125,7 +126,7 @@ fn launch_watcher_and_confirm() -> Result<(), String> {
 pub fn confirm_watcher_started() -> Result<(), String> {
     for _ in 0..250 {
         std::thread::sleep(Duration::from_millis(20));
-        if check_heartbeat_fresh(HEARTBEAT_MAX_AGE) {
+        if watcher_state().status == WatcherStatus::Running {
             return Ok(());
         }
     }
@@ -142,21 +143,95 @@ fn unload_watcher_service() -> Result<(), String> {
     wait_for_removal(&target, &err)
 }
 
-/// Read what the running watcher reports in its heartbeat file. `None` for watchers
-/// that write an empty heartbeat (before automatic config reload existed). Call only
-/// while a watcher runs: it waits a moment when there is no heartbeat file.
-pub fn read_heartbeat_info() -> Option<HeartbeatInfo> {
-    let read = || std::fs::read_to_string(&*HEARTBEAT_PATH).ok();
-    // The watcher replaces the file atomically; retry once in case it was mid-write
-    // by an older build that truncated it first.
-    let text = match read() {
-        Some(t) if !t.is_empty() => t,
-        _ => {
-            std::thread::sleep(Duration::from_millis(20));
-            read()?
-        }
+/// Whether the watcher runs, as its heartbeat file tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatcherStatus {
+    Stopped,
+    Running,
+    /// Its process runs, but its heartbeat stopped: a stuck event loop, or a process
+    /// that gets no CPU (see `HEARTBEAT_NOT_RESPONDING_AGE`).
+    NotResponding,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatcherState {
+    pub status: WatcherStatus,
+    /// What a running watcher reports. `None` when it is stopped, or when it writes an
+    /// empty heartbeat (before automatic config reload existed).
+    pub info: Option<HeartbeatInfo>,
+}
+
+impl WatcherState {
+    /// Whether a watcher process runs, responding or not.
+    pub fn running(&self) -> bool {
+        self.status != WatcherStatus::Stopped
+    }
+}
+
+/// The watcher's state, from one read of its heartbeat file.
+pub fn watcher_state() -> WatcherState {
+    state_at(&HEARTBEAT_PATH)
+}
+
+fn state_at(path: &Path) -> WatcherState {
+    let stopped = WatcherState {
+        status: WatcherStatus::Stopped,
+        info: None,
     };
-    HeartbeatInfo::parse(&text)
+    // The mtime from the file that is read: the watcher replaces it now and then.
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return stopped;
+    };
+    let Ok(modified) = file.metadata().and_then(|m| m.modified()) else {
+        return stopped;
+    };
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() {
+        return stopped;
+    }
+    let info = HeartbeatInfo::parse(&text);
+    let status = judge(info.as_ref(), heartbeat_age(modified), ProcessId::alive);
+    WatcherState {
+        status,
+        // A file left by a process that ended says nothing about a running watcher.
+        info: info.filter(|_| status != WatcherStatus::Stopped),
+    }
+}
+
+/// How far an mtime may be ahead of the clock and still count as fresh.
+const CLOCK_SLACK: Duration = Duration::from_secs(1);
+
+/// How old the heartbeat is: `None` when it was written more than `CLOCK_SLACK` ahead
+/// of now (the clock was set back; stale until the watcher refreshes it).
+fn heartbeat_age(modified: SystemTime) -> Option<Duration> {
+    match modified.elapsed() {
+        Ok(age) => Some(age),
+        Err(e) if e.duration() <= CLOCK_SLACK => Some(Duration::ZERO),
+        Err(_) => None,
+    }
+}
+
+/// The watcher's status from its heartbeat: the text as parsed (`None`: empty or not
+/// readable as one), the file's `age`, and whether a process is `alive` (`None`: the
+/// kernel does not tell). The process tells whether it runs, however late its
+/// heartbeat is; the age only whether it responds. Without a process to ask (an older
+/// watcher publishes none, a sandboxed caller may not ask), the age alone decides.
+fn judge(
+    info: Option<&HeartbeatInfo>,
+    age: Option<Duration>,
+    alive: impl Fn(&ProcessId) -> Option<bool>,
+) -> WatcherStatus {
+    let alive = info.and_then(|i| i.process.as_ref()).and_then(alive);
+    if alive == Some(false) {
+        WatcherStatus::Stopped
+    } else if age.is_some_and(|age| age < HEARTBEAT_NOT_RESPONDING_AGE) {
+        WatcherStatus::Running
+    } else if alive == Some(true) {
+        WatcherStatus::NotResponding
+    } else {
+        // Not told whether it runs: a stopped heartbeat cannot be told from an exit.
+        WatcherStatus::Stopped
+    }
 }
 
 /// Whether the heartbeat file comes from a watcher of an older build, one that does
@@ -176,14 +251,6 @@ pub fn wait_target(wait: &AccessWait) -> String {
         AccessWait::Folder(path) => abbreviate_home_path(path),
         AccessWait::WatchFolders => "the watch folders".to_string(),
     }
-}
-
-/// Check if heartbeat file exists and was modified within max_age.
-fn check_heartbeat_fresh(max_age: Duration) -> bool {
-    std::fs::metadata(&*HEARTBEAT_PATH)
-        .and_then(|m| m.modified())
-        .map(|t| t.elapsed().is_ok_and(|e| e < max_age))
-        .unwrap_or(false)
 }
 
 /// Check if plist file exists.
@@ -400,13 +467,11 @@ fn update_plist() -> Result<bool, String> {
         if changed {
             write_plist(&content)?;
         }
-        let running = check_watcher_status();
-        // Only a running watcher's version matters (`read_heartbeat_info` waits a
-        // moment when there is no heartbeat file).
-        let running_version = running
-            .then(read_heartbeat_info)
-            .flatten()
-            .map(|info| info.version);
+        // Only a watcher that responds is reloaded here: stopping a stuck one could hold
+        // up the TUI start for `BOOTOUT_WAIT`. Restarting it is left to the user.
+        let state = watcher_state();
+        let running = state.status == WatcherStatus::Running;
+        let running_version = state.info.filter(|_| running).map(|info| info.version);
         if reload_needed(changed, running, running_version.as_deref()) {
             // `load_service` removes the running service itself. Not stopped with
             // `unload_watcher_service` first: that disables auto-start, and quitting
@@ -424,13 +489,13 @@ fn update_plist() -> Result<bool, String> {
     Ok(true)
 }
 
-/// Check if the watcher is running by verifying heartbeat file mtime is recent.
+/// Whether a watcher process runs, responding or not (see `watcher_state`).
 pub fn check_watcher_status() -> bool {
-    check_heartbeat_fresh(HEARTBEAT_MAX_AGE)
+    watcher_state().running()
 }
 
-/// Whether there is a watcher to stop or restart: one that writes its heartbeat, or a
-/// service launchd still has (a watcher that stalled, keeps crashing, or exited).
+/// Whether there is a watcher to stop or restart: one that runs (responding or not), or
+/// a service launchd still has (a watcher that keeps crashing, or exited).
 pub fn watcher_present() -> bool {
     check_watcher_status() || service_loaded(&service_target(NFD2NFC_SERVICE_LABEL))
 }
@@ -504,6 +569,105 @@ mod tests {
         let warning =
             legacy_removal_warning(Err(Error::from_raw_os_error(libc::EPERM))).expect("a warning");
         assert!(warning.contains("homebrew.mxcl.nfd2nfc.plist"), "{warning}");
+    }
+
+    #[test]
+    fn the_process_tells_whether_it_runs_and_the_age_whether_it_responds() {
+        use WatcherStatus::*;
+        let fresh = Some(Duration::from_millis(100));
+        let late = Some(HEARTBEAT_NOT_RESPONDING_AGE);
+        let ahead = None;
+        let mut info = HeartbeatInfo::parse("3.0.0\nabc\npid\t1\t2\n").unwrap();
+        let alive = |answer: Option<bool>| move |_: &ProcessId| answer;
+        for (age, running, dead, unknown) in [
+            (fresh, Running, Stopped, Running),
+            (late, NotResponding, Stopped, Stopped),
+            (ahead, NotResponding, Stopped, Stopped),
+        ] {
+            assert_eq!(judge(Some(&info), age, alive(Some(true))), running);
+            assert_eq!(judge(Some(&info), age, alive(Some(false))), dead);
+            assert_eq!(judge(Some(&info), age, alive(None)), unknown);
+        }
+        // No process published (an older watcher), or no text: the age alone.
+        info.process = None;
+        for info in [Some(&info), None] {
+            assert_eq!(judge(info, fresh, alive(Some(true))), Running);
+            assert_eq!(judge(info, late, alive(Some(true))), Stopped);
+            assert_eq!(judge(info, ahead, alive(Some(true))), Stopped);
+        }
+    }
+
+    #[test]
+    fn an_mtime_ahead_of_the_clock_is_fresh_only_within_the_slack() {
+        let now = SystemTime::now();
+        assert_eq!(
+            heartbeat_age(now + Duration::from_millis(500)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(heartbeat_age(now + Duration::from_secs(60)), None);
+        assert!(heartbeat_age(now - Duration::from_secs(2)).unwrap() >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_state_is_read_from_the_heartbeat_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heartbeat");
+        let text = |process: Option<ProcessId>| {
+            HeartbeatInfo {
+                version: "3.0.0".into(),
+                config_hash: "abc".into(),
+                process,
+                waiting: None,
+                stream_down: false,
+            }
+            .to_text()
+        };
+        let age = |secs: u64| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+        // No file.
+        let state = state_at(&path);
+        assert_eq!(
+            (state.status, state.info.is_none()),
+            (WatcherStatus::Stopped, true)
+        );
+        // This process: running, then not responding once old.
+        std::fs::write(&path, text(ProcessId::current())).unwrap();
+        let state = state_at(&path);
+        assert_eq!(state.status, WatcherStatus::Running);
+        assert_eq!(state.info.unwrap().config_hash, "abc");
+        age(60);
+        let state = state_at(&path);
+        assert_eq!(state.status, WatcherStatus::NotResponding);
+        assert!(state.info.is_some());
+        // A process that has ended: stopped at once, nothing reported.
+        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let ended = ProcessId {
+            pid: child.id() as i32,
+            start_us: 1,
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::write(&path, text(Some(ended))).unwrap();
+        let state = state_at(&path);
+        assert_eq!(
+            (state.status, state.info.is_none()),
+            (WatcherStatus::Stopped, true)
+        );
+        // An older watcher (no process line): by the age alone.
+        std::fs::write(&path, text(None)).unwrap();
+        assert_eq!(state_at(&path).status, WatcherStatus::Running);
+        age(60);
+        assert_eq!(state_at(&path).status, WatcherStatus::Stopped);
+        // An empty heartbeat (before 3.0): running while fresh, nothing reported.
+        std::fs::write(&path, "").unwrap();
+        let state = state_at(&path);
+        assert_eq!(
+            (state.status, state.info.is_none()),
+            (WatcherStatus::Running, true)
+        );
     }
 
     #[test]

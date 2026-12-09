@@ -61,12 +61,14 @@ pub fn render_header(f: &mut Frame, area: Rect, shared: &SharedState, mouse: &mu
         shared.watcher_running,
         shared.watcher_waiting,
         shared.watcher_stream_down,
+        shared.watcher_not_responding,
         &StatusLabels {
             pending_prefix: " ◐ ",
             pending_suffix: " ",
             running: " ● Running ",
             waiting: " ◐ Waiting ",
             stream_down: " ◐ Not watching (retrying) ",
+            not_responding: " ◐ Not responding ",
             stopped: " ○ Stopped ",
         },
     ));
@@ -143,6 +145,7 @@ mod tests {
             watcher_running: true,
             watcher_waiting: false,
             watcher_stream_down: false,
+            watcher_not_responding: false,
             pending_operation: None,
             current_tab: Tab::Home,
         };
@@ -168,6 +171,7 @@ mod tests {
             watcher_running: true,
             watcher_waiting: false,
             watcher_stream_down: false,
+            watcher_not_responding: false,
             pending_operation: None,
             current_tab: Tab::Home,
         };
@@ -181,5 +185,27 @@ mod tests {
         for (x, y) in (0..40).flat_map(|x| (0..2).map(move |y| (x, y))) {
             assert_eq!(mouse.key_at(x, y), None, "({x}, {y})");
         }
+    }
+
+    #[test]
+    fn header_shows_a_watcher_that_does_not_respond() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).unwrap();
+        let mut mouse = MouseState::default();
+        let shared = SharedState {
+            watcher_running: true,
+            // Not responding wins over the state line it last wrote.
+            watcher_waiting: true,
+            watcher_stream_down: false,
+            watcher_not_responding: true,
+            pending_operation: None,
+            current_tab: Tab::Home,
+        };
+        terminal
+            .draw(|f| render_header(f, f.area(), &shared, &mut mouse))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let top: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(top.contains("◐ Not responding"), "{top}");
+        assert!(!top.contains("Waiting"), "{top}");
     }
 }

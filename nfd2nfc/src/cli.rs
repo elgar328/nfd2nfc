@@ -8,7 +8,9 @@ use serde_json::json;
 use unicode_width::UnicodeWidthStr;
 
 use nfd2nfc_core::config::{self, Config, PathAction, PathEntry, PathStatus};
-use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_PATH, PLIST_PATH};
+use nfd2nfc_core::constants::{
+    CONFIG_PATH, HEARTBEAT_NOT_RESPONDING_AGE, HEARTBEAT_PATH, PLIST_PATH,
+};
 use nfd2nfc_core::normalizer::{self, NormalizationTarget, get_actual_file_name};
 use nfd2nfc_core::protect::{PatternStatus, ProtectPattern, ProtectRules};
 use nfd2nfc_core::utils::{
@@ -16,7 +18,7 @@ use nfd2nfc_core::utils::{
     current_config_hash, expand_tilde,
 };
 
-use crate::daemon_controller;
+use crate::daemon_controller::{self, WatcherStatus};
 use crate::log_service;
 use crate::version;
 use crate::{Command, ConfigAction, LogAction, ProtectAction, WatcherAction};
@@ -144,6 +146,8 @@ struct StatusReport {
     waiting: Option<AccessWait>,
     /// Running without an event stream (it retries): nothing is watched.
     stream_down: bool,
+    /// Its process runs, but its heartbeat stopped (see `WatcherStatus::NotResponding`).
+    not_responding: bool,
     binary: String,
     /// The watcher the plist runs (canonical, abbreviated), if the plist names one.
     watcher_binary: Option<String>,
@@ -167,13 +171,15 @@ impl StatusReport {
     fn gather() -> StatusReport {
         // First, so that it runs while the rest (the FDA check above all) is gathered.
         let update = start_update_check();
-        let watcher_running = daemon_controller::check_watcher_status();
         // One read for everything the heartbeat reports.
-        let heartbeat = watcher_running
-            .then(daemon_controller::read_heartbeat_info)
-            .flatten();
-        let waiting = heartbeat.as_ref().and_then(|info| info.waiting.clone());
-        let stream_down = waiting.is_none() && heartbeat.as_ref().is_some_and(|i| i.stream_down);
+        let state = daemon_controller::watcher_state();
+        let watcher_running = state.running();
+        let not_responding = state.status == WatcherStatus::NotResponding;
+        let heartbeat = state.info;
+        // The state line of a watcher that does not respond is not current.
+        let current = heartbeat.as_ref().filter(|_| !not_responding);
+        let waiting = current.and_then(|info| info.waiting.clone());
+        let stream_down = waiting.is_none() && current.is_some_and(|i| i.stream_down);
         let binary = std::env::current_exe()
             .ok()
             .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
@@ -194,6 +200,7 @@ impl StatusReport {
             watcher_running,
             waiting,
             stream_down,
+            not_responding,
             binary,
             watcher_binary,
             watcher_binary_exists,
@@ -229,6 +236,7 @@ impl StatusReport {
                 },
             })),
             "stream_down": self.stream_down,
+            "not_responding": self.not_responding,
             "version": env!("CARGO_PKG_VERSION"),
             "binary": self.binary,
             "watcher_binary": {
@@ -256,6 +264,10 @@ impl StatusReport {
     /// The text report on `out`; the plist mismatch warning goes to `err`.
     fn write_text(&self, out: &mut impl Write, err: &mut impl Write) -> std::io::Result<()> {
         let watcher = match (&self.waiting, self.watcher_running) {
+            (_, true) if self.not_responding => format!(
+                "running, not responding (no heartbeat for {} s; 'nfd2nfc watcher restart' restarts it)",
+                HEARTBEAT_NOT_RESPONDING_AGE.as_secs()
+            ),
             (Some(wait), _) => format!(
                 "running, waiting to open {} (macOS may be asking for permission)",
                 daemon_controller::wait_target(wait)
@@ -614,9 +626,15 @@ fn prepare_then(then: fn() -> Result<(), String>, what: &str) -> Result<(), Stri
 fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         WatcherAction::Start => {
-            if daemon_controller::check_watcher_status() {
-                println!("Watcher is already running.");
-                return Ok(());
+            match daemon_controller::watcher_state().status {
+                WatcherStatus::Running => {
+                    println!("Watcher is already running.");
+                    return Ok(());
+                }
+                WatcherStatus::NotResponding => {
+                    return Err("Watcher is running but not responding; restart it with 'nfd2nfc watcher restart'.".into());
+                }
+                WatcherStatus::Stopped => {}
             }
             prepare_then(daemon_controller::try_start_watcher, "start")?;
             println!("Watcher started.");
@@ -631,8 +649,8 @@ fn cmd_watcher(action: WatcherAction) -> Result<(), Box<dyn std::error::Error>> 
             println!("Watcher stopped.");
         }
         WatcherAction::Restart => {
-            // A watcher launchd still has but without a heartbeat (stalled, or
-            // crashing) is restarted too, as `watcher stop` would stop it.
+            // A watcher that does not respond, or one launchd still has but without a
+            // heartbeat (crashing), is restarted too, as `watcher stop` would stop it.
             if !daemon_controller::watcher_present() {
                 prepare_then(daemon_controller::try_start_watcher, "start")?;
                 println!("Watcher started.");
@@ -1774,6 +1792,7 @@ mod tests {
             watcher_running: true,
             waiting: None,
             stream_down: false,
+            not_responding: false,
             binary: "/opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc".to_string(),
             watcher_binary: Some("/opt/homebrew/Cellar/nfd2nfc/3.0.0/bin/nfd2nfc-watcher".into()),
             watcher_binary_exists: true,
@@ -1875,6 +1894,13 @@ Update:           up to date
         assert!(out.ends_with("\nUpdate:           unknown\n"), "{out}");
         assert_eq!(err, "");
 
+        // Not responding wins over any state line.
+        r.not_responding = true;
+        let (out, _) = text(&r);
+        assert!(out.starts_with("Watcher:          running, not responding (no heartbeat for 5 s; 'nfd2nfc watcher restart' restarts it)\n"), "{out}");
+        assert_eq!(r.to_json()["not_responding"], true);
+
+        r.not_responding = false;
         r.watcher_running = false;
         r.waiting = None;
         r.watcher_binary = None;
@@ -1897,6 +1923,7 @@ Update:           up to date
                 "watcher",
                 "waiting_to_open",
                 "stream_down",
+                "not_responding",
                 "version",
                 "binary",
                 "watcher_binary",
@@ -2027,6 +2054,7 @@ Update:           up to date
         let info = |hash: &str| HeartbeatInfo {
             version: "3.0.0".to_string(),
             config_hash: hash.to_string(),
+            process: None,
             waiting: None,
             stream_down: false,
         };
