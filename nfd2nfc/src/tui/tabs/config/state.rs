@@ -89,8 +89,10 @@ pub struct ConfigState {
     /// the table may have scrolled under the pointer since (the description box
     /// grows with the selection).
     pub clicked_pattern: Option<ItemKey>,
-    /// The file's stamp when the lists were last reloaded from it.
-    reload_stamp: Option<FileStamp>,
+    /// The file's stamp when the lists were last reloaded from it (`Some(None)`:
+    /// there was no file), or `None` when not known (not loaded from the file, or
+    /// written or read since by a save or cancel): the next check reloads them.
+    reload_stamp: Option<Option<FileStamp>>,
     status_refresh_timer: TickTimer,
     config_reload_timer: TickTimer,
 }
@@ -129,7 +131,7 @@ impl ConfigState {
         let stamp = FileStamp::of(path);
         let (config, err) = load_config_from(path);
         let mut state = Self::from_config(config);
-        state.reload_stamp = stamp;
+        state.reload_stamp = Some(stamp);
         (state, err)
     }
 
@@ -373,6 +375,8 @@ impl ConfigState {
         }
         let view = self.view;
         self.replace_lists(file, view == ConfigView::Paths, view == ConfigView::Protect);
+        // The file was read without its stamp: check it again next time.
+        self.reload_stamp = None;
         Ok(())
     }
 
@@ -385,10 +389,10 @@ impl ConfigState {
         // Taken before reading, so that a change during the read is seen next time.
         // A file that cannot be read is tried again only once it changes.
         let stamp = FileStamp::of(path);
-        if stamp == self.reload_stamp {
+        if self.reload_stamp == Some(stamp) {
             return false;
         }
-        self.reload_stamp = stamp;
+        self.reload_stamp = Some(stamp);
         let (file, err) = load_config_from(path);
         if err.is_some() {
             return false;
@@ -454,6 +458,9 @@ impl ConfigState {
         if save_all || self.view == ConfigView::Protect {
             self.protect_changed = false;
         }
+        // The file is new: check it again next time, even if there was none before
+        // and it is removed again by then.
+        self.reload_stamp = None;
         Ok(if save_all {
             "Config"
         } else {
@@ -648,6 +655,29 @@ mod tests {
         assert!(editing.config.paths.is_empty());
         assert!(editing.config.protect.iter().any(|p| p.raw == "*.bundle"));
         assert!(editing.protect_changed);
+    }
+
+    /// Started without a file, then saved: removing the file before any check is
+    /// still noticed.
+    #[test]
+    fn a_file_removed_right_after_the_first_save_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        let path = dir.path().join("config.toml");
+        let (mut state, err) = ConfigState::load_from(&path);
+        assert!(err.is_none());
+        state
+            .config
+            .paths
+            .push(PathEntry::new(watched, PathAction::Watch));
+        state.paths_changed = true;
+        state.save_current_view_at(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        state.shown_at(&path);
+        assert!(state.config.paths.is_empty());
+        assert!(!state.reload_unchanged_at(&path), "checked once");
     }
 
     #[test]
