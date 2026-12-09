@@ -42,8 +42,12 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::MissedTickBehavior;
 
-/// Maximum number of concurrent file event handler tasks.
-const MAX_CONCURRENT_TASKS: usize = 200;
+/// Conversions running at once. Each keeps one blocking thread busy while it runs, so
+/// this bounds the blocking threads conversions keep busy. The blocking pool itself is
+/// not capped: the heartbeat, the binary watchdog and config reads use it too and must
+/// never wait behind conversions. Local volumes convert as fast with a few; more keep
+/// a slow (network) volume busy.
+const MAX_CONCURRENT_TASKS: usize = 64;
 
 /// Debounce window for deduplicating events on the same path.
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(50);
@@ -407,7 +411,7 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
 
     let handling = Handling {
         queue: queue.clone(),
-        // Limit the number of concurrently executing tasks using a semaphore.
+        // Conversions at once (see `MAX_CONCURRENT_TASKS`).
         semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
         in_flight: Arc::new(AtomicUsize::new(0)),
         dirty: active.dirty.clone(),

@@ -6,7 +6,6 @@ use nfd2nfc_core::normalizer::{
 use nfd2nfc_core::scan::RulesCell;
 use nfd2nfc_core::utils::abbreviate_home_path;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// What happened to one event path.
 #[derive(Debug, PartialEq, Eq)]
@@ -20,12 +19,11 @@ pub enum Handled {
     Gone,
 }
 
-async fn get_actual_name(path: &Path) -> Result<String, Handled> {
-    let p = path.to_path_buf();
-    match tokio::task::spawn_blocking(move || get_actual_file_name(&p)).await {
-        Ok(Ok(name)) => Ok(name),
-        Ok(Err(e)) if e.is_gone() => Err(Handled::Gone),
-        Ok(Err(e)) => {
+fn get_actual_name(path: &Path) -> Result<String, Handled> {
+    match get_actual_file_name(path) {
+        Ok(name) => Ok(name),
+        Err(e) if e.is_gone() => Err(Handled::Gone),
+        Err(e) => {
             error!(
                 "Failed to get file name: {} — {}",
                 abbreviate_home_path(path),
@@ -33,17 +31,15 @@ async fn get_actual_name(path: &Path) -> Result<String, Handled> {
             );
             Err(Handled::Unchanged { failed: true })
         }
-        Err(e) => {
-            error!("Task join error: {}", e);
-            Err(Handled::Unchanged { failed: true })
-        }
     }
 }
 
 /// Convert the name at `path` to NFC if it is stored in another form and the rules
 /// in effect right before the rename still allow it.
-pub async fn handle_event(path: PathBuf, rules: Arc<RulesCell>) -> Handled {
-    let actual_name = match get_actual_name(&path).await {
+///
+/// Blocking (file system calls): run it off the async workers.
+pub fn handle_event(path: &Path, rules: &RulesCell) -> Handled {
+    let actual_name = match get_actual_name(path) {
         Ok(name) => name,
         Err(handled) => return handled,
     };
@@ -57,16 +53,11 @@ pub async fn handle_event(path: PathBuf, rules: Arc<RulesCell>) -> Handled {
     // The rules are checked on the stored name too: entries are compared byte by
     // byte, and the event may name the item in another form or letter case.
     let actual_path = path.with_file_name(&actual_name);
-    let outcome = tokio::task::spawn_blocking(move || {
-        let (_, now) = rules.snapshot();
-        config::should_convert_on_disk(&actual_path, now.entries(), now.protect())
-            .then(|| rename_checked(&actual_path, &nfc_name))
-    })
-    .await
-    .unwrap_or_else(|e| Some(RenameOutcome::Failed(std::io::Error::other(e.to_string()))));
-    let Some(outcome) = outcome else {
+    let (_, now) = rules.snapshot();
+    if !config::should_convert_on_disk(&actual_path, now.entries(), now.protect()) {
         return Handled::Unchanged { failed: false };
-    };
+    }
+    let outcome = rename_checked(&actual_path, &nfc_name);
 
     match outcome {
         RenameOutcome::Renamed(new_path) => {
@@ -78,7 +69,7 @@ pub async fn handle_event(path: PathBuf, rules: Arc<RulesCell>) -> Handled {
         RenameOutcome::Failed(e) => {
             error!(
                 "Failed to convert {} to NFC: {}",
-                abbreviate_home_path(&path),
+                abbreviate_home_path(path),
                 e
             );
             Handled::Unchanged { failed: true }
@@ -94,8 +85,8 @@ mod tests {
     use nfd2nfc_core::scan::ScanRules;
     use std::os::unix::fs::MetadataExt;
 
-    #[tokio::test]
-    async fn a_nested_entry_folder_is_kept_whatever_form_the_event_uses() {
+    #[test]
+    fn a_nested_entry_folder_is_kept_whatever_form_the_event_uses() {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = std::fs::canonicalize(temp.path()).unwrap();
         // NFD: e + dot below + circumflex.
@@ -110,7 +101,7 @@ mod tests {
         let rules = ScanRules::from_parts(vec![entry(&dir), entry(&nested)], ProtectRules::empty());
         // The same name in a mixed form (neither NFC nor NFD), which APFS resolves.
         let event = dir.join("\u{1EB9}\u{302}");
-        let handled = handle_event(event, Arc::new(RulesCell::new(rules))).await;
+        let handled = handle_event(&event, &RulesCell::new(rules));
         assert_eq!(handled, Handled::Unchanged { failed: false });
         let names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()

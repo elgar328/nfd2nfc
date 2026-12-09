@@ -8,6 +8,7 @@ use log::{debug, warn};
 use nfd2nfc_core::config;
 use nfd2nfc_core::scan::ScanRules;
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -126,7 +127,7 @@ pub(super) async fn off_workers<T: Send + 'static>(f: impl FnOnce() -> T + Send 
 /// What event handling needs besides the rules.
 pub(crate) struct Handling {
     pub queue: ScanQueue,
-    /// Conversions running at once.
+    /// Conversions running at once (see `MAX_CONCURRENT_TASKS` in watcher.rs).
     pub semaphore: Arc<Semaphore>,
     pub in_flight: Arc<AtomicUsize>,
     pub dirty: Arc<AtomicBool>,
@@ -254,30 +255,37 @@ fn process_path(path: PathBuf, flags: u32, rules: &ScanRules, h: &Handling) -> N
         let dirty = h.dirty.clone();
         let in_flight = InFlight::new(h);
         spawn(async move {
+            // Held until this task ends, after the blocking call below returned.
             let _permit = sem.acquire_owned().await.unwrap();
-            // The rules are checked again right before renaming: they may have
-            // changed while this task waited.
-            let handled = handler::handle_event(path.clone(), queue.rules().clone()).await;
-            if let Handled::Unchanged { failed: true } = handled {
-                mark_dirty(&dirty, "a name could not be converted");
-            }
-            if scan_inside {
-                let queue = queue.clone();
-                let arrived = match handled {
-                    Handled::Renamed(new) => Some(new),
-                    // Not renamed (e.g. skipped): its contents still need a look.
-                    Handled::Unchanged { .. } => Some(path),
-                    Handled::Gone => None,
-                };
-                if let Some(dir) = arrived {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        queue.request_arrival(dir, created_only)
-                    })
-                    .await;
+            // One blocking call per conversion, so a conversion keeps one blocking
+            // thread busy (see `MAX_CONCURRENT_TASKS`). A panic in a later step leaves
+            // `in_flight` unfinished, which marks the run dirty.
+            let _ = tokio::task::spawn_blocking(move || {
+                // The rules are checked again right before renaming: they may have
+                // changed while this task waited. A panic (logged by the panic hook)
+                // counts as a failed conversion, so the steps below still run.
+                let handled = catch_unwind(AssertUnwindSafe(|| {
+                    handler::handle_event(&path, queue.rules())
+                }))
+                .unwrap_or(Handled::Unchanged { failed: true });
+                if let Handled::Unchanged { failed: true } = handled {
+                    mark_dirty(&dirty, "a name could not be converted");
                 }
-            }
-            drop(queued);
-            in_flight.done();
+                if scan_inside {
+                    let arrived = match handled {
+                        Handled::Renamed(new) => Some(new),
+                        // Not renamed (e.g. skipped): its contents still need a look.
+                        Handled::Unchanged { .. } => Some(path),
+                        Handled::Gone => None,
+                    };
+                    if let Some(dir) = arrived {
+                        queue.request_arrival(dir, created_only);
+                    }
+                }
+                drop(queued);
+                in_flight.done();
+            })
+            .await;
         });
         Next::Nothing
     } else if scan_inside {
@@ -457,6 +465,36 @@ mod tests {
         }
         assert_eq!(h.backlog.queued.load(Ordering::Acquire), 0);
         assert!(!h.dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn conversions_give_back_their_permit() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        // One permit: the second conversion runs only once the first gave it back.
+        let h = watching(&dir);
+        let (_, rules) = h.queue.rules().snapshot();
+        for name in ["\u{1100}\u{1161}.txt", "\u{1102}\u{1161}.txt"] {
+            assert_eq!(
+                process_path(dir.join(name), CREATED, &rules, &h),
+                Next::Nothing
+            );
+        }
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.in_flight.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(h.backlog.queued.load(Ordering::Acquire), 0);
+        assert!(!h.dirty.load(Ordering::Acquire));
+        // Given back when the task ends, right after its count dropped.
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            h.semaphore.clone().acquire_owned(),
+        )
+        .await;
+        assert!(permit.is_ok_and(|p| p.is_ok()));
     }
 
     #[test]
