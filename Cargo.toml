@@ -11,9 +11,11 @@ lto = "fat"
 codegen-units = 1
 
 # `cargo build --profile profiling`: release with symbols, for `sample` and the like.
+# Line tables let `sample` show file:line, inlined code included.
 [profile.profiling]
 inherits = "release"
 strip = false
+debug = "line-tables-only"
 
 [workspace.package]
 version = "3.0.3-dev"
