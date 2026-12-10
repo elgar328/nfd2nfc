@@ -119,6 +119,7 @@ pub(crate) struct Loaded {
     pub text: Option<String>,
     /// Hash published in the heartbeat when this config is applied.
     pub hash: String,
+    /// Why the file could not be used, on one line for the log (`ConfigError::describe`).
     pub error: Option<String>,
 }
 
@@ -134,7 +135,7 @@ pub(crate) fn load_config_file(path: &Path) -> Loaded {
             config: Config::default(),
             text: None,
             hash: CONFIG_HASH_INVALID.to_string(),
-            error: Some(e.to_string()),
+            error: Some(config::ConfigError::Io(e).describe()),
         },
         Ok(text) => match config::parse_config_text(&text) {
             Ok((config, _)) => Loaded {
@@ -147,7 +148,7 @@ pub(crate) fn load_config_file(path: &Path) -> Loaded {
                 config: Config::default(),
                 hash: CONFIG_HASH_INVALID.to_string(),
                 text: Some(text),
-                error: Some(e.to_string()),
+                error: Some(e.describe()),
             },
         },
     }
@@ -1233,5 +1234,20 @@ mod tests {
             vec![PathBuf::from("/w/a/b"), PathBuf::from("/w/a")]
         );
         assert!(ancestors_below_root(Path::new("/elsewhere/x"), &rules).is_empty());
+    }
+
+    #[test]
+    fn config_errors_are_one_line() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "config_version = 3\n\n[[paths]]\npath = /Users/me\n").unwrap();
+        let error = load_config_file(&path).error.unwrap();
+        assert!(!error.contains('\n'), "{error}");
+        assert!(error.contains("line 4, column 8"), "{error}");
+
+        // A folder in place of the file cannot be read.
+        let error = load_config_file(temp.path()).error.unwrap();
+        assert!(!error.contains('\n'), "{error}");
+        assert!(error.starts_with("Failed to read config file ("), "{error}");
     }
 }
