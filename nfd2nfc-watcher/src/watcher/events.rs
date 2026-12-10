@@ -195,7 +195,8 @@ pub(super) enum Next {
 pub(super) fn handle_pending(pending: &mut Pending, rules: &ScanRules, h: &Handling) {
     let mut checks = Vec::new();
     let mut overflowed = false;
-    for (path, flags) in pending.drain() {
+    // Taken whole: `drain()` would keep a burst's capacity for good.
+    for (path, flags) in std::mem::take(pending) {
         match process_path(path, flags, rules, h) {
             Next::Nothing => {}
             Next::Arrival((path, created_only)) => checks.push(Check::Arrival(path, created_only)),
