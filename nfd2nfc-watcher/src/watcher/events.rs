@@ -208,7 +208,7 @@ pub(super) fn handle_pending(pending: &mut Pending, rules: &ScanRules, h: &Handl
     }
     if overflowed && h.backlog.should_warn() {
         warn!(
-            "More than {} names to convert at once; rescanning their folders instead.",
+            "More than {} names to convert at once; rescanning their folders instead...",
             MAX_QUEUED
         );
     }

@@ -406,16 +406,16 @@ fn warn_volume(volume: &VolumeKey, kind: VolumeKind) {
     match kind {
         VolumeKind::Normal => {}
         VolumeKind::Hfs => warn!(
-            "{mount} ({fstype}) is an HFS+ volume, which always stores names decomposed. \
-             Names on this volume are not converted."
+            "{mount} ({fstype}) is an HFS+ volume, which always stores names decomposed; \
+             names on this volume are not converted"
         ),
         VolumeKind::CaseSensitive => warn!(
             "{mount} ({fstype}) is a case-sensitive APFS volume, which keeps names in the \
-             form they were created in. Names on this volume are not converted."
+             form they were created in; names on this volume are not converted"
         ),
         VolumeKind::NotKept => warn!(
             "{mount} ({fstype}) does not keep a name changed between NFC and NFD, so names \
-             on it are left as they are."
+             on it are left as they are"
         ),
     }
 }
@@ -490,7 +490,7 @@ fn learn_not_kept(volume: &Volume, key: RenameKey) {
         let form = if nfc { "NFC" } else { "NFD" };
         warn!(
             "{mount} ({}) does not keep a name changed to {form}, so such names on it are \
-             left as they are.",
+             left as they are",
             volume.key.fstype
         );
     }

@@ -784,7 +784,7 @@ fn compact(state: &mut State, lane: usize, rules: &ScanRules) {
         }
     }
     warn!(
-        "Too many folders to scan at once ({}); merged them into larger scans.",
+        "Too many folders to scan at once ({}); merged them into larger scans",
         before
     );
 }
@@ -814,12 +814,12 @@ fn log_result(kind: Kind, dir: &Path, stats: &ScanStats) {
     }
     if let Some((path, err)) = &stats.first_error {
         let hint = if stats.permission_errors > 0 {
-            " Grant Full Disk Access to nfd2nfc-watcher if folders are not readable."
+            "; grant Full Disk Access to nfd2nfc-watcher if folders are not readable"
         } else {
             ""
         };
         warn!(
-            "Scan of {}: {} error(s), first: {} — {}.{}",
+            "Scan of {}: {} error(s), first: {} — {}{}",
             where_,
             stats.errors,
             abbreviate_home_path(path),
@@ -937,7 +937,7 @@ fn dropped_inside_exclude(path: &Path, rules: &ScanRules) -> bool {
 pub fn dropped_jobs(path: &Path, rules: &ScanRules) -> Vec<ScanJob> {
     if dropped_inside_exclude(path, rules) {
         debug!(
-            "Events were dropped at {}, inside an exclude; nothing to rescan.",
+            "Events were dropped at {}, inside an exclude; nothing to rescan",
             abbreviate_home_path(path)
         );
         return Vec::new();
@@ -949,7 +949,7 @@ pub fn dropped_jobs(path: &Path, rules: &ScanRules) -> Vec<ScanJob> {
         .any(|e| path.starts_with(&e.canonical) || e.canonical.starts_with(&path));
     if !related {
         warn!(
-            "Events were dropped at {}, outside the watch paths. Rescanning watch paths.",
+            "Events were dropped at {}, outside the watch paths; rescanning watch paths...",
             abbreviate_home_path(&path)
         );
         return rules.startup_jobs();

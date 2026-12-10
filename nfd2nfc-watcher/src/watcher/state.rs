@@ -52,13 +52,13 @@ pub(super) fn log_watch_summary(event: &str, entries: &[ActiveEntry]) {
     let count = |a: PathAction| entries.iter().filter(|e| e.action == a).count();
     if entries.is_empty() {
         info!(
-            "nfd2nfc-watcher v{} {}. No paths configured.",
+            "nfd2nfc-watcher v{} {}; no paths configured",
             env!("CARGO_PKG_VERSION"),
             event
         );
     } else {
         info!(
-            "nfd2nfc-watcher v{} {}. Paths: {} watch, {} top-level, {} excluded.",
+            "nfd2nfc-watcher v{} {}; paths: {} watch, {} top-level, {} excluded",
             env!("CARGO_PKG_VERSION"),
             event,
             count(PathAction::Watch),
@@ -98,7 +98,7 @@ fn begin_startup_scan() -> bool {
     let n = read_unfinished_starts();
     if n >= 2 {
         warn!(
-            "Skipping the startup scan: the last {} starts ended before it finished.",
+            "Skipping the startup scan: the last {} starts ended before it finished",
             n
         );
         write_unfinished_starts(0);
@@ -372,7 +372,7 @@ pub(super) fn abort_replay(
         return;
     }
     warn!(
-        "Not using the change history ({}). Scanning watch paths.",
+        "Not using the change history ({}); scanning watch paths...",
         reason
     );
     mark_dirty(&active.dirty, "the history replay did not finish");
@@ -390,7 +390,7 @@ pub(super) fn abort_replay(
             }
             Err(e) => {
                 error!(
-                    "Failed to restart the file system event stream: {}. Not watching; retrying.",
+                    "Failed to restart the file system event stream: {}; not watching, retrying...",
                     e
                 );
                 // The old stream would go on replaying the history given up on.
@@ -473,7 +473,7 @@ fn replace_stream(
             }
             // Not said when no paths are left to watch (the config summary says so).
             if std::mem::take(&mut active.stream_failed) && !roots.is_empty() {
-                info!("The file system event stream watches the configured paths again.");
+                info!("The file system event stream watches the configured paths again");
                 rescan_unwatched_roots(&roots, &active.roots, queue);
             }
             active.roots = roots;
@@ -487,14 +487,14 @@ fn replace_stream(
                 // not watching, like after `stream_down` (the roots are already empty).
                 if first {
                     error!(
-                        "Failed to start the file system event stream: {}. Not watching; retrying.",
+                        "Failed to start the file system event stream: {}; not watching, retrying...",
                         e
                     );
                 }
                 set_stream_down(true);
             } else if first {
                 error!(
-                    "Failed to update the file system event stream: {}. Retrying.",
+                    "Failed to update the file system event stream: {}; retrying...",
                     e
                 );
             }
@@ -631,7 +631,7 @@ pub(super) fn check_ids_wrapped(active: &Active, queue: &ScanQueue) {
 
 /// Event ids wrapped around: mark the run dirty and rescan every watch path.
 fn rescan_after_wrap(active: &Active, queue: &ScanQueue) {
-    warn!("File system event ids wrapped around. Rescanning watch paths.");
+    warn!("File system event ids wrapped around; rescanning watch paths...");
     mark_dirty(&active.dirty, "event ids wrapped around");
     let (_, rules) = queue.rules().snapshot();
     for job in rescan_jobs(None, &rules) {

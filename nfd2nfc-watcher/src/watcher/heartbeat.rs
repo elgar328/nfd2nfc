@@ -197,12 +197,12 @@ pub(super) fn spawn_heartbeat_task(
                 last_ticks = ticks;
                 last_move = Instant::now();
                 if std::mem::take(&mut stalled) {
-                    info!("The event loop is running again.");
+                    info!("The event loop is running again");
                 }
             } else if !stalled && last_move.elapsed() > LOOP_STALL {
                 stalled = true;
                 warn!(
-                    "The event loop has not run for {}s. The heartbeat stops until it does.",
+                    "The event loop has not run for {}s; the heartbeat stops until it does",
                     LOOP_STALL.as_secs()
                 );
             }
@@ -256,13 +256,13 @@ impl Beat {
             match written {
                 Ok(()) => {
                     if std::mem::take(&mut self.write_failing) {
-                        info!("The heartbeat file is written again.");
+                        info!("The heartbeat file is written again");
                     }
                 }
                 Err(e) => {
                     if !std::mem::replace(&mut self.write_failing, true) {
                         warn!(
-                            "Cannot write the heartbeat file ({}). The watcher shows as not responding until it can.",
+                            "Cannot write the heartbeat file ({}); the watcher shows as not responding until it can",
                             e
                         );
                     }

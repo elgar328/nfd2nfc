@@ -50,8 +50,8 @@ pub(crate) fn check_at_start() {
         write_times(&times);
         if too_many(&times, now) {
             error!(
-                "The watcher stopped after {} failures within {} minutes. Run \
-                 `nfd2nfc watcher restart` to start it again.",
+                "The watcher stopped after {} failures within {} minutes; run \
+                 `nfd2nfc watcher restart` to start it again",
                 MAX_UNCLEAN,
                 WINDOW.as_secs() / 60
             );

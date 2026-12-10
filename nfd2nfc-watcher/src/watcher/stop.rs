@@ -95,7 +95,7 @@ async fn save_on_stop(
     // Saving needs an idle queue, and the startup scan takes far longer than the
     // drain timeout: waiting for it would only delay the stop.
     if h.queue.startup_pending() {
-        debug!("Not saving the change history position: the startup scan has not finished.");
+        debug!("Not saving the change history position: the startup scan has not finished");
         resume::discard();
         return;
     }
@@ -103,7 +103,7 @@ async fn save_on_stop(
     loop {
         // Events were lost: there is no point in waiting.
         if sink.overflow.load(Ordering::Acquire) {
-            debug!("Not saving the change history position: events were dropped.");
+            debug!("Not saving the change history position: events were dropped");
             resume::discard();
             return;
         }
@@ -118,13 +118,13 @@ async fn save_on_stop(
         }
         handle_pending(pending, &rules, h);
         if active.dirty.load(Ordering::Acquire) || h.queue.dirty() {
-            debug!("Not saving the change history position: something went wrong.");
+            debug!("Not saving the change history position: something went wrong");
             resume::discard();
             return;
         }
         if let Some(state) = resume_state(active, h, rx, pending, sink) {
             match resume::save(&state) {
-                Ok(()) => debug!("Saved the change history position for the next start."),
+                Ok(()) => debug!("Saved the change history position for the next start"),
                 Err(e) => {
                     warn!("Failed to save the change history position: {}", e);
                     resume::discard();
@@ -133,7 +133,7 @@ async fn save_on_stop(
             return;
         }
         if Instant::now() >= deadline {
-            debug!("Not saving the change history position: work was still pending.");
+            debug!("Not saving the change history position: work was still pending");
             resume::discard();
             return;
         }

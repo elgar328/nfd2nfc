@@ -108,14 +108,14 @@ pub(super) fn probe(roots: &[Root], known: &[Root], on_loop: bool) {
         let shown_path = abbreviate_home_path(&root.path);
         let waited = started.elapsed();
         if waited >= SHOW_AFTER {
-            info!("Waited {} s to open {}.", waited.as_secs(), shown_path);
+            info!("Waited {} s to open {}", waited.as_secs(), shown_path);
         }
         let Err(e) = result else { continue };
         match e.raw_os_error() {
             Some(libc::ENOENT) | Some(libc::ENOTDIR) => {}
             Some(libc::EPERM) if report_once(&root.path) => warn!(
-                "No access to {} ({}). Allow it in System Settings > Privacy & Security \
-                 (Files and Folders or Full Disk Access), then restart the watcher.",
+                "No access to {} ({}); allow it in System Settings > Privacy & Security \
+                 (Files and Folders or Full Disk Access), then restart the watcher",
                 shown_path, e
             ),
             Some(libc::EPERM) => {}

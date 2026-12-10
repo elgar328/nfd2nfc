@@ -531,7 +531,7 @@ pub fn note_kept_folder(path: &Path) {
     let mut reported = KEPT_REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     if reported.len() < 10_000 && reported.insert(path.to_path_buf()) {
         log::info!(
-            "Kept the name of {}: it contains a watch or exclude path. Rename it yourself and update the path if you want it converted.",
+            "Kept the name of {}: it contains a watch or exclude path; rename it yourself and update the path if you want it converted",
             crate::utils::abbreviate_home_path(path)
         );
     }

@@ -117,7 +117,7 @@ async fn or_stop<T>(
     let result = tokio::select! {
         result = task => result,
         _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
-            info!("Stopping.");
+            info!("Stopping...");
             stop_heartbeat(heartbeat);
             restarts::clean_stop();
             std::process::exit(crate::exit_code::STOP);
@@ -134,7 +134,7 @@ async fn or_stop<T>(
 fn housekeeping(active: &mut Active, queue: &ScanQueue, sink: &Sink) {
     loop_tick();
     if sink.overflow.swap(false, Ordering::AcqRel) {
-        warn!("Too many file system events at once. Rescanning watch paths.");
+        warn!("Too many file system events at once; rescanning watch paths...");
         mark_dirty(&active.dirty, "file system events were dropped");
         abort_replay(active, queue, sink, "too many events at once", true);
         let (_, rules) = queue.rules().snapshot();
@@ -214,7 +214,7 @@ fn task_failed(task: &str, e: JoinError, heartbeat: &Mutex<String>) -> ! {
 /// Something the watcher cannot run without failed: exit with an error so the
 /// service is started again (this counts toward the restart budget).
 fn exit_fatal(what: &str, heartbeat: &Mutex<String>) -> ! {
-    error!("{what}. Exiting so launchd starts it again.");
+    error!("{what}; exiting so launchd starts it again...");
     stop_heartbeat(heartbeat);
     resume::discard();
     std::process::exit(crate::exit_code::FATAL);
@@ -284,7 +284,7 @@ async fn setup(
     let since = match resume::plan_resume(saved.as_ref(), &now) {
         Ok(id) => Some(id),
         Err(reason) => {
-            debug!("Full startup scan: {}.", reason);
+            debug!("Full startup scan: {}", reason);
             None
         }
     };
@@ -306,7 +306,7 @@ async fn setup(
     // the revalidate tick starts one (see `stream_down`).
     let (stream, stream_error) = match started {
         Some(Ok(stream)) => {
-            debug!("File system event stream started.");
+            debug!("File system event stream started");
             log_watch_summary("started", &entries);
             (stream, None)
         }
@@ -342,7 +342,7 @@ async fn setup(
     };
     if let Some(e) = stream_error {
         error!(
-            "Failed to start the file system event stream: {}. Not watching; retrying every {} s.",
+            "Failed to start the file system event stream: {}; not watching, retrying every {} s...",
             e,
             REVALIDATE_INTERVAL.as_secs()
         );
@@ -350,7 +350,7 @@ async fn setup(
     }
     match (since, &saved) {
         (Some(_), Some(state)) => {
-            info!("Resuming from the change history of the last run.");
+            info!("Resuming from the change history of the last run...");
             active.replay = Some(Replay {
                 started: Instant::now(),
             });
@@ -477,13 +477,13 @@ pub(crate) async fn start_watcher(loaded: Loaded, stamp: ConfigStamp) {
                 handle_background(&mut active, result, &ctx);
             }
             _ = async { sigterm.as_mut().unwrap().recv().await }, if sigterm.is_some() => {
-                info!("Stopping.");
+                info!("Stopping...");
                 shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
                 std::process::exit(crate::exit_code::STOP);
             }
             (name, e) = tasks.failure() => task_failed(name, e, &heartbeat),
             _ = binary_replaced.notified() => {
-                info!("The watcher binary was replaced. Restarting with the new one.");
+                info!("The watcher binary was replaced; restarting with the new one...");
                 shut_down(&heartbeat, &active, &handling, &mut rx, &mut pending, &sink).await;
                 binary::restart(sigterm.as_mut()).await;
             }

@@ -153,7 +153,7 @@ pub(super) fn spawn_binary_watchdog(
             match check.check(ExeStamp::read(path), Instant::now()) {
                 Verdict::Keep => {}
                 Verdict::Removed => {
-                    info!("Binary removed. Cleaning up plist and exiting.");
+                    info!("Binary removed; cleaning up plist and exiting...");
                     stop_heartbeat(&heartbeat);
                     removed(path);
                 }
@@ -218,11 +218,11 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
             Ok(Some(()))
         )
     {
-        info!("Stopping.");
+        info!("Stopping...");
         std::process::exit(exit_code::STOP);
     }
     let Some(path) = exe::path() else {
-        error!("Could not restart with the new binary: its path is unknown. Stopping.");
+        error!("Could not restart with the new binary: its path is unknown; stopping...");
         std::process::exit(exit_code::STOP);
     };
     for round in 1..=EXEC_ROUNDS {
@@ -242,17 +242,17 @@ pub(super) async fn restart(sigterm: Option<&mut Signal>) -> ! {
         // Gone: given the same time to come back as the watchdog gives it (a
         // reinstall moves it aside), then taken as removed.
         if !comes_back(path).await {
-            info!("Binary removed. Cleaning up plist and exiting.");
+            info!("Binary removed; cleaning up plist and exiting...");
             removed(path);
         }
         if round < EXEC_ROUNDS {
-            info!("The new binary is back. Trying again to start it.");
+            info!("The new binary is back; trying again to start it...");
         } else {
             // Back after the last round: one last try before launchd takes over.
             warn!("Could not start the new binary: {}", exec_new(path));
         }
     }
-    error!("Could not restart with the new binary. Exiting so launchd starts it again.");
+    error!("Could not restart with the new binary; exiting so launchd starts it again...");
     // Stopping cleared the marker; this end counts towards the restart budget.
     restarts::mark_running();
     std::process::exit(exit_code::RETRY_LATER);

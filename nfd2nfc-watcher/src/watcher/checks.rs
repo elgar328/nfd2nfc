@@ -138,7 +138,7 @@ impl FolderChecks {
             && self.should_warn()
         {
             warn!(
-                "Folder checks are falling behind (more than {} waiting); rescanning {} instead.",
+                "Folder checks are falling behind (more than {} waiting); rescanning {} instead...",
                 MAX_WAITING,
                 abbreviate_home_path(&root)
             );

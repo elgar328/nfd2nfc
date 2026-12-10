@@ -96,7 +96,7 @@ fn main() {
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(e) => {
-            error!("Cannot start the async runtime ({e}).");
+            error!("Cannot start the async runtime ({e})");
             std::process::exit(exit_code::FATAL);
         }
     };
