@@ -5,7 +5,8 @@
 //! before a rename). It is built to stay cheap on large trees:
 //! - one thread, depth-first, no parallelism;
 //! - a file whose name is already NFC costs nothing beyond reading the directory
-//!   (its type comes from readdir), and most names are ASCII;
+//!   (its type comes from readdir) and is not kept in memory, and most names are
+//!   ASCII;
 //! - protected and excluded folders are skipped with everything inside them;
 //! - path patterns are only compared while one can still match below a folder.
 //!
@@ -13,13 +14,13 @@
 //! changing a directory while iterating it is unspecified.
 
 use crate::config::{ActiveEntry, Config, PathAction, contains_entry, entry_for_children};
-use crate::dirread::{DirItem, DirRead, SF_DATALESS, read_dir_checked};
+use crate::dirread::{DirItem, DirRead, SF_DATALESS, read_dir_checked_keeping};
 use crate::normalizer::{NormalizationTarget, RenameOutcome, rename_checked, stored_path};
 use crate::protect::{ProtectRules, norm, path_key};
 use crate::utils::abbreviate_home_path;
 use log::info;
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::MetadataExt;
@@ -190,6 +191,7 @@ pub struct ScanOptions {
 #[derive(Debug, Default, Clone)]
 pub struct ScanStats {
     pub dirs: u64,
+    /// Every item in the folders read, including those not kept for a closer look.
     pub entries: u64,
     /// NFD names found that the rules allow converting (renamed, or counted in a dry run).
     pub converted: u64,
@@ -263,7 +265,7 @@ struct Start {
 
 /// Check, under `rules`, whether the items inside `dir` may be converted.
 ///
-/// A dataless folder passes: `read_dir_checked` tells it before opening anything,
+/// A dataless folder passes: `read_dir_checked_keeping` tells it before opening anything,
 /// and it is counted then (`skipped_dataless`). Nothing here reads its contents, so
 /// this does not rely on the process I/O policy (`--scan-benchmark` runs before it is
 /// set).
@@ -400,17 +402,28 @@ struct Candidate {
 
 impl Candidate {
     fn new(item: DirItem) -> Option<Self> {
-        let new_name = item
-            .name
-            .to_str()
-            .filter(|n| !n.is_ascii() && !is_nfc(n))
-            .map(|n| NormalizationTarget::NFC.convert(n));
-        (item.is_dir || new_name.is_some()).then_some(Candidate {
+        if !worth_a_look(&item.name, item.is_dir) {
+            return None;
+        }
+        let new_name = name_to_convert(&item.name).map(|n| NormalizationTarget::NFC.convert(n));
+        Some(Candidate {
             name: item.name,
             is_dir: item.is_dir,
             new_name,
         })
     }
+}
+
+/// The name as text when it needs converting: neither ASCII nor NFC. A name that is
+/// not valid UTF-8 has no normalization form and never needs it.
+fn name_to_convert(name: &OsStr) -> Option<&str> {
+    name.to_str().filter(|n| !n.is_ascii() && !is_nfc(n))
+}
+
+/// Whether an item is a [`Candidate`]: a folder, or a name that needs converting.
+/// Decided while its folder is read, so other names are never kept.
+fn worth_a_look(name: &OsStr, is_dir: bool) -> bool {
+    is_dir || name_to_convert(name).is_some()
 }
 
 fn walk(
@@ -581,10 +594,17 @@ fn allowed_now(path: &Path, cell: &RulesCell) -> bool {
     crate::config::should_convert_on_disk(path, &rules.entries, &rules.protect)
 }
 
-/// Read a folder and keep only folders and items whose names need conversion.
-/// The folder is read only if it is still the one the frame was checked against.
+/// Read a folder, keeping only folders and items whose names need conversion as it
+/// is read (a folder of many NFC names holds none of them); every item still counts
+/// in `stats.entries`. The folder is read only if it is still the one the frame was
+/// checked against.
 fn read_candidates(frame: &Frame, device: u64, stats: &mut ScanStats) -> Option<Vec<Candidate>> {
-    let items = match read_dir_checked(&frame.dir, device, frame.ino) {
+    let mut seen = 0u64;
+    let read = read_dir_checked_keeping(&frame.dir, device, frame.ino, |name, is_dir| {
+        seen += 1;
+        worth_a_look(name, is_dir)
+    });
+    let items = match read {
         Ok(DirRead::Items(items)) => items,
         Ok(DirRead::Changed) => return None,
         Ok(DirRead::Dataless) => {
@@ -596,7 +616,7 @@ fn read_candidates(frame: &Frame, device: u64, stats: &mut ScanStats) -> Option<
             return None;
         }
     };
-    stats.entries += items.len() as u64;
+    stats.entries += seen;
     Some(items.into_iter().filter_map(Candidate::new).collect())
 }
 
@@ -1288,6 +1308,35 @@ mod tests {
             Candidate::new(nfd_item).unwrap().new_name.as_deref(),
             Some("한글")
         );
+        // The same decision is made while a folder is read.
+        let bad = OsString::from_vec(b"bad\xff".to_vec());
+        assert!(worth_a_look(&bad, true));
+        assert!(!worth_a_look(&bad, false));
+        assert!(!worth_a_look(OsStr::new("ascii.txt"), false));
+        assert!(!worth_a_look(OsStr::new("한글"), false));
+        assert!(worth_a_look(OsStr::new(&nfd("한글")), false));
+    }
+
+    /// Names left out while a folder is read still count as items read.
+    #[test]
+    fn entries_count_every_item_read() {
+        let (_t, root) = temp_root();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            touch(&root, name);
+        }
+        touch(&root, &nfd("한글.txt"));
+        let sub = mkdir(&root.join("sub"));
+        touch(&sub, "d.txt");
+        touch(&sub, "e.txt");
+        let cell = rules(&[(&root, Watch)], &[]);
+        let stats = run_all(
+            ScanJob::Tree(root.clone()),
+            &cell,
+            ScanOptions { dry_run: true },
+        );
+        assert_eq!(stats.entries, 7);
+        assert_eq!(stats.dirs, 2);
+        assert_eq!(stats.converted, 1);
     }
 
     /// The walk matches a name that is not valid UTF-8 the way `ProtectRules::check`

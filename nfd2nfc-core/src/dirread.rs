@@ -7,6 +7,10 @@
 //! one. Here the folder is first looked at and then opened without following any
 //! symlink in the path, and compared with what was checked before anything is read
 //! (so another folder is never taken for a dataless one).
+//!
+//! A caller that needs only some items says which while the folder is read
+//! (`read_dir_checked_keeping`): the names it leaves out are never copied, so a
+//! folder of many items it does not need costs no memory for them.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
@@ -30,6 +34,7 @@ pub(crate) struct DirItem {
 
 #[derive(Debug)]
 pub(crate) enum DirRead {
+    /// The items read (with `read_dir_checked_keeping`, only those it kept).
     Items(Vec<DirItem>),
     /// Gone, no longer a folder, reached through a symlink, or another folder now.
     Changed,
@@ -39,6 +44,18 @@ pub(crate) enum DirRead {
 
 /// Read the folder at `path` if it is still the folder `(dev, ino)`.
 pub(crate) fn read_dir_checked(path: &Path, dev: u64, ino: u64) -> io::Result<DirRead> {
+    read_dir_checked_keeping(path, dev, ino, |_, _| true)
+}
+
+/// [`read_dir_checked`], keeping only the items for which `keep(name, is_dir)` is
+/// true. `keep` is called once for every item read (never for `.` and `..`); a name
+/// it leaves out is not copied.
+pub(crate) fn read_dir_checked_keeping(
+    path: &Path,
+    dev: u64,
+    ino: u64,
+    keep: impl FnMut(&OsStr, bool) -> bool,
+) -> io::Result<DirRead> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // Decide about dataless folders before opening anything: manual conversion
@@ -62,7 +79,7 @@ pub(crate) fn read_dir_checked(path: &Path, dev: u64, ino: u64) -> io::Result<Di
     if let Some(verdict) = verdict(&dir.stat()?, dev, ino) {
         return Ok(verdict);
     }
-    dir.read_all().map(DirRead::Items)
+    dir.read_all(keep).map(DirRead::Items)
 }
 
 /// `lstat` that follows no symlink anywhere in the path. Where the flag is not known
@@ -160,7 +177,7 @@ impl OpenDir {
         Ok(st)
     }
 
-    fn read_all(&self) -> io::Result<Vec<DirItem>> {
+    fn read_all(&self, mut keep: impl FnMut(&OsStr, bool) -> bool) -> io::Result<Vec<DirItem>> {
         let mut out = Vec::new();
         loop {
             // SAFETY: `__error` returns this thread's errno location.
@@ -175,26 +192,33 @@ impl OpenDir {
                 }
                 return Ok(out);
             }
-            // Copy the name before the next readdir call reuses the buffer.
             // SAFETY: a non-null `readdir` result points to a valid entry until the next
-            // call on this stream, and `d_name` holds `d_namlen` bytes.
-            let (name, d_type) = unsafe {
+            // `readdir` or `closedir` on this stream, and `d_name` holds `d_namlen`
+            // bytes. The borrow ends within this iteration (`is_dir_at` and `keep`
+            // touch no stream), and a kept name is copied before the next call.
+            let (bytes, d_type) = unsafe {
                 let ent = &*ent;
-                let bytes = std::slice::from_raw_parts(
+                let bytes: &[u8] = std::slice::from_raw_parts(
                     ent.d_name.as_ptr() as *const u8,
                     ent.d_namlen as usize,
                 );
-                (OsStr::from_bytes(bytes).to_os_string(), ent.d_type)
+                (bytes, ent.d_type)
             };
+            let name = OsStr::from_bytes(bytes);
             if name == "." || name == ".." {
                 continue;
             }
             let is_dir = match d_type {
                 libc::DT_DIR => true,
-                libc::DT_UNKNOWN => self.is_dir_at(&name),
+                libc::DT_UNKNOWN => self.is_dir_at(name),
                 _ => false,
             };
-            out.push(DirItem { name, is_dir });
+            if keep(name, is_dir) {
+                out.push(DirItem {
+                    name: name.to_os_string(),
+                    is_dir,
+                });
+            }
         }
     }
 
@@ -265,6 +289,37 @@ mod tests {
                 ("f".to_string(), false),
                 ("l".to_string(), false)
             ]
+        );
+    }
+
+    /// `keep` sees every item but `.` and `..`, with its type, and only what it
+    /// keeps is returned.
+    #[test]
+    fn keeping_filters_while_reading() {
+        let t = TempDir::new().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("f"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("d"), root.join("l")).unwrap();
+        let (dev, ino) = ids(&root);
+        let mut seen = Vec::new();
+        let read = read_dir_checked_keeping(&root, dev, ino, |name, is_dir| {
+            seen.push((name.to_string_lossy().into_owned(), is_dir));
+            name != "f"
+        })
+        .unwrap();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("d".to_string(), true),
+                ("f".to_string(), false),
+                ("l".to_string(), false)
+            ]
+        );
+        assert_eq!(
+            names(read),
+            vec![("d".to_string(), true), ("l".to_string(), false)]
         );
     }
 
