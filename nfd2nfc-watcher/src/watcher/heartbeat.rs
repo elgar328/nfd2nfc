@@ -2,7 +2,7 @@
 //! polling.
 
 use super::access;
-use super::events::off_workers;
+use super::ticker::Ticker;
 use log::{info, warn};
 use nfd2nfc_core::constants::{CONFIG_PATH, HEARTBEAT_INTERVAL, HEARTBEAT_PATH};
 use nfd2nfc_core::file_stamp::FileStamp;
@@ -16,9 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::spawn;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 /// Write the heartbeat file without readers ever seeing it empty.
 pub(crate) fn write_heartbeat(text: &str) -> io::Result<()> {
@@ -168,7 +167,7 @@ const LOOP_STALL: Duration = Duration::from_secs(10);
 /// held in `heartbeat`) at a regular interval while the event loop runs, and notify
 /// `config_changed` when the config file looks different from `stamp` (taken before
 /// the applied config was read, so no change in between is missed). Ends only once
-/// the watcher stops.
+/// the watcher stops. Its loop runs on one blocking thread for good (see `ticker`).
 pub(super) fn spawn_heartbeat_task(
     heartbeat: Arc<Mutex<String>>,
     config_changed: Arc<Notify>,
@@ -180,14 +179,13 @@ pub(super) fn spawn_heartbeat_task(
         last: None,
         write_failing: false,
     };
-    spawn(async move {
-        let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    spawn_blocking(move || {
+        let mut ticker = Ticker::new(HEARTBEAT_INTERVAL);
         let mut last_ticks = LOOP_TICKS.load(Ordering::Relaxed);
         let mut last_move = Instant::now();
         let mut stalled = false;
         loop {
-            interval.tick().await;
+            ticker.tick();
             // Also while stalled, when nothing below reads it.
             if STOPPING.load(Ordering::Acquire) {
                 return;
@@ -209,14 +207,8 @@ pub(super) fn spawn_heartbeat_task(
                 );
             }
             let waiting = (!stalled).then(access::current_wait);
-            let now;
-            (beat, now) = off_workers(move || {
-                let now = beat.tick(waiting);
-                (beat, now)
-            })
-            .await;
             // Stopping: the file is gone and stays gone.
-            let Some(now) = now else {
+            let Some(now) = beat.tick(waiting) else {
                 return;
             };
             if now != stamp {
@@ -227,7 +219,7 @@ pub(super) fn spawn_heartbeat_task(
     })
 }
 
-/// The file work of the heartbeat task, run on the blocking pool (see `off_workers`).
+/// The file work of the heartbeat task, run on its own blocking thread.
 struct Beat {
     /// The applied config hash; also held while the file is written or removed.
     heartbeat: Arc<Mutex<String>>,

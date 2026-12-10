@@ -13,6 +13,7 @@ mod heartbeat;
 pub(crate) mod restarts;
 mod state;
 mod stop;
+mod ticker;
 
 pub(crate) use heartbeat::{config_stamp, heartbeat_text, write_heartbeat};
 pub(crate) use state::load_config_file;
@@ -47,9 +48,9 @@ use tokio::time::MissedTickBehavior;
 
 /// Conversions running at once. Each keeps one blocking thread busy while it runs, so
 /// this bounds the blocking threads conversions keep busy. The blocking pool itself is
-/// not capped: the heartbeat, the binary watchdog and config reads use it too and must
-/// never wait behind conversions. Local volumes convert as fast with a few; more keep
-/// a slow (network) volume busy.
+/// not capped: the heartbeat and binary watchdog each hold a thread of it for good, and
+/// config reads and revalidation use it too and must never wait behind conversions.
+/// Local volumes convert as fast with a few; more keep a slow (network) volume busy.
 const MAX_CONCURRENT_TASKS: usize = 64;
 
 /// Debounce window for deduplicating events on the same path.

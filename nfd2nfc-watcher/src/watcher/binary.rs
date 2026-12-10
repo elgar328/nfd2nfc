@@ -7,10 +7,10 @@
 //! it points it at the new version (it only removes the `bin` links before
 //! installing), so an upgrade shows as a replacement, not a removal.
 
-use super::events::off_workers;
 use super::heartbeat::stop_heartbeat;
 use super::restarts;
 use super::state::end_startup_scan;
+use super::ticker::Ticker;
 use crate::exe::{self, ExeStamp};
 use crate::exit_code;
 use log::{error, info, warn};
@@ -21,9 +21,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::Signal;
-use tokio::spawn;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 /// How long the executable must stay missing before the watcher takes it as
 /// removed. A rebuild may delete the file before putting the new one in place, and
@@ -77,7 +76,7 @@ impl BinaryCheck {
     }
 
     /// Judge one look at the path. Timed rather than counted: checks are not evenly
-    /// spaced (ticks missed while the runtime was busy are skipped).
+    /// spaced (ticks missed while the thread was held up are skipped).
     fn check(&mut self, look: std::io::Result<ExeStamp>, now: Instant) -> Verdict {
         match look {
             Ok(stamp) if stamp == self.start => {
@@ -129,7 +128,8 @@ fn plist_runs(exe: &Path) -> bool {
         .is_some_and(|program| Path::new(&program) == exe)
 }
 
-/// Spawn a background task that checks the executable at a regular interval.
+/// Spawn a background task that checks the executable at a regular interval, its loop
+/// on one blocking thread for good (see `ticker`).
 /// - Removed (e.g. uninstalled): stops the heartbeat like on SIGTERM (so no write
 ///   lands after the removal), removes the plist if it still runs this executable,
 ///   and exits. Not a crash, so the startup scan's crash guard is reset as on a
@@ -145,14 +145,12 @@ pub(super) fn spawn_binary_watchdog(
     let (Some(path), Some(start)) = (exe::path(), exe::start_stamp()) else {
         return None;
     };
-    Some(spawn(async move {
-        let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    Some(spawn_blocking(move || {
+        let mut ticker = Ticker::new(HEARTBEAT_INTERVAL);
         let mut check = BinaryCheck::new(start);
         loop {
-            interval.tick().await;
-            let stamp = off_workers(move || ExeStamp::read(path)).await;
-            match check.check(stamp, Instant::now()) {
+            ticker.tick();
+            match check.check(ExeStamp::read(path), Instant::now()) {
                 Verdict::Keep => {}
                 Verdict::Removed => {
                     info!("Binary removed. Cleaning up plist and exiting.");

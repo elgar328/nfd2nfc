@@ -25,10 +25,10 @@ pub(crate) mod exit_code {
 }
 
 /// Worker threads of the tokio runtime. The event loop future runs on the main thread
-/// (`block_on`), but the workers drive its timers and signals and run the heartbeat,
-/// the binary watchdog and the conversion tasks; none of them blocks a worker (file
-/// system calls go to the blocking pool, see `off_workers`). Two, so a worker held up
-/// for a moment never stops the other.
+/// (`block_on`), but the workers drive its timers and signals and run the conversion
+/// tasks; none of them blocks a worker (file system calls go to the blocking pool, see
+/// `off_workers`; the heartbeat and binary watchdog loops each run on a blocking thread
+/// of their own). Two, so a worker held up for a moment never stops the other.
 const WORKER_THREADS: usize = 2;
 
 fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
