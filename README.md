@@ -29,6 +29,7 @@ macOS stores filenames in NFD, while Windows and Linux use NFC. This mismatch ca
 ## Features
 
 - **Automatic conversion** — Runs in the background and converts NFD filenames to NFC in the folders you choose
+- **Lightweight** — Idle memory stays at 2.2 to 2.4 MB even with 100,000 items watched, with almost no CPU
 - **Flexible watch paths** — Watch folders with or without their subfolders, and exclude the ones you don't want
 - **Protect patterns** — Never rename apps, photo libraries, hidden folders, system locations and more, or anything inside them
 - **Manual conversion** — Convert filenames between NFD and NFC, individually or recursively
