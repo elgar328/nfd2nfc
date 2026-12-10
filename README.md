@@ -99,6 +99,12 @@ Full Disk Access: granted
 Update:           up to date
 ```
 
+## Why not plain NFC?
+
+Plain NFC does more than compose decomposed characters. It also replaces CJK compatibility ideographs with unified ones: `神` U+FA19 becomes `神` U+795E, and the two look different in Japanese fonts.
+
+nfd2nfc composes only the decomposed parts of a name and leaves every other character as it is. Decomposed Hangul, kana and accented letters compose exactly as with plain NFC.
+
 ## Limitations
 
 nfd2nfc solves the root cause of filenames breaking across operating systems — macOS storing them in NFD. However, other software (browsers, email services, cloud storage, messaging apps, archive tools, etc.) may independently convert filenames to NFD when transferring files. This is application-level behavior outside the scope of nfd2nfc.

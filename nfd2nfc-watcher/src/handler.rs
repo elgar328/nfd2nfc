@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub enum Handled {
     /// Renamed; the item now lives here.
     Renamed(PathBuf),
-    /// The name was already NFC, or the rename was not done. `failed` when that was
+    /// The name had nothing to compose, or the rename was not done. `failed` when that was
     /// because of an error (the change may still be pending).
     Unchanged { failed: bool },
     /// The item no longer exists.
@@ -34,8 +34,8 @@ fn get_actual_name(path: &Path) -> Result<String, Handled> {
     }
 }
 
-/// Convert the name at `path` to NFC if it is stored in another form and the rules
-/// in effect right before the rename still allow it.
+/// Compose the name at `path` (`NormalizationTarget::NFC`) if it is stored with
+/// decomposed parts and the rules in effect right before the rename still allow it.
 ///
 /// Blocking (file system calls): run it off the async workers.
 pub fn handle_event(path: &Path, rules: &RulesCell) -> Handled {
@@ -108,5 +108,44 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![nested.file_name().unwrap().to_os_string()]);
+    }
+
+    /// Under a watch entry, a name with only compatibility ideographs is left as it
+    /// is, and another with decomposed parts is composed with its ideograph kept.
+    #[test]
+    fn compatibility_ideographs_are_kept() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        let dev = std::fs::metadata(&dir).unwrap().dev();
+        let entry = ActiveEntry {
+            canonical: dir.clone(),
+            action: PathAction::Watch,
+            dev,
+        };
+        let cell = RulesCell::new(ScanRules::from_parts(vec![entry], ProtectRules::empty()));
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        // U+FA19 is a CJK compatibility ideograph; "한" is written as its jamo.
+        let only = "\u{FA19}\u{793E}.txt";
+        let mixed = "\u{1112}\u{1161}\u{11AB}\u{FA19}.txt";
+        std::fs::File::create(dir.join(only)).unwrap();
+        std::fs::File::create(dir.join(mixed)).unwrap();
+
+        let handled = handle_event(&dir.join(only), &cell);
+        assert_eq!(handled, Handled::Unchanged { failed: false });
+        let composed = dir.join("\u{D55C}\u{FA19}.txt");
+        assert_eq!(
+            handle_event(&dir.join(mixed), &cell),
+            Handled::Renamed(composed)
+        );
+        let mut expected = vec![only.to_string(), "\u{D55C}\u{FA19}.txt".to_string()];
+        expected.sort();
+        assert_eq!(names(), expected);
     }
 }

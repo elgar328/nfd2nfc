@@ -11,5 +11,5 @@ pub mod protect;
 pub mod scan;
 pub mod utils;
 
-// Re-export unicode normalization check functions
-pub use unicode_normalization::{is_nfc, is_nfd};
+// Composing for display and checks, by the conversion's rule (see `normalizer`)
+pub use normalizer::{compose, is_composed};

@@ -4,7 +4,7 @@
 //! as event handling (`config::should_convert`, and `should_convert_on_disk` right
 //! before a rename). It is built to stay cheap on large trees:
 //! - one thread, depth-first, no parallelism;
-//! - a file whose name is already NFC costs nothing beyond reading the directory
+//! - a file whose name has nothing to compose costs nothing beyond reading the directory
 //!   (its type comes from readdir) and is not kept in memory, and most names are
 //!   ASCII;
 //! - protected and excluded folders are skipped with everything inside them;
@@ -15,7 +15,9 @@
 
 use crate::config::{ActiveEntry, Config, PathAction, contains_entry, entry_for_children};
 use crate::dirread::{DirItem, DirRead, SF_DATALESS, read_dir_checked_keeping};
-use crate::normalizer::{NormalizationTarget, RenameOutcome, rename_checked, stored_path};
+use crate::normalizer::{
+    NormalizationTarget, RenameOutcome, is_composed, rename_checked, stored_path,
+};
 use crate::protect::{ProtectRules, norm, path_key};
 use crate::utils::abbreviate_home_path;
 use log::info;
@@ -28,7 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unicode_normalization::is_nfc;
 
 /// Rules a scan works with, built from one config.
 #[derive(Debug)]
@@ -391,11 +392,11 @@ fn start_walk(
     walk(state, cell, opts, ctl)
 }
 
-/// A child worth a closer look: a folder, or an item whose name is not NFC.
+/// A child worth a closer look: a folder, or an item whose name has decomposed parts.
 struct Candidate {
     name: OsString,
     is_dir: bool,
-    /// The NFC name, when the name needs converting. A name that is not valid UTF-8
+    /// The composed name, when the name needs converting. A name that is not valid UTF-8
     /// is never renamed (it has no normalization form), but its folder is walked.
     new_name: Option<String>,
 }
@@ -414,10 +415,11 @@ impl Candidate {
     }
 }
 
-/// The name as text when it needs converting: neither ASCII nor NFC. A name that is
-/// not valid UTF-8 has no normalization form and never needs it.
+/// The name as text when it needs converting: it has decomposed parts to compose
+/// (`is_composed`). A name that is not valid UTF-8 has no normalization form and
+/// never needs it.
 fn name_to_convert(name: &OsStr) -> Option<&str> {
-    name.to_str().filter(|n| !n.is_ascii() && !is_nfc(n))
+    name.to_str().filter(|n| !is_composed(n))
 }
 
 /// Whether an item is a [`Candidate`]: a folder, or a name that needs converting.
@@ -595,7 +597,7 @@ fn allowed_now(path: &Path, cell: &RulesCell) -> bool {
 }
 
 /// Read a folder, keeping only folders and items whose names need conversion as it
-/// is read (a folder of many NFC names holds none of them); every item still counts
+/// is read (a folder of many composed names holds none of them); every item still counts
 /// in `stats.entries`. The folder is read only if it is still the one the frame was
 /// checked against.
 fn read_candidates(frame: &Frame, device: u64, stats: &mut ScanStats) -> Option<Vec<Candidate>> {
@@ -652,7 +654,7 @@ fn convert_name(path: &Path, rules: &ScanRules, opts: ScanOptions) -> ScanStats 
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return stats;
     };
-    if name.is_ascii() || is_nfc(name) {
+    if is_composed(name) {
         return stats;
     }
     if crate::config::should_convert_on_disk(path, &rules.entries, &rules.protect) {
@@ -901,7 +903,7 @@ mod tests {
         let mut out = Vec::new();
         for e in fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().to_string();
-            if !is_nfc(&name) {
+            if !is_composed(&name) {
                 out.push(e.path().strip_prefix(dir).unwrap().display().to_string());
             }
             if e.file_type().unwrap().is_dir() {
@@ -1360,5 +1362,47 @@ mod tests {
                 .name_match(&OsStr::from_bytes(b"x\xff.app").to_string_lossy())
                 .is_some()
         );
+    }
+
+    /// A walk and a name job leave a name with only compatibility ideographs as it
+    /// is and compose the decomposed parts of another, keeping its ideograph.
+    #[test]
+    fn compatibility_ideographs_are_kept() {
+        let (_t, root) = temp_root();
+        let only = "\u{FA19}社.txt";
+        touch(&root, only);
+        touch(&root, &format!("{}\u{FA19}.txt", nfd("한글")));
+        let sub = mkdir(&root.join("sub"));
+        touch(&sub, &format!("{}\u{FA19}", nfd("이름")));
+        let only_named = touch(&sub, "\u{FA10}本");
+        let cell = rules(&[(&root, Watch)], &[]);
+
+        let stats = run_all(ScanJob::Tree(root.clone()), &cell, ScanOptions::default());
+        assert_eq!(stats.converted, 2);
+        let mut names: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut expected = vec![only.to_string(), "sub".into(), "한글\u{FA19}.txt".into()];
+        expected.sort();
+        assert_eq!(names, expected);
+        // Every name is composed now (`nfd_names` judges by `is_composed`).
+        assert!(nfd_names(&root).is_empty());
+
+        // A name job on a name with nothing to compose does nothing.
+        let r = run(
+            ScanJob::Name(only_named.clone()),
+            &cell,
+            ScanOptions::default(),
+            &NoControl,
+        );
+        assert_eq!(r.stats.converted, 0);
+        let listed: Vec<String> = fs::read_dir(&sub)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(listed.contains(&"\u{FA10}本".to_string()), "{listed:?}");
+        assert!(listed.contains(&"이름\u{FA19}".to_string()), "{listed:?}");
     }
 }

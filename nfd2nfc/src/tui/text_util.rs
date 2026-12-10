@@ -1,20 +1,17 @@
+use nfd2nfc_core::{compose, is_composed};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{Paragraph, Wrap};
-use unicode_normalization::{UnicodeNormalization, is_nfc};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Text as drawn: in NFC, since terminals draw decomposed text (Hangul jamo above
-/// all) badly. For display only (listing order, matching a drawn name): matching,
-/// saving and converting use the text as stored. Text put in widgets goes through
-/// `screen_text` instead.
+/// Text as drawn: composed (`nfd2nfc_core::compose`), since terminals draw
+/// decomposed text (Hangul jamo above all) badly. Like a conversion, it keeps the
+/// characters NFC would replace on their own (CJK compatibility ideographs, …), so
+/// a name shows as stored. For display only (listing order, matching a drawn name):
+/// matching, saving and converting use the text as stored. Text put in widgets goes
+/// through `screen_text` instead.
 pub fn display_text(text: &str) -> String {
-    // Most text is in NFC already (log messages always): checking is far cheaper
-    // than composing again.
-    if is_nfc(text) {
-        return text.to_string();
-    }
-    text.nfc().collect()
+    compose(text)
 }
 
 // Halfwidth katakana sound marks. unicode-width (and so ratatui) gives them no
@@ -39,7 +36,7 @@ pub fn screen_char(c: char) -> char {
     }
 }
 
-/// Text to put in a widget: in NFC (`display_text`), with each halfwidth sound mark
+/// Text to put in a widget: composed (`display_text`), with each halfwidth sound mark
 /// as its stand-in (`screen_char`). Apply it once, to the text as stored: applied
 /// again, it turns the stand-ins into U+FFFD. The cutting and wrapping helpers here
 /// take the stored text and apply it themselves.
@@ -88,9 +85,9 @@ pub fn layout_width(symbol: &str) -> usize {
 
 /// Every cell of `buffer` as sent to the terminal (display only), row by row:
 ///
-/// - In NFC. ratatui never splits a grapheme cluster across cells, and composing
-///   keeps the width (canonically equivalent text has the same width), so nothing
-///   moves: not the layout, not the cursor.
+/// - Composed (`display_text`). ratatui never splits a grapheme cluster across
+///   cells, and composing keeps the width (canonically equivalent text has the same
+///   width), so nothing moves: not the layout, not the cursor.
 /// - A sound mark not laid out by a stand-in (text that skipped `screen_text`) is
 ///   left out: it had no column.
 /// - A stand-in goes back to its mark, joined to the cell of its letter (the cell
@@ -111,11 +108,11 @@ pub fn compose_cells(buffer: &mut Buffer) {
         for x in 0..row.len() {
             let symbol = row[x].symbol();
             let marked = |c: char| is_sound_mark(c) || is_stand_in(c);
-            if symbol.is_ascii() || (is_nfc(symbol) && !symbol.contains(marked)) {
+            if symbol.is_ascii() || (is_composed(symbol) && !symbol.contains(marked)) {
                 owner = Some(x);
                 continue;
             }
-            let mut text = if is_nfc(symbol) {
+            let mut text = if is_composed(symbol) {
                 symbol.to_string()
             } else {
                 let composed = display_text(symbol);
@@ -325,6 +322,22 @@ mod tests {
         assert_eq!(display_text("e\u{0301}"), "\u{E9}");
         // Halfwidth katakana with its sound mark has no canonical composition.
         assert_eq!(display_text("\u{FF83}\u{FF9E}"), "\u{FF83}\u{FF9E}");
+        // CJK compatibility ideographs and signs NFC would replace stay as stored.
+        assert_eq!(display_text("\u{FA19}\u{212B}"), "\u{FA19}\u{212B}");
+        assert_eq!(display_text("\u{1100}\u{1161}\u{FA19}"), "\u{AC00}\u{FA19}");
+    }
+
+    #[test]
+    fn compose_cells_keeps_compatibility_ideographs() {
+        use ratatui::widgets::Widget;
+
+        let area = Rect::new(0, 0, 6, 1);
+        let mut buffer = Buffer::empty(area);
+        // NFD "가", U+FA19 (a CJK compatibility ideograph), the Angstrom sign.
+        Paragraph::new("\u{1100}\u{1161}\u{FA19}\u{212B}").render(area, &mut buffer);
+        compose_cells(&mut buffer);
+        let symbols: Vec<&str> = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(symbols, ["\u{AC00}", " ", "\u{FA19}", " ", "\u{212B}", " "]);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, LazyLock, Mutex};
 use thiserror::Error;
-use unicode_normalization::{UnicodeNormalization, is_nfc, is_nfd};
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc, is_nfc_quick, is_nfd};
 
 /// Target normalization form for filename conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,22 +29,87 @@ impl std::fmt::Display for NormalizationTarget {
     }
 }
 
-impl NormalizationTarget {
-    /// Convert a filename to this normalization form.
-    pub fn convert(&self, name: &str) -> String {
-        match self {
-            NormalizationTarget::NFC => name.nfc().collect(),
-            NormalizationTarget::NFD => name.nfd().collect(),
+/// Whether normalization changes `c` on its own (Unicode `NFC_Quick_Check=No`: the
+/// characters no NFC or NFD text contains). These are CJK compatibility ideographs
+/// (U+FA19 → U+795E), signs such as U+212B, U+2126 and U+2000, and composition
+/// exclusions. A conversion never changes them: no decomposition produces them, so
+/// a name that has them was written that way, and replacing them changes the
+/// character (a compatibility ideograph's glyph, for instance). How macOS treats
+/// them depends on the path a name takes (measured on macOS 27): Finder replaces
+/// them when a name is entered (pasted, at least), POSIX calls keep a name as
+/// given, and FileManager keeps those in U+2000–U+2FFF, U+F900–U+FAFF and
+/// U+2F800–U+2FAFF and replaces the others.
+fn changed_alone(c: char) -> bool {
+    !c.is_ascii() && is_nfc_quick(std::iter::once(c)) == IsNormalized::No
+}
+
+/// `name` with every run between characters that are `changed_alone` put in
+/// `target`'s form, those characters left as they are. Since no NFC or NFD text
+/// contains them, a name without them converts as in plain NFC or NFD.
+fn convert_runs(name: &str, target: NormalizationTarget) -> String {
+    fn push_run(out: &mut String, run: &str, target: NormalizationTarget) {
+        match target {
+            NormalizationTarget::NFC => out.extend(run.nfc()),
+            NormalizationTarget::NFD => out.extend(run.nfd()),
         }
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut start = 0;
+    for (i, c) in name.char_indices() {
+        if changed_alone(c) {
+            push_run(&mut out, &name[start..i], target);
+            out.push(c);
+            start = i + c.len_utf8();
+        }
+    }
+    push_run(&mut out, &name[start..], target);
+    out
+}
+
+impl NormalizationTarget {
+    /// Whether `name` is in plain NFC or NFD (this form). Such text has no
+    /// `changed_alone` character, so `convert` leaves it as it is. Far cheaper than
+    /// converting, and true for most names.
+    fn is_plain(&self, name: &str) -> bool {
+        name.is_ascii()
+            || match self {
+                NormalizationTarget::NFC => is_nfc(name),
+                NormalizationTarget::NFD => is_nfd(name),
+            }
     }
 
-    /// Check if a name needs conversion to this normalization form.
-    pub fn needs_conversion(&self, name: &str) -> bool {
-        match self {
-            NormalizationTarget::NFC => !is_nfc(name),
-            NormalizationTarget::NFD => !is_nfd(name),
+    /// `name` in this form: its decomposed parts composed (NFC) or its composed
+    /// parts decomposed (NFD). Characters that normalization changes on their own
+    /// (`changed_alone`: CJK compatibility ideographs and the like) stay as they are.
+    pub fn convert(&self, name: &str) -> String {
+        if self.is_plain(name) {
+            return name.to_string();
         }
+        convert_runs(name, *self)
     }
+
+    /// Whether `convert` changes `name`.
+    pub fn needs_conversion(&self, name: &str) -> bool {
+        if self.is_plain(name) {
+            return false;
+        }
+        // Without such characters `convert` is plain normalization, which changes it.
+        if !name.chars().any(changed_alone) {
+            return true;
+        }
+        self.convert(name) != name
+    }
+}
+
+/// `text` with its decomposed parts composed: `NormalizationTarget::NFC.convert`.
+/// For display: decomposed text shows composed, and no character turns into another.
+pub fn compose(text: &str) -> String {
+    NormalizationTarget::NFC.convert(text)
+}
+
+/// Whether `text` has no decomposed part to compose (`compose` leaves it as it is).
+pub fn is_composed(text: &str) -> bool {
+    !NormalizationTarget::NFC.needs_conversion(text)
 }
 
 /// Errors that can occur during normalization operations.
@@ -449,7 +514,7 @@ fn volume_kind(volume: &Volume, dir: &Path) -> VolumeKind {
     kind
 }
 
-/// A volume and a rename direction (`true`: to an NFC name).
+/// A volume and a rename direction (`true`: to a composed name, `is_composed`).
 type RenameKey = (VolumeKey, bool);
 
 /// What renames on volumes other than APFS were seen to do, per direction: `true`
@@ -590,7 +655,9 @@ fn rename_checked_in(path: &Path, new_name: &str, not_kept: Option<&NotKeptMemo>
         return RenameOutcome::Skipped(reason);
     }
     let apfs = volume.as_ref().is_some_and(|v| v.key.fstype == "apfs");
-    let key = volume.as_ref().map(|v| (v.key.clone(), is_nfc(new_name)));
+    let key = volume
+        .as_ref()
+        .map(|v| (v.key.clone(), is_composed(new_name)));
     let seen = if apfs {
         None
     } else {
@@ -659,7 +726,7 @@ fn predict_rename(dir: &Path, path: &Path, new_name: &str) -> RenameOutcome {
         if let Some(reason) = volume_kind(volume, dir).skip_reason() {
             return RenameOutcome::Skipped(reason);
         }
-        let key = (volume.key.clone(), is_nfc(new_name));
+        let key = (volume.key.clone(), is_composed(new_name));
         if !apfs && seen_kept(&key) == Some(false) {
             return RenameOutcome::Skipped(SkipReason::NotKept);
         }
@@ -1895,7 +1962,7 @@ mod tests {
     fn nfd_names_under(dir: &Path) -> usize {
         let mut count = 0;
         for entry in fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
-            if !is_nfc(&entry.file_name().to_string_lossy()) {
+            if !is_composed(&entry.file_name().to_string_lossy()) {
                 count += 1;
             }
             if entry.path().is_dir() {
@@ -2159,5 +2226,198 @@ mod tests {
             normalize_directory(&indirect, true, NormalizationTarget::NFC, &rules, false).unwrap();
         assert_eq!(result.skipped.len(), 1);
         assert_eq!(nfd_names_under(&keep), 1);
+    }
+
+    /// The characters a conversion leaves alone are exactly those NFC changes on
+    /// their own.
+    #[test]
+    fn changed_alone_is_what_nfc_changes_alone() {
+        let mut count = 0;
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let alone = c.to_string();
+            assert_eq!(
+                changed_alone(c),
+                alone.nfc().collect::<String>() != alone,
+                "U+{:04X}",
+                c as u32
+            );
+            count += usize::from(changed_alone(c));
+        }
+        // Unicode 17.0 (unicode-normalization 0.1.25); a new table may change it.
+        assert_eq!(count, 1120);
+    }
+
+    /// Text without `changed_alone` characters converts as in plain NFC and NFD,
+    /// characters NFC changes on their own are never changed, and
+    /// `needs_conversion` tells whether `convert` changes a name.
+    #[test]
+    fn conversion_changes_only_decomposed_parts() {
+        let (to_nfc, to_nfd) = (NormalizationTarget::NFC, NormalizationTarget::NFD);
+        let consistent = |s: &str| {
+            for target in [to_nfc, to_nfd] {
+                assert_eq!(
+                    target.needs_conversion(s),
+                    target.convert(s) != s,
+                    "{target} {s:?}"
+                );
+            }
+        };
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let s = c.to_string();
+            let (nfc, nfd): (String, String) = (s.nfc().collect(), s.nfd().collect());
+            let marked = unicode_normalization::char::canonical_combining_class(c) != 0;
+            if !marked && nfc == s && nfd == s {
+                // Nothing to compose or decompose: the same either way.
+                assert!(!to_nfc.needs_conversion(&s) && !to_nfd.needs_conversion(&s));
+                continue;
+            }
+            if changed_alone(c) {
+                assert_eq!(to_nfc.convert(&s), s, "U+{:04X}", c as u32);
+                assert_eq!(to_nfd.convert(&s), s, "U+{:04X}", c as u32);
+            } else {
+                assert_eq!(to_nfc.convert(&nfd), nfc, "U+{:04X}", c as u32);
+                assert_eq!(to_nfd.convert(&s), nfd, "U+{:04X}", c as u32);
+                assert_eq!(
+                    to_nfc.convert(&to_nfd.convert(&s)),
+                    nfc,
+                    "U+{:04X}",
+                    c as u32
+                );
+            }
+            consistent(&s);
+            consistent(&nfd);
+        }
+    }
+
+    /// On names mixing characters NFC changes on their own (starters and combining
+    /// marks among them) with letters and marks that compose: `needs_conversion`
+    /// tells whether `convert` changes a name, both forms are stable and lead to each
+    /// other, characters NFC changes on their own stay in order, and a name without
+    /// them converts as in plain NFC and NFD.
+    #[test]
+    fn mixed_names_convert_consistently() {
+        let (to_nfc, to_nfd) = (NormalizationTarget::NFC, NormalizationTarget::NFD);
+        // Changed alone: U+FA19, U+212B, U+2126, U+0340, U+0341, U+0343, U+0344,
+        // U+0958, U+0F73, U+0F75, U+2000, U+2ADC. The rest compose or stay.
+        let pool: Vec<char> = "\u{FA19}\u{212B}\u{2126}\u{0340}\u{0341}\u{0343}\u{0344}\
+            \u{0958}\u{0F73}\u{0F75}\u{2000}\u{2ADC}\u{0300}\u{0301}\u{0316}\u{0308}\
+            \u{030A}\u{0338}\u{3099}\u{093C}aeA=\u{1100}\u{1161}\u{11AB}\u{AC00}\u{304B}\
+            \u{03A9}\u{0915}\u{0F71}\u{0F72}\u{0F80}\u{00C5}\u{2260}"
+            .chars()
+            .collect();
+        let kept = |s: &str| s.chars().filter(|&c| changed_alone(c)).collect::<String>();
+        // xorshift64, fixed seed: the same names on every run.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..200_000 {
+            let len = 1 + next(7);
+            let s: String = (0..len).map(|_| pool[next(pool.len())]).collect();
+            let (c, d) = (to_nfc.convert(&s), to_nfd.convert(&s));
+            assert_eq!(to_nfc.needs_conversion(&s), c != s, "{s:?}");
+            assert_eq!(to_nfd.needs_conversion(&s), d != s, "{s:?}");
+            assert_eq!(to_nfc.convert(&c), c, "{s:?}");
+            assert_eq!(to_nfd.convert(&d), d, "{s:?}");
+            assert_eq!(to_nfc.convert(&d), c, "{s:?}");
+            assert_eq!(to_nfd.convert(&c), d, "{s:?}");
+            assert!(is_composed(&c), "{s:?}");
+            assert_eq!(compose(&s), c, "{s:?}");
+            assert_eq!(kept(&c), kept(&s), "{s:?}");
+            assert_eq!(kept(&d), kept(&s), "{s:?}");
+            if kept(&s).is_empty() {
+                assert_eq!(c, s.nfc().collect::<String>(), "{s:?}");
+                assert_eq!(d, s.nfd().collect::<String>(), "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility_ideographs_and_signs_are_kept() {
+        let (to_nfc, to_nfd) = (NormalizationTarget::NFC, NormalizationTarget::NFD);
+        for kept in [
+            "\u{FA19}社.txt",
+            "\u{212B}.txt",
+            "\u{2126}",
+            "Ka\u{2000}b",
+            "\u{0958}",
+        ] {
+            for target in [to_nfc, to_nfd] {
+                assert!(!target.needs_conversion(kept), "{target} {kept:?}");
+                assert_eq!(target.convert(kept), kept);
+            }
+            assert!(is_composed(kept));
+            assert_eq!(compose(kept), kept);
+        }
+        // Decomposed parts around them are still composed, and the other way round.
+        let composed = "한글\u{FA19}が\u{212B}.txt";
+        let decomposed = format!("{}\u{FA19}{}\u{212B}.txt", nfd("한글"), nfd("が"));
+        assert!(to_nfc.needs_conversion(&decomposed));
+        assert!(!is_composed(&decomposed));
+        assert_eq!(to_nfc.convert(&decomposed), composed);
+        assert_eq!(compose(&decomposed), composed);
+        assert!(to_nfd.needs_conversion(composed));
+        assert_eq!(to_nfd.convert(composed), decomposed);
+    }
+
+    /// A name Finder stored (standard NFD: it replaces U+FA19 with U+795E and
+    /// decomposes U+2260 and U+212B) converts exactly as in plain NFC.
+    #[test]
+    fn finder_names_convert_as_plain_nfc() {
+        let (to_nfc, to_nfd) = (NormalizationTarget::NFC, NormalizationTarget::NFD);
+        let stored =
+            "nfdtest-\u{795E}-\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}-=\u{0338}-A\u{030A}";
+        let composed = "nfdtest-\u{795E}-\u{D55C}\u{AE00}-\u{2260}-\u{C5}";
+        assert_eq!(stored.nfc().collect::<String>(), composed);
+        assert!(to_nfc.needs_conversion(stored));
+        assert!(!is_composed(stored));
+        assert_eq!(to_nfc.convert(stored), composed);
+        assert_eq!(compose(stored), composed);
+        assert_eq!(to_nfc.convert("a=\u{0338}b"), "a\u{2260}b");
+        assert_eq!(to_nfd.convert("a\u{2260}b"), "a=\u{0338}b");
+    }
+
+    /// A folder conversion leaves a name with only compatibility ideographs as it is
+    /// and composes the decomposed parts of another, keeping its ideograph.
+    #[test]
+    fn directory_conversion_keeps_compatibility_ideographs() {
+        let temp = TempDir::new().unwrap();
+        let only = "\u{FA19}社.txt";
+        let mixed = format!("{}\u{FA19}.txt", nfd("한글"));
+        File::create(temp.path().join(only)).unwrap();
+        File::create(temp.path().join(&mixed)).unwrap();
+        let names = || {
+            let mut names: Vec<String> = fs::read_dir(temp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let rules = ProtectRules::empty();
+        let convert = |dry_run| {
+            normalize_directory(
+                temp.path(),
+                false,
+                NormalizationTarget::NFC,
+                &rules,
+                dry_run,
+            )
+            .unwrap()
+        };
+
+        let preview = convert(true);
+        assert_eq!(preview.converted.len(), 1);
+        assert!(preview.errors.is_empty());
+        let result = convert(false);
+        assert_eq!(result.converted.len(), 1);
+        assert!(result.errors.is_empty());
+        let mut expected = vec![only.to_string(), "한글\u{FA19}.txt".to_string()];
+        expected.sort();
+        assert_eq!(names(), expected);
+        assert_eq!(convert(true).converted.len(), 0);
     }
 }

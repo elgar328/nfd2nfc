@@ -729,7 +729,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
         let nfd = path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| !nfd2nfc_core::is_nfc(n));
+            .is_some_and(|n| !nfd2nfc_core::is_composed(n));
         let decision = explain(&path, &config, nearest_device(&path));
         if json {
             let (kind, entry, pattern) = match &decision {
@@ -762,7 +762,7 @@ fn cmd_config_check(paths: &[String], json: bool) -> Result<(), Box<dyn std::err
                 }
                 Decision::Convert { entry } => {
                     format!(
-                        "watched, name is already NFC ({})",
+                        "watched, name needs no conversion ({})",
                         entry_label(&config, *entry)
                     )
                 }
@@ -1606,11 +1606,10 @@ fn run_conversion(
 
 /// Why a protected target is not converted, and how to convert it anyway.
 fn protected_refusal(typed: &str, pattern: &str, inside: bool) -> String {
-    use unicode_normalization::UnicodeNormalization;
     format!(
         "{typed} is {} \"{}\"; use --no-protect to convert it",
         normalizer::protected_by(inside),
-        pattern.nfc().collect::<String>()
+        nfd2nfc_core::compose(pattern)
     )
 }
 
@@ -2185,8 +2184,7 @@ Update:           up to date
 
     #[test]
     fn protect_list_aligns_wide_patterns() {
-        use unicode_normalization::UnicodeNormalization;
-        let nfd: String = "한글*".nfd().collect();
+        let nfd = NormalizationTarget::NFD.convert("한글*");
         let patterns = [
             ProtectPattern::new("한글*.txt"),
             ProtectPattern::new("*.app"),

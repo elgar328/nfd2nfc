@@ -5,7 +5,6 @@ use std::ops::ControlFlow;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use unicode_normalization::UnicodeNormalization;
 
 /// Log entry with timestamp and message
 #[derive(Clone, Debug)]
@@ -61,9 +60,11 @@ pub fn extract_log_entry(line: &str) -> Option<LogEntry> {
         }
     };
 
-    // NFC for display (an NFD name shows as decomposed jamo in a terminal); not NFKC,
-    // which would also change characters such as `㈜` or `①` in the logged paths.
-    let message: String = raw.event_message.nfc().collect();
+    // Composed for display (an NFD name shows as decomposed jamo in a terminal),
+    // as the conversion composes: neither NFKC, which would also change characters
+    // such as `㈜` or `①` in the logged paths, nor plain NFC, which would replace
+    // CJK compatibility ideographs.
+    let message = nfd2nfc_core::compose(&raw.event_message);
     let level = raw.message_type.unwrap_or_default();
 
     Some(LogEntry {
@@ -294,6 +295,7 @@ impl Drop for LogStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfd2nfc_core::normalizer::NormalizationTarget;
     use std::sync::mpsc;
 
     const LINE: &str = r#"{"timestamp":"2026-12-02 11:23:45.123456+0900","messageType":"Default","eventMessage":"hello"}"#;
@@ -460,12 +462,18 @@ mod tests {
     }
 
     #[test]
-    fn messages_are_nfc_but_keep_compatibility_characters() {
-        let nfd: String = "NFD→NFC: ~/한글 ㈜ ①.txt".nfd().collect();
+    fn messages_are_composed_but_keep_compatibility_characters() {
+        let nfd = NormalizationTarget::NFD.convert("NFD→NFC: ~/한글 ㈜ ①.txt");
         let line =
             format!(r#"{{"timestamp":"2026-12-02 11:23:45.1+0900","eventMessage":"{nfd}"}}"#);
         let e = extract_log_entry(&line).unwrap();
         assert_eq!(e.message, "NFD→NFC: ~/한글 ㈜ ①.txt");
+        // A CJK compatibility ideograph (U+FA19) stays as logged, as in a conversion.
+        let nfd = format!("{nfd}\u{FA19}");
+        let line =
+            format!(r#"{{"timestamp":"2026-12-02 11:23:45.1+0900","eventMessage":"{nfd}"}}"#);
+        let e = extract_log_entry(&line).unwrap();
+        assert_eq!(e.message, "NFD→NFC: ~/한글 ㈜ ①.txt\u{FA19}");
     }
 
     /// A stream of `script` run by `sh`, its output read like `log stream`'s.

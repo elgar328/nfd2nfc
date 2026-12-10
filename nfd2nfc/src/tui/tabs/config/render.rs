@@ -52,13 +52,14 @@ use std::path::Path;
 const PROTECT_SUFFIX: &str =
     "never renamed by the watcher, or by Browser/CLI conversion while Protect is on.";
 
-/// Whether the entry's folder name, as written and as found, is NFC.
-fn own_name_is_nfc(entry: &PathEntry) -> bool {
-    let name_is_nfc = |path: &Path| {
+/// Whether the entry's folder name, as written and as found, has nothing to compose.
+fn own_name_is_composed(entry: &PathEntry) -> bool {
+    let name_is_composed = |path: &Path| {
         path.file_name()
-            .is_none_or(|n| unicode_normalization::is_nfc(&n.to_string_lossy()))
+            .is_none_or(|n| nfd2nfc_core::is_composed(&n.to_string_lossy()))
     };
-    name_is_nfc(Path::new(&entry.raw)) && entry.canonical.as_deref().is_none_or(name_is_nfc)
+    name_is_composed(Path::new(&entry.raw))
+        && entry.canonical.as_deref().is_none_or(name_is_composed)
 }
 
 fn path_description(idx: usize, entries: &[PathEntry]) -> String {
@@ -78,8 +79,9 @@ fn path_description(idx: usize, entries: &[PathEntry]) -> String {
                         .to_string()
                 }
             };
-            // Said only where it shows: a watched folder whose own name is not NFC.
-            if entry.action.is_watch() && !own_name_is_nfc(entry) {
+            // Said only where it shows: a watched folder whose own name has
+            // decomposed parts.
+            if entry.action.is_watch() && !own_name_is_composed(entry) {
                 desc.push_str(" This folder's own name is not converted.");
             }
             match (entry.other_volume_in, entry.overrides) {
@@ -601,9 +603,9 @@ mod tests {
         assert_eq!(out.matches("TAIL").count(), 2, "{out}");
     }
 
-    /// A watched folder's own name is mentioned only where it is not NFC.
+    /// A watched folder's own name is mentioned only where it has decomposed parts.
     #[test]
-    fn the_own_name_note_shows_only_for_a_name_not_in_nfc() {
+    fn the_own_name_note_shows_only_for_a_decomposed_name() {
         let dir = tempfile::tempdir().unwrap();
         let plain = dir.path().join("plain");
         let decomposed = dir.path().join("\u{1100}\u{1161}");

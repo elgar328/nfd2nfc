@@ -10,7 +10,7 @@ use ratatui::widgets::{ListState, Paragraph, Wrap};
 
 use nfd2nfc_core::constants::HOME_DIR;
 use nfd2nfc_core::file_stamp::FileStamp;
-use nfd2nfc_core::{is_nfc, is_nfd};
+use nfd2nfc_core::normalizer::NormalizationTarget;
 
 use crate::tui::component::{next_index, prev_index};
 use crate::tui::text_util;
@@ -26,8 +26,8 @@ const FULL_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 pub enum UnicodeForm {
     NFC,
     NFD,
-    /// Nothing to convert: the same in NFC and NFD (ASCII, CJK ideographs, emoji, …),
-    /// or not UTF-8.
+    /// Nothing to convert either way (ASCII, CJK ideographs, emoji, characters a
+    /// conversion leaves alone such as CJK compatibility ideographs, …), or not UTF-8.
     Invariant,
     Mixed,
 }
@@ -438,8 +438,11 @@ pub fn detect_unicode_form(name: &str) -> UnicodeForm {
         return UnicodeForm::Invariant;
     }
 
-    let nfc = is_nfc(name);
-    let nfd = is_nfd(name);
+    // As the conversion judges it: characters that normalization changes on their
+    // own (CJK compatibility ideographs, …) are left out, so a name with only those
+    // is Invariant.
+    let nfc = !NormalizationTarget::NFC.needs_conversion(name);
+    let nfd = !NormalizationTarget::NFD.needs_conversion(name);
 
     match (nfc, nfd) {
         (true, false) => UnicodeForm::NFC,
@@ -497,6 +500,39 @@ mod tests {
             )
         );
         assert_eq!(listed_name("\u{1100}\u{1161}".into()).1, UnicodeForm::NFD);
+    }
+
+    /// Characters that normalization changes on their own (U+FA19, a CJK
+    /// compatibility ideograph; U+212B, the Angstrom sign) are left out of the form.
+    #[test]
+    fn compatibility_ideographs_are_left_out_of_the_form() {
+        assert_eq!(
+            detect_unicode_form("\u{FA19}\u{793E}"),
+            UnicodeForm::Invariant
+        );
+        assert_eq!(detect_unicode_form("\u{212B}"), UnicodeForm::Invariant);
+        // "한": decomposed, composed, and both.
+        let (nfd, nfc) = ("\u{1112}\u{1161}\u{11AB}", "\u{D55C}");
+        assert_eq!(
+            detect_unicode_form(&format!("{nfd}\u{FA19}")),
+            UnicodeForm::NFD
+        );
+        assert_eq!(
+            detect_unicode_form(&format!("{nfc}\u{FA19}")),
+            UnicodeForm::NFC
+        );
+        assert_eq!(
+            detect_unicode_form(&format!("{nfc}{nfd}\u{FA19}")),
+            UnicodeForm::Mixed
+        );
+    }
+
+    /// A symbol with a decomposition (U+2260, "=" + U+0338 as Finder stores it)
+    /// has a form, so the decomposed name shows as one to convert.
+    #[test]
+    fn decomposable_symbols_have_a_form() {
+        assert_eq!(detect_unicode_form("\u{2260}"), UnicodeForm::NFC);
+        assert_eq!(detect_unicode_form("=\u{0338}"), UnicodeForm::NFD);
     }
 
     #[test]

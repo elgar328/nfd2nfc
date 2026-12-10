@@ -381,7 +381,7 @@ impl BrowserState {
     }
 
     /// The finished conversion's message for a toast, (message, is_error). The list
-    /// is read again (the selection follows the item by its NFC name).
+    /// is read again (the selection follows the item by its composed name).
     pub fn poll_conversion(&mut self) -> Option<(String, bool)> {
         let job = self.converting.as_ref()?;
         let result = match job.rx.try_recv() {
@@ -451,12 +451,11 @@ pub fn run_conversion(request: &ConversionRequest) -> Result<ConvertSummary, Str
 
 /// Why the item `name` is not converted while Protect is on, and how to convert it.
 fn protected_message(name: &str, pattern: &str, inside: bool) -> String {
-    use unicode_normalization::UnicodeNormalization;
     format!(
         "{} is {} \"{}\". Press p to turn Protect off to convert it.",
-        name.nfc().collect::<String>(),
+        nfd2nfc_core::compose(name),
         protected_by(inside),
-        pattern.nfc().collect::<String>()
+        nfd2nfc_core::compose(pattern)
     )
 }
 

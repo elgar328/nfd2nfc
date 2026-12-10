@@ -101,11 +101,11 @@ pub fn keep(path: &Path, flags: u32, roots: &[Root]) -> bool {
     arrival || name_needs_conversion(path)
 }
 
-/// Whether the last component of `path` is a name that is not NFC.
+/// Whether the last component of `path` is a name with decomposed parts to compose.
 pub(crate) fn name_needs_conversion(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| !n.is_ascii() && !nfd2nfc_core::is_nfc(n))
+        .is_some_and(|n| !nfd2nfc_core::is_composed(n))
 }
 
 /// What one stream has delivered so far. Each stream has its own.
@@ -759,5 +759,20 @@ mod tests {
         let dev = std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(&dir).unwrap());
         assert!(volume_uuid(dev as u64).is_some());
         stream.abandon();
+    }
+
+    #[test]
+    fn only_names_with_decomposed_parts_need_conversion() {
+        // U+FA19 is a CJK compatibility ideograph, U+212B the Angstrom sign; "한" is
+        // U+D55C, or its jamo U+1112 U+1161 U+11AB.
+        assert!(!name_needs_conversion(Path::new("/a/\u{FA19}\u{793E}.txt")));
+        assert!(!name_needs_conversion(Path::new("/a/\u{212B}")));
+        assert!(name_needs_conversion(Path::new(
+            "/a/\u{1112}\u{1161}\u{11AB}"
+        )));
+        assert!(name_needs_conversion(Path::new(
+            "/a/\u{1112}\u{1161}\u{11AB}\u{FA19}"
+        )));
+        assert!(!name_needs_conversion(Path::new("/a/\u{D55C}\u{FA19}")));
     }
 }

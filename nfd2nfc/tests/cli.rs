@@ -10,10 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use nfd2nfc_core::normalizer::NormalizationTarget;
 use nfd2nfc_core::protect::DEFAULT_PROTECT_PATTERNS;
 use serde_json::Value;
 use tempfile::TempDir;
-use unicode_normalization::UnicodeNormalization;
 
 /// A temporary home folder. Its canonical path is used, so paths print as `~/...`.
 struct Home {
@@ -146,11 +146,11 @@ impl Home {
 }
 
 fn nfd(s: &str) -> String {
-    s.nfd().collect()
+    NormalizationTarget::NFD.convert(s)
 }
 
 fn nfc(s: &str) -> String {
-    s.nfc().collect()
+    NormalizationTarget::NFC.convert(s)
 }
 
 /// The keys of a JSON object, sorted.
@@ -708,6 +708,48 @@ fn convert_dry_run_matches_conversion() {
         String::from_utf8_lossy(&out.stdout),
         "Nothing to convert.\n"
     );
+}
+
+/// Characters NFC would replace on their own (U+FA19, a CJK compatibility
+/// ideograph; U+212B, the Angstrom sign) are never changed: a name with nothing
+/// else to compose is left alone, and another keeps them while its decomposed
+/// parts are composed.
+#[test]
+fn convert_keeps_compatibility_ideographs() {
+    let home = Home::new();
+    let w = home.join("w");
+    fs::create_dir_all(&w).unwrap();
+    let only = "\u{FA19}社.txt";
+    fs::write(w.join(only), "").unwrap();
+    fs::write(w.join("\u{212B}.txt"), "").unwrap();
+    let args = ["convert", "~/w", "--mode", "recursive", "--no-protect"];
+    let out = home.run(&[&args[..], &["--dry-run"]].concat());
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("Nothing to convert.\n"), "{stdout}");
+
+    fs::write(w.join(format!("{}\u{FA19}.txt", nfd("한글"))), "").unwrap();
+    let preview = home.json(&[&args[..], &["--dry-run", "--json"]].concat());
+    assert_eq!(preview["count"], 1);
+    let done = home.json(&[&args[..], &["--json"]].concat());
+    assert_eq!(done["count"], 1);
+    assert_eq!(
+        strings(&done["converted"]),
+        ["~/w/한글\u{FA19}.txt".to_string()]
+    );
+    let mut expected = vec![
+        only.to_string(),
+        "\u{212B}.txt".to_string(),
+        "한글\u{FA19}.txt".to_string(),
+    ];
+    expected.sort();
+    assert_eq!(names_in(&w), expected);
+
+    // `config check` does not take such a name for one to convert.
+    home.json(&["config", "add", "~/w", "--json"]);
+    let checks = home.json(&["config", "check", &format!("~/w/{only}"), "--json"]);
+    assert_eq!(checks[0]["decision"], "convert");
+    assert_eq!(checks[0]["nfd"], false);
 }
 
 /// A path that cannot be reached is reported as such, not as missing; a file where a
