@@ -5,6 +5,10 @@ resolver = "3"
 [profile.release]
 # Smaller binaries; panics are logged with file:line, which stripping keeps.
 strip = true
+# Whole-program optimization: about a quarter smaller binaries (measured 2026-12-10),
+# at the cost of slower release builds. Debug builds and `cargo test` are unaffected.
+lto = "fat"
+codegen-units = 1
 
 # `cargo build --profile profiling`: release with symbols, for `sample` and the like.
 [profile.profiling]
