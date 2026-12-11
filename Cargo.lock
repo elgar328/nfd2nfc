@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "nfd2nfc"
-version = "3.0.4-dev"
+version = "3.0.4"
 dependencies = [
  "clap",
  "crossterm",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "nfd2nfc-core"
-version = "3.0.4-dev"
+version = "3.0.4"
 dependencies = [
  "dirs",
  "libc",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "nfd2nfc-watcher"
-version = "3.0.4-dev"
+version = "3.0.4"
 dependencies = [
  "fsevent-sys",
  "libc",

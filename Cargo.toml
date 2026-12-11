@@ -18,7 +18,7 @@ strip = false
 debug = "line-tables-only"
 
 [workspace.package]
-version = "3.0.4-dev"
+version = "3.0.4"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
