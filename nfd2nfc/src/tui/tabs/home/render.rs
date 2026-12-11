@@ -176,7 +176,7 @@ pub fn render(
             Some(format!("v{ver} available. Run: brew upgrade nfd2nfc"))
         }
         Some(Update::ComingToHomebrew(ver)) => {
-            Some(format!("v{ver} released. Homebrew update in progress"))
+            Some(format!("v{ver} coming to brew upgrade within a day"))
         }
         Some(Update::UpToDate(_)) | None => None,
     };
@@ -299,9 +299,9 @@ mod tests {
         state.update = Some(Update::ComingToHomebrew("9.0.0".into()));
         let out = draw(&mut state, true);
         assert!(
-            out.contains("v9.0.0 released. Homebrew update in progress"),
+            out.contains("v9.0.0 coming to brew upgrade within a day"),
             "{out}"
         );
-        assert!(!out.contains("brew upgrade"), "{out}");
+        assert!(!out.contains("Run: brew upgrade"), "{out}");
     }
 }

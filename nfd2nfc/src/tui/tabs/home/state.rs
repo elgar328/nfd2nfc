@@ -55,7 +55,7 @@ impl HomeState {
         let message = match self.update.as_ref()? {
             Update::Available(ver) => format!("nfd2nfc v{ver} available"),
             Update::ComingToHomebrew(ver) => {
-                format!("nfd2nfc v{ver} released. Homebrew update in progress")
+                format!("nfd2nfc v{ver} coming to brew upgrade within a day")
             }
             Update::UpToDate(_) => return None,
         };
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(
             toast_for(coming.clone()),
             (
-                Some("nfd2nfc v9.0.0 released. Homebrew update in progress".to_string()),
+                Some("nfd2nfc v9.0.0 coming to brew upgrade within a day".to_string()),
                 Some(coming)
             )
         );
