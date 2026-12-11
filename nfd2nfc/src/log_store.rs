@@ -271,18 +271,21 @@ mod tests {
         assert_eq!(zone("/etc/somewhere"), None);
     }
 
-    /// The zone used is the one `/etc/localtime` names, whatever `TZ` says.
+    /// The zone used is the one `/etc/localtime` names, whatever `TZ` says. Compared by
+    /// the name `NSTimeZone` gives it, which can differ from the link's ("UTC" gives
+    /// "GMT").
     #[test]
     fn the_system_zone_is_the_linked_one() {
         let Some(linked) = std::fs::read_link(LOCALTIME)
             .ok()
-            .and_then(|link| zone_name(&link))
+            .and_then(|link| zone_named_by(&link))
         else {
             return;
         };
-        if let Ok(zone) = system_zone() {
-            assert_eq!(zone.name().to_string(), linked);
-        }
+        assert_eq!(
+            system_zone().unwrap().name().to_string(),
+            linked.name().to_string()
+        );
     }
 
     #[test]
