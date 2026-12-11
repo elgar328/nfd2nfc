@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 /// requests included.
 pub const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Time kept back from the Homebrew request, so the check ends before a caller that
-/// waits `RELEASE_CHECK_TIMEOUT` from a moment earlier gives up on it; also the
-/// shortest request worth making.
+/// Time kept back from each request, so the check ends before a caller that waits
+/// `RELEASE_CHECK_TIMEOUT` from a moment earlier gives up on it; also the shortest
+/// Homebrew request worth making.
 const CHECK_MARGIN: Duration = Duration::from_millis(500);
 
 const RELEASES_LATEST: &str = "https://api.github.com/repos/elgar328/nfd2nfc/releases/latest";
@@ -37,7 +37,7 @@ impl Update {
 /// could not be asked.
 pub fn check_update() -> Option<Update> {
     check_update_with(
-        request(RELEASES_LATEST, RELEASE_CHECK_TIMEOUT),
+        request(RELEASES_LATEST, RELEASE_CHECK_TIMEOUT - CHECK_MARGIN),
         |max_time| request(HOMEBREW_FORMULA, max_time),
         env!("CARGO_PKG_VERSION").trim_end_matches("-dev"),
     )
