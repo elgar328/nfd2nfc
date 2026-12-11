@@ -7,9 +7,10 @@
 //! message type and message), so they join the `log stream` entries in the TUI.
 //!
 //! An Objective-C exception would abort the process: catching one needs objc2's
-//! `exception` feature, which builds C. Only `predicateWithFormat:` documents throwing
-//! here, and its format is fixed (tested). A panic (objc2 panics when a method declared
-//! to return an object returns nil) is caught by `log_service::newest_log_history`.
+//! `exception` feature, which compiles a C helper (`objc2-exception-helper`, by `cc`).
+//! Only `predicateWithFormat:` documents throwing here, and its format is fixed
+//! (tested). A panic (objc2 panics when a method declared to return an object returns
+//! nil) is caught by `log_service::newest_log_history`.
 
 use crate::log_service::{self, LogEntry};
 use objc2::rc::{Retained, autoreleasepool};
@@ -21,15 +22,20 @@ use std::path::Path;
 /// reading goes on.
 const BATCH: usize = 256;
 
+/// The link that names the system's time zone.
+const LOCALTIME: &str = "/etc/localtime";
+
 /// Seconds from the Unix epoch to the reference date (2001-01-01 00:00:00 UTC).
 const REFERENCE_DATE_UNIX: i64 = 978_307_200;
 
 /// The newest `keep` entries of the watcher's subsystem, oldest first. `Err` when the
 /// store cannot be read, or when it gives its entries out of time order (then they
-/// might not be the newest; also after the clock was set back among them).
+/// might not be the newest; also after the clock was set back among them), or when the
+/// link that sets the system's time zone names none.
 pub(crate) fn newest_entries(keep: usize) -> Result<Vec<LogEntry>, String> {
     // The thread reading has no pool of its own.
     autoreleasepool(|_| {
+        let zone = system_zone()?;
         // SAFETY: a class method without arguments; an error comes back as `Err`.
         let store = unsafe { OSLogStore::localStoreAndReturnError() }.map_err(describe)?;
         // From the end of the store: `positionWithDate:` takes the earliest occurrence
@@ -48,7 +54,6 @@ pub(crate) fn newest_entries(keep: usize) -> Result<Vec<LogEntry>, String> {
             )
         }
         .map_err(describe)?;
-        let zone = system_zone();
 
         let mut newest = Vec::new();
         let mut previous = f64::INFINITY;
@@ -121,15 +126,21 @@ fn level_name(level: OSLogEntryLogLevel) -> Option<&'static str> {
     }
 }
 
-/// The zone `log` prints times in: the system's, named by `/etc/localtime`. `log`
-/// ignores `TZ`, which `NSTimeZone::systemTimeZone` follows; that is used only when the
-/// link does not name a zone.
-fn system_zone() -> Retained<NSTimeZone> {
-    std::fs::read_link("/etc/localtime")
-        .ok()
-        .and_then(|link| zone_name(&link))
-        .and_then(|name| NSTimeZone::timeZoneWithName(&NSString::from_str(&name)))
-        .unwrap_or_else(NSTimeZone::systemTimeZone)
+/// The zone `log` prints times in: the system's, named by the `/etc/localtime` link.
+/// `log` ignores `TZ`, which `NSTimeZone::systemTimeZone` follows, so that is never
+/// used: where the link names no zone, the store is not used and `log show` writes the
+/// times. (`timeZoneWithName:data:` takes no rules from the file: a known name gets that
+/// zone's rules whatever the data, any other name nil.)
+fn system_zone() -> Result<Retained<NSTimeZone>, String> {
+    let link = std::fs::read_link(LOCALTIME)
+        .map_err(|e| format!("cannot read the link {LOCALTIME}: {e}"))?;
+    zone_named_by(&link)
+        .ok_or_else(|| format!("{LOCALTIME} names no time zone: {}", link.display()))
+}
+
+/// The zone a link to a tzfile names, if it names a known one.
+fn zone_named_by(link: &Path) -> Option<Retained<NSTimeZone>> {
+    NSTimeZone::timeZoneWithName(&NSString::from_str(&zone_name(link)?))
 }
 
 /// "Asia/Seoul" from "/var/db/timezone/zoneinfo/Asia/Seoul".
@@ -246,16 +257,32 @@ mod tests {
         assert_eq!(name("/etc/somewhere"), None);
     }
 
+    /// A link that names no known zone gives none (then `log show` is used), never the
+    /// zone `TZ` sets.
+    #[test]
+    fn only_a_known_zone_is_used() {
+        let zone = |link: &str| zone_named_by(Path::new(link)).map(|z| z.name().to_string());
+        assert_eq!(
+            zone("/var/db/timezone/zoneinfo/America/New_York").as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(zone("/var/db/timezone/zoneinfo/No/Such_Zone"), None);
+        assert_eq!(zone("/usr/share/zoneinfo.default/Asia/Seoul"), None);
+        assert_eq!(zone("/etc/somewhere"), None);
+    }
+
     /// The zone used is the one `/etc/localtime` names, whatever `TZ` says.
     #[test]
     fn the_system_zone_is_the_linked_one() {
-        let Some(linked) = std::fs::read_link("/etc/localtime")
+        let Some(linked) = std::fs::read_link(LOCALTIME)
             .ok()
             .and_then(|link| zone_name(&link))
         else {
             return;
         };
-        assert_eq!(system_zone().name().to_string(), linked);
+        if let Ok(zone) = system_zone() {
+            assert_eq!(zone.name().to_string(), linked);
+        }
     }
 
     #[test]
