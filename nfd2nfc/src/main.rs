@@ -1,6 +1,7 @@
 mod cli;
 mod daemon_controller;
 mod log_service;
+mod log_store;
 mod tui;
 mod version;
 

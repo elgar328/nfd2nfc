@@ -272,8 +272,8 @@ impl LogsState {
     }
 
     /// Start reading, once (on the first tick): the stream first, so no entry falls between it and the
-    /// past logs (`merge_initial` drops what both have), then `log show` on a thread
-    /// of its own.
+    /// past logs (`merge_initial` drops what both have), then the past logs on a
+    /// thread of its own.
     pub fn start(&mut self) {
         if self.started {
             return;
@@ -578,10 +578,11 @@ impl LogsState {
 // Log loading
 // ─────────────────────────────────────────────────────────────
 
-/// Everything the OS still keeps (it removes old logs itself; "365d" only means all of
-/// them), holding only the newest `MAX_LOG_ENTRIES` while reading.
+/// The newest `MAX_LOG_ENTRIES` of what the OS still keeps (it removes old logs
+/// itself), read newest first from the log store, or with `log show` when the store
+/// cannot be read (`log_service::newest_log_history`).
 fn load_all_logs() -> History {
-    log_service::recent_log_history("365d", MAX_LOG_ENTRIES)
+    log_service::newest_log_history(MAX_LOG_ENTRIES)
 }
 
 #[cfg(test)]

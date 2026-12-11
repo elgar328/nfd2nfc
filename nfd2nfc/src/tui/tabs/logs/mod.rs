@@ -29,9 +29,9 @@ impl TabComponent for LogsState {
     }
 
     fn tick(&mut self, _shared: &SharedState) -> Option<Action> {
-        // Reading starts on the first tick, right after the first draw (`log show`
-        // takes seconds, on its own thread), so the tab is usually ready when first
-        // shown.
+        // Reading starts on the first tick, right after the first draw (past logs take
+        // a second or more, on their own thread), so the tab is usually ready when
+        // first shown.
         self.start();
         self.process_events();
         // Why new logs stopped, once; the title keeps "(new logs not shown)".

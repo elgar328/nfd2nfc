@@ -16,6 +16,9 @@ tokio = { workspace = true }
 strum = { workspace = true }
 unicode-width = { workspace = true }
 libc = { workspace = true }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-os-log = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -41,38 +41,47 @@ fn parse_raw_entry(line: &str) -> Option<RawEntry> {
     }
 }
 
+impl LogEntry {
+    /// An entry with `log`'s timestamp text ("2026-01-21 11:23:45.123456+0900"), its
+    /// message as logged and its message type ("Default", "Error", …).
+    pub(crate) fn new(full_timestamp: String, event_message: &str, level: String) -> Self {
+        // "2026-01-21 11:23:45.123456+0900" → "01-21 11:23:45"
+        let display_time = {
+            let parts: Vec<&str> = full_timestamp.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let date_part = parts[0]; // "2026-01-21"
+                let time_part = parts[1].split('.').next().unwrap_or(""); // "11:23:45"
+                // Extract MM-DD and HH:MM:SS
+                let date_short = date_part.get(5..).unwrap_or(date_part); // "01-21"
+                format!("{} {}", date_short, time_part)
+            } else {
+                full_timestamp.clone()
+            }
+        };
+
+        // Composed for display (an NFD name shows as decomposed jamo in a terminal),
+        // as the conversion composes: neither NFKC, which would also change characters
+        // such as `㈜` or `①` in the logged paths, nor plain NFC, which would replace
+        // CJK compatibility ideographs.
+        let message = nfd2nfc_core::compose(event_message);
+
+        LogEntry {
+            display_time,
+            full_timestamp,
+            message,
+            level,
+        }
+    }
+}
+
 /// Extract LogEntry from a JSON log line
 pub fn extract_log_entry(line: &str) -> Option<LogEntry> {
     let raw = parse_raw_entry(line)?;
-    let full_timestamp = raw.timestamp;
-
-    // "2026-01-21 11:23:45.123456+0900" → "01-21 11:23:45"
-    let display_time = {
-        let parts: Vec<&str> = full_timestamp.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let date_part = parts[0]; // "2026-01-21"
-            let time_part = parts[1].split('.').next().unwrap_or(""); // "11:23:45"
-            // Extract MM-DD and HH:MM:SS
-            let date_short = date_part.get(5..).unwrap_or(date_part); // "01-21"
-            format!("{} {}", date_short, time_part)
-        } else {
-            full_timestamp.clone()
-        }
-    };
-
-    // Composed for display (an NFD name shows as decomposed jamo in a terminal),
-    // as the conversion composes: neither NFKC, which would also change characters
-    // such as `㈜` or `①` in the logged paths, nor plain NFC, which would replace
-    // CJK compatibility ideographs.
-    let message = nfd2nfc_core::compose(&raw.event_message);
-    let level = raw.message_type.unwrap_or_default();
-
-    Some(LogEntry {
-        display_time,
-        full_timestamp,
-        message,
-        level,
-    })
+    Some(LogEntry::new(
+        raw.timestamp,
+        &raw.event_message,
+        raw.message_type.unwrap_or_default(),
+    ))
 }
 
 /// The watcher's past entries of `duration` (`log show --last`: "30m", "365d",
@@ -88,13 +97,46 @@ pub fn read_log_history(
 }
 
 /// The newest `keep` entries of `duration` (see `read_log_history`); only those are
-/// held while reading.
+/// held while reading. `log` still prints every entry of `duration`, oldest first, so
+/// this takes as long as all of them; the TUI uses it only when `newest_log_history`
+/// cannot read the store itself.
 pub fn recent_log_history(duration: &str, keep: usize) -> Result<Vec<LogEntry>, String> {
     read_recent(log_show_command(duration), keep)
 }
 
+/// The newest `keep` entries the OS still keeps, oldest first, as `log show` gives
+/// them. Read newest first from the log store (`log_store`), so only these are read
+/// (1-2 s for the newest 10,000 of 1.34M, against 36 s for `log show`). When the
+/// store cannot be opened, gives nothing or panics, all of them are read with
+/// `log show` instead (with no logs at all, that is a second read of about 1.5 s).
+pub fn newest_log_history(keep: usize) -> Result<Vec<LogEntry>, String> {
+    store_or(
+        // objc2 panics when a method declared to return an object returns nil; its
+        // autorelease pools are popped on unwinding.
+        std::panic::catch_unwind(|| crate::log_store::newest_entries(keep)),
+        || recent_log_history("365d", keep),
+    )
+}
+
+/// The store's entries if it gave any, else `fallback`.
+fn store_or(
+    store: std::thread::Result<Result<Vec<LogEntry>, String>>,
+    fallback: impl FnOnce() -> Result<Vec<LogEntry>, String>,
+) -> Result<Vec<LogEntry>, String> {
+    match store {
+        Ok(Ok(entries)) if !entries.is_empty() => Ok(entries),
+        _ => fallback(),
+    }
+}
+
+/// The watcher's entries: everything it logs goes to its own subsystem, whatever its
+/// label or home folder. The label holds only `[a-z0-9.]`, so it needs no escaping.
+pub(crate) fn subsystem_predicate() -> String {
+    format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL)
+}
+
 fn log_show_command(duration: &str) -> Command {
-    let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
+    let predicate = subsystem_predicate();
     let mut command = Command::new("log");
     command.args([
         "show",
@@ -225,7 +267,7 @@ impl LogStream {
     pub fn start(
         stderr: Stdio,
     ) -> Result<(LogStream, impl Iterator<Item = LogEntry> + Send + 'static), String> {
-        let predicate = format!("subsystem == \"{}\"", NFD2NFC_SERVICE_LABEL);
+        let predicate = subsystem_predicate();
         let mut command = Command::new("log");
         command.args(["stream", "--predicate", &predicate, "--style", "ndjson"]);
         Self::spawn(command, stderr)
@@ -414,6 +456,40 @@ mod tests {
         };
         assert_eq!(messages(2), ["4", "5"]);
         assert_eq!(messages(10), ["1", "2", "3", "4", "5"]);
+    }
+
+    /// The store's entries are used when it gave any; otherwise `log show`'s.
+    #[test]
+    fn the_store_is_used_unless_it_gives_nothing() {
+        let messages = |result: Result<Vec<LogEntry>, String>| -> Result<Vec<String>, String> {
+            result.map(|entries| entries.into_iter().map(|e| e.message).collect())
+        };
+        let fallback = || Ok(vec![extract_log_entry(&line("shown")).unwrap()]);
+
+        let store = Ok(Ok(vec![extract_log_entry(&line("stored")).unwrap()]));
+        let used = store_or(store, || {
+            panic!("read again although the store gave entries")
+        });
+        assert_eq!(messages(used), Ok(vec!["stored".to_string()]));
+
+        assert_eq!(
+            messages(store_or(Ok(Ok(Vec::new())), fallback)),
+            Ok(vec!["shown".to_string()])
+        );
+        assert_eq!(
+            messages(store_or(Ok(Err("no store".to_string())), fallback)),
+            Ok(vec!["shown".to_string()])
+        );
+        assert_eq!(
+            messages(store_or(Err(Box::new("panicked")), fallback)),
+            Ok(vec!["shown".to_string()])
+        );
+        assert_eq!(
+            messages(store_or(Ok(Err("no store".to_string())), || {
+                Err("log show failed".to_string())
+            })),
+            Err("log show failed".to_string())
+        );
     }
 
     #[test]
