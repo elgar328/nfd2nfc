@@ -92,22 +92,24 @@ fn fetch(mut request: Command) -> Option<Vec<u8>> {
 
 /// The macOS curl (by path, so PATH cannot pick another one), without the user's
 /// curlrc (`-q` works only as the first argument), https only (redirects too),
-/// failing on an HTTP error, giving up after `max_time`.
+/// failing on an HTTP error, giving up after `max_time` (written with a `.`, so in the
+/// C locale).
 fn request(url: &str, max_time: Duration) -> Command {
     let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args([
-        "-q",
-        "--silent",
-        "--fail",
-        "--location",
-        "--proto",
-        "=https",
-    ])
-    .arg("--max-time")
-    .arg(format!("{:.3}", max_time.as_secs_f64()))
-    .args(["--max-filesize", "1M", "--user-agent", "nfd2nfc", url])
-    .stdin(Stdio::null())
-    .stderr(Stdio::null());
+    cmd.env("LC_ALL", "C")
+        .args([
+            "-q",
+            "--silent",
+            "--fail",
+            "--location",
+            "--proto",
+            "=https",
+        ])
+        .arg("--max-time")
+        .arg(format!("{:.3}", max_time.as_secs_f64()))
+        .args(["--max-filesize", "1M", "--user-agent", "nfd2nfc", url])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
     cmd
 }
 
