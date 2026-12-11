@@ -13,6 +13,7 @@ use crate::tui::shortcuts::{ShortcutBlock, gap, shortcut, shortcut_dimmed, space
 use crate::tui::styles::{StatusLabels, dimmed_style, status_pending_style, watcher_status_span};
 use crate::tui::tabs::home::state::HomeState;
 use crate::tui::text_util::truncate_start;
+use crate::version::Update;
 
 const HOME_CONTENT_WIDTH: u16 = 46;
 
@@ -65,8 +66,8 @@ pub fn render(
         .items(items)
         .render(f, area, mouse);
 
-    let available_update = state.available_update.as_deref();
-    let has_update = available_update.is_some();
+    let update = state.update.as_ref().filter(|u| !u.is_up_to_date());
+    let has_update = update.is_some();
     // While the watcher waits to open a folder, two lines under the status say which
     // (not while a watcher operation runs: the state is not read again meanwhile).
     let waiting = state
@@ -170,9 +171,17 @@ pub fn render(
     f.render_widget(version, chunks[5]);
 
     // Update notification
-    if let Some(ver) = available_update {
+    let update_text = match update {
+        Some(Update::Available(ver)) => {
+            Some(format!("v{ver} available. Run: brew upgrade nfd2nfc"))
+        }
+        Some(Update::ComingToHomebrew(ver)) => {
+            Some(format!("v{ver} released. Homebrew update in progress"))
+        }
+        Some(Update::UpToDate(_)) | None => None,
+    };
+    if let Some(update_text) = update_text {
         let cyan = Style::default().fg(Color::Cyan);
-        let update_text = format!("v{ver} available. Run: brew upgrade nfd2nfc");
         let update = Paragraph::new(Span::styled(update_text, cyan)).alignment(Alignment::Left);
         f.render_widget(update, chunks[6]);
     }
@@ -272,5 +281,27 @@ mod tests {
         assert!(out.contains("Not responding"), "{out}");
         // It can still be stopped and restarted.
         assert!(out.contains("top") && out.contains("estart"), "{out}");
+    }
+
+    #[test]
+    fn shows_how_to_get_a_newer_release() {
+        let mut state = HomeState::offline();
+        let out = draw(&mut state, true);
+        assert!(!out.contains("v9.0.0"), "{out}");
+
+        state.update = Some(Update::Available("9.0.0".into()));
+        let out = draw(&mut state, true);
+        assert!(
+            out.contains("v9.0.0 available. Run: brew upgrade nfd2nfc"),
+            "{out}"
+        );
+
+        state.update = Some(Update::ComingToHomebrew("9.0.0".into()));
+        let out = draw(&mut state, true);
+        assert!(
+            out.contains("v9.0.0 released. Homebrew update in progress"),
+            "{out}"
+        );
+        assert!(!out.contains("brew upgrade"), "{out}");
     }
 }

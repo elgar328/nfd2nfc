@@ -251,6 +251,8 @@ mod tests {
             .push(PathEntry::new(dir.path().to_path_buf(), PathAction::Watch));
         let mut config = ConfigState::from_config(config);
         let mut home = HomeState::offline();
+        // The update line too.
+        home.update = Some(crate::version::Update::ComingToHomebrew("9.0.0".into()));
         let mut browser = BrowserState::new();
         browser.dir_browser.enter_directory(dir.path());
         // The protect notice, with a pattern cut to the width.

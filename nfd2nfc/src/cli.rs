@@ -21,7 +21,7 @@ use nfd2nfc_core::utils::{
 
 use crate::daemon_controller::{self, WatcherStatus};
 use crate::log_service;
-use crate::version;
+use crate::version::{self, Update};
 use crate::{Command, ConfigAction, LogAction, ProtectAction, WatcherAction};
 
 pub fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
@@ -165,7 +165,8 @@ struct StatusReport {
     /// `None` when the config file cannot be read: its counts are not known.
     summary: Option<ConfigSummary>,
     fda: FdaStatus,
-    update: UpdateStatus,
+    /// `None` when the check failed or took too long.
+    update: Option<Update>,
 }
 
 impl StatusReport {
@@ -224,9 +225,10 @@ impl StatusReport {
 
     fn to_json(&self) -> serde_json::Value {
         let (update_status, latest_version) = match &self.update {
-            UpdateStatus::Available(ver) => ("available", Some(ver.as_str())),
-            UpdateStatus::UpToDate(ver) => ("up_to_date", Some(ver.as_str())),
-            UpdateStatus::Unknown => ("unknown", None),
+            Some(Update::Available(ver)) => ("available", Some(ver.as_str())),
+            Some(Update::ComingToHomebrew(ver)) => ("coming_to_homebrew", Some(ver.as_str())),
+            Some(Update::UpToDate(ver)) => ("up_to_date", Some(ver.as_str())),
+            None => ("unknown", None),
         };
         json!({
             "watcher": if self.watcher_running { "running" } else { "stopped" },
@@ -333,9 +335,13 @@ impl StatusReport {
         writeln!(out, "Protect patterns: {protect}")?;
         writeln!(out, "Full Disk Access: {}", self.fda.text())?;
         match &self.update {
-            UpdateStatus::Available(ver) => writeln!(out, "Update:           v{ver} available"),
-            UpdateStatus::UpToDate(_) => writeln!(out, "Update:           up to date"),
-            UpdateStatus::Unknown => writeln!(out, "Update:           unknown"),
+            Some(Update::Available(ver)) => writeln!(out, "Update:           v{ver} available"),
+            Some(Update::ComingToHomebrew(ver)) => writeln!(
+                out,
+                "Update:           v{ver} released (Homebrew update in progress)"
+            ),
+            Some(Update::UpToDate(_)) => writeln!(out, "Update:           up to date"),
+            None => writeln!(out, "Update:           unknown"),
         }
     }
 }
@@ -380,27 +386,20 @@ fn config_applied_status(
     }
 }
 
-enum UpdateStatus {
-    Available(String),
-    UpToDate(String),
-    Unknown,
-}
-
-/// Start the update check; the returned function waits for its result, up to
-/// `RELEASE_CHECK_TIMEOUT` from now (a backstop: the check itself gives up by then).
-fn start_update_check() -> impl FnOnce() -> UpdateStatus {
+/// Start the update check (GitHub, then Homebrew in the time left); the returned
+/// function waits for its result, up to `RELEASE_CHECK_TIMEOUT` from now (a
+/// backstop: the check itself gives up before then). `None` when the check failed or
+/// took too long.
+fn start_update_check() -> impl FnOnce() -> Option<Update> {
     let (tx, rx) = std::sync::mpsc::channel();
     let deadline = std::time::Instant::now() + version::RELEASE_CHECK_TIMEOUT;
     std::thread::spawn(move || {
-        let _ = tx.send(version::latest_release());
+        let _ = tx.send(version::check_update());
     });
-    move || match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-        Ok(Some(latest)) if version::is_newer_than_current(&latest) => {
-            UpdateStatus::Available(latest)
-        }
-        Ok(Some(latest)) => UpdateStatus::UpToDate(latest),
-        // The check failed or took too long.
-        Ok(None) | Err(_) => UpdateStatus::Unknown,
+    move || {
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .ok()
+            .flatten()
     }
 }
 
@@ -1846,7 +1845,7 @@ mod tests {
                 protect_invalid: 0,
             }),
             fda: FdaStatus::Granted,
-            update: UpdateStatus::UpToDate("3.0.0".to_string()),
+            update: Some(Update::UpToDate("3.0.0".to_string())),
         }
     }
 
@@ -1896,7 +1895,7 @@ Update:           up to date
             protect_not_found: 1,
             protect_invalid: 2,
         });
-        r.update = UpdateStatus::Available("3.1.0".to_string());
+        r.update = Some(Update::Available("3.1.0".to_string()));
         let (out, err) = text(&r);
         assert!(out.starts_with(
             "Watcher:          running, not watching (event stream failed; retrying)\n"
@@ -1919,7 +1918,7 @@ Update:           up to date
         // Waiting wins over a stream that is down; a missing watcher shows no warning.
         r.waiting = Some(AccessWait::WatchFolders);
         r.watcher_binary_exists = false;
-        r.update = UpdateStatus::Unknown;
+        r.update = None;
         let (out, err) = text(&r);
         assert!(out.starts_with("Watcher:          running, waiting to open the watch folders (macOS may be asking for permission)\n"), "{out}");
         assert!(
@@ -1928,6 +1927,13 @@ Update:           up to date
         );
         assert!(out.ends_with("\nUpdate:           unknown\n"), "{out}");
         assert_eq!(err, "");
+
+        r.update = Some(Update::ComingToHomebrew("3.1.0".to_string()));
+        let (out, _) = text(&r);
+        assert!(
+            out.ends_with("\nUpdate:           v3.1.0 released (Homebrew update in progress)\n"),
+            "{out}"
+        );
 
         // Not responding wins over any state line.
         r.not_responding = true;
@@ -1983,6 +1989,23 @@ Update:           up to date
         assert!(v["waiting_to_open"].is_null());
         assert_eq!(v["update_status"], "up_to_date");
         assert_eq!(v["latest_version"], "3.0.0");
+        let update = |update: Option<Update>| {
+            let mut r = report();
+            r.update = update;
+            let v = r.to_json();
+            (v["update_status"].clone(), v["latest_version"].clone())
+        };
+        let coming = Update::ComingToHomebrew("3.1.0".to_string());
+        assert_eq!(
+            update(Some(coming)),
+            (json!("coming_to_homebrew"), json!("3.1.0"))
+        );
+        let available = Update::Available("3.1.0".to_string());
+        assert_eq!(
+            update(Some(available)),
+            (json!("available"), json!("3.1.0"))
+        );
+        assert_eq!(update(None), (json!("unknown"), json!(null)));
         assert_eq!(
             v["config"],
             json!({"path": "~/.config/nfd2nfc/config.toml", "exists": true, "applied": "yes", "error": null})
